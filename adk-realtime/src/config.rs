@@ -854,6 +854,26 @@ impl RealtimeConfig {
         self.with_extra("context_window_compression", value)
     }
 
+    /// Like [`Self::with_context_window_compression`], but pins both the
+    /// compression threshold (`triggerTokens`) and the size the window is cut
+    /// back to (`slidingWindow.targetTokens`) — both proven accepted on
+    /// gemini-4-live at 16000/8000 in spike #3991. Either may be `None` to
+    /// keep the server default for that side.
+    pub fn with_sliding_window(
+        self,
+        trigger_tokens: Option<u64>,
+        target_tokens: Option<u64>,
+    ) -> Self {
+        let mut opts = serde_json::Map::new();
+        if let Some(tokens) = trigger_tokens {
+            opts.insert("trigger_tokens".to_string(), serde_json::json!(tokens));
+        }
+        if let Some(tokens) = target_tokens {
+            opts.insert("target_tokens".to_string(), serde_json::json!(tokens));
+        }
+        self.with_extra("context_window_compression", Value::Object(opts))
+    }
+
     /// Sets one key in `extra`, keeping the others; a non-object `extra` is replaced.
     fn with_extra(mut self, key: &str, value: Value) -> Self {
         let mut extra = match self.extra.take() {

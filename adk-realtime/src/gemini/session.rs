@@ -43,6 +43,7 @@ const AUDIO_FLUSH_TARGET_MS: usize = 40;
 /// knobs — `proactivity.proactiveAudio` at the setup root and
 /// `generationConfig.enableAffectiveDialog` — while 3.1 Flash Live honors
 /// neither. Unknown ids fail closed to the safe baseline below.
+const GEMINI_4_LIVE: &str = "gemini-4-live";
 const GEMINI_38_LIVE: &str = "gemini-3.8-live";
 const GEMINI_38_LIVE_EXTENDED_THINKING: &str = "gemini-3.8-live-extended-thinking";
 const GEMINI_31_FLASH_LIVE_PREVIEW: &str = "gemini-3.1-flash-live-preview";
@@ -56,6 +57,10 @@ pub(crate) struct GeminiLiveCapabilities {
     pub cached_content: bool,
     pub audio_only_response: bool,
     pub async_functions: bool,
+    /// Flat `speechConfig.voiceConfig.voice` wire field instead of the nested
+    /// `prebuiltVoiceConfig.voiceName` (proven on gemini-4-live in spike #3991;
+    /// 3.8 keeps the nested form for rollback).
+    pub flat_voice_config: bool,
 }
 
 /// Resolve wire capabilities strictly by model identity.
@@ -64,6 +69,20 @@ pub(crate) fn capabilities_for(model: &str) -> GeminiLiveCapabilities {
     let identifier = normalized.strip_prefix("models/").unwrap_or(&normalized);
 
     match identifier {
+        // Gemini 4 Live (spike #3991, Studio v1beta): thinking is configurable
+        // at setup on the standard model, the flat voice field is accepted,
+        // and `proactivity.proactiveAudio = false` closes 1007 — the setup
+        // builder therefore omits `proactivity` unless it is `Some(true)`.
+        GEMINI_4_LIVE => GeminiLiveCapabilities {
+            configurable_thinking: true, // thinkingConfig accepted at setup
+            affective_dialog: true,      // accepted (honoring unproven)
+            proactive_audio: true,       // honored only as `true`; never emit `false`
+            cached_content: false,       // Live stream caching unsupported
+            audio_only_response: true,   // Output modality must be AUDIO
+            async_functions: true,       // NON_BLOCKING wire behavior supported
+            flat_voice_config: true,     // speechConfig.voiceConfig.voice accepted
+        },
+
         // Standard Gemini 3.8 Live: interleaved reasoning, audio-only, async functions by default
         GEMINI_38_LIVE => GeminiLiveCapabilities {
             configurable_thinking: false, // thinking_config rejected
@@ -72,6 +91,7 @@ pub(crate) fn capabilities_for(model: &str) -> GeminiLiveCapabilities {
             cached_content: false,        // Live stream caching unsupported
             audio_only_response: true,    // Output modality must be AUDIO
             async_functions: true,        // NON_BLOCKING wire behavior supported
+            flat_voice_config: false,     // rollback keeps prebuiltVoiceConfig.voiceName
         },
 
         // Gemini 3.8 Live Extended Thinking: supports thinking_config, requires async tools
@@ -82,6 +102,7 @@ pub(crate) fn capabilities_for(model: &str) -> GeminiLiveCapabilities {
             cached_content: false,
             audio_only_response: true,
             async_functions: true,
+            flat_voice_config: false,
         },
 
         // Legacy 3.1 Flash Live Preview
@@ -92,6 +113,7 @@ pub(crate) fn capabilities_for(model: &str) -> GeminiLiveCapabilities {
             cached_content: false,       // Live stream caching unsupported
             audio_only_response: false,  // Allowed ["AUDIO", "TEXT"]
             async_functions: false,      // Defaulted to blocking tool execution
+            flat_voice_config: false,
         },
 
         // Safe baseline for unknown / experimental live endpoints
@@ -102,6 +124,7 @@ pub(crate) fn capabilities_for(model: &str) -> GeminiLiveCapabilities {
             cached_content: false,
             audio_only_response: true,
             async_functions: false,
+            flat_voice_config: false,
         },
     }
 }
@@ -1337,13 +1360,24 @@ impl GeminiRealtimeSession {
         });
 
         if let Some(voice) = &config.voice {
-            generation_config["speechConfig"] = json!({
-                "voiceConfig": {
-                    "prebuiltVoiceConfig": {
-                        "voiceName": voice
+            // gemini-4-live accepts the flat `voiceConfig.voice` field (also
+            // the shape replicated `voice_...` ids ride on); 3.8 rollback
+            // keeps the nested prebuilt form. Capability-selected, #3991.
+            generation_config["speechConfig"] = if caps.flat_voice_config {
+                json!({
+                    "voiceConfig": {
+                        "voice": voice
                     }
-                }
-            });
+                })
+            } else {
+                json!({
+                    "voiceConfig": {
+                        "prebuiltVoiceConfig": {
+                            "voiceName": voice
+                        }
+                    }
+                })
+            };
         }
 
         // Spoken language (`RealtimeConfig::with_language`). Without it the model detects the
@@ -1481,6 +1515,26 @@ impl GeminiRealtimeSession {
     }
 
     /// Receive and parse the next message.
+    /// Take any stashed (deferred) `usageMetadata` and surface it as a final
+    /// [`ServerEvent::Usage`]. Called on every terminal receive path: a usage
+    /// report that arrived apart from its turn must not be silently lost when
+    /// the socket dies before the turn closes (spike #3991: counts are
+    /// session-cumulative, so losing the last report loses real spend).
+    fn take_stashed_usage_event(&self) -> Option<ServerEvent> {
+        let usage = self.last_usage.lock().take()?;
+        let frame = serde_json::json!({ "usageMetadata": usage });
+        match Self::parse_usage_event(&frame) {
+            Ok(event) => event,
+            Err(error) => {
+                tracing::error!(
+                    %error,
+                    "stashed usageMetadata could not be parsed for the close flush; dropping it"
+                );
+                None
+            }
+        }
+    }
+
     async fn receive_raw(&self) -> Option<Result<ServerEvent>> {
         // First check if there's anything in the queue
         {
@@ -1554,6 +1608,11 @@ impl GeminiRealtimeSession {
                             .unwrap_or_default(),
                     });
                     self.connected.store(false, Ordering::SeqCst);
+                    // Abrupt close: flush any stashed usage before the
+                    // stream ends so the final spend report is not lost.
+                    if let Some(event) = self.take_stashed_usage_event() {
+                        return Some(Ok(event));
+                    }
                     return None;
                 }
                 Some(Ok(msg)) => {
@@ -1562,10 +1621,20 @@ impl GeminiRealtimeSession {
                 }
                 Some(Err(e)) => {
                     self.connected.store(false, Ordering::SeqCst);
+                    if let Some(event) = self.take_stashed_usage_event() {
+                        tracing::error!(
+                            %e,
+                            "receive failed with stashed usage unflushed; surfacing usage before the error path ends the stream"
+                        );
+                        return Some(Ok(event));
+                    }
                     return Some(Err(RealtimeError::connection(format!("Receive error: {}", e))));
                 }
                 None => {
                     self.connected.store(false, Ordering::SeqCst);
+                    if let Some(event) = self.take_stashed_usage_event() {
+                        return Some(Ok(event));
+                    }
                     return None;
                 }
             }
@@ -5151,6 +5220,135 @@ mod gemini_38_compatibility_tests {
         assert!(!caps_31.cached_content);
         assert!(!caps_31.audio_only_response);
         assert!(!caps_31.async_functions);
+    }
+
+    #[test]
+    fn test_gemini_4_capabilities() {
+        let caps = capabilities_for("models/gemini-4-live");
+        assert!(caps.configurable_thinking);
+        assert!(caps.affective_dialog);
+        assert!(caps.proactive_audio);
+        assert!(!caps.cached_content);
+        assert!(caps.audio_only_response);
+        assert!(caps.async_functions);
+        assert!(caps.flat_voice_config);
+
+        // The 3.8 rollback target must keep the nested voice form.
+        assert!(!capabilities_for("models/gemini-3.8-live").flat_voice_config);
+        assert!(!capabilities_for("models/gemini-3.8-live-extended-thinking").flat_voice_config);
+        assert!(!capabilities_for("models/gemini-3.1-flash-live-preview").flat_voice_config);
+        assert!(!capabilities_for("models/unknown-experimental-model").flat_voice_config);
+    }
+
+    #[test]
+    fn test_setup_omits_proactivity_when_disabled_on_gemini_4() {
+        // Spike #3991: `proactiveAudio: false` closes the socket (1007) on
+        // gemini-4-live, so an explicit disable must serialize as omitted.
+        let config = RealtimeConfig::default().with_proactive_audio(false);
+        let message =
+            GeminiRealtimeSession::build_setup_message("models/gemini-4-live", config, None, None)
+                .expect(
+                    "setup builds successfully for gemini-4-live with proactive audio disabled",
+                );
+        let js = serde_json::to_value(&message).unwrap();
+        let setup = js.get("setup").expect("setup field present");
+        assert!(setup.get("proactivity").is_none());
+
+        let config = RealtimeConfig::default().with_proactive_audio(true);
+        let message =
+            GeminiRealtimeSession::build_setup_message("models/gemini-4-live", config, None, None)
+                .expect("setup builds successfully for gemini-4-live with proactive audio enabled");
+        let js = serde_json::to_value(&message).unwrap();
+        let setup = js.get("setup").expect("setup field present");
+        assert_eq!(setup.get("proactivity"), Some(&json!({ "proactiveAudio": true })));
+    }
+
+    #[test]
+    fn test_setup_flat_voice_on_gemini_4_and_prebuilt_on_38() {
+        let config = RealtimeConfig::default().with_voice("Puck");
+        let message =
+            GeminiRealtimeSession::build_setup_message("models/gemini-4-live", config, None, None)
+                .expect("setup builds for gemini-4-live");
+        let js = serde_json::to_value(&message).unwrap();
+        let voice_config = js["setup"]["generationConfig"]["speechConfig"]["voiceConfig"].clone();
+        assert_eq!(voice_config, json!({ "voice": "Puck" }));
+
+        let config = RealtimeConfig::default().with_voice("Puck");
+        let message = GeminiRealtimeSession::build_setup_message(
+            "models/gemini-3.8-live",
+            config,
+            None,
+            None,
+        )
+        .expect("setup builds for gemini-3.8-live");
+        let js = serde_json::to_value(&message).unwrap();
+        let voice_config = js["setup"]["generationConfig"]["speechConfig"]["voiceConfig"].clone();
+        assert_eq!(voice_config, json!({ "prebuiltVoiceConfig": { "voiceName": "Puck" } }));
+    }
+
+    #[test]
+    fn test_setup_sliding_window_trigger_and_target_tokens() {
+        let config = RealtimeConfig::default().with_sliding_window(Some(16000), Some(8000));
+        let message =
+            GeminiRealtimeSession::build_setup_message("models/gemini-4-live", config, None, None)
+                .expect("setup builds for gemini-4-live with a sliding window");
+        let js = serde_json::to_value(&message).unwrap();
+        let compression = js["setup"]["contextWindowCompression"].clone();
+        assert_eq!(
+            compression,
+            json!({ "triggerTokens": 16000, "slidingWindow": { "targetTokens": 8000 } })
+        );
+    }
+
+    #[tokio::test]
+    async fn test_stashed_usage_survives_for_abrupt_close_flush() {
+        // Wire a session to a mock socket that is never spoken to; the subject
+        // is the stash, not the transport.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let _ = tokio_tungstenite::accept_async(stream).await;
+            }
+        });
+        let ws = tokio_tungstenite::connect_async(format!("ws://{}", addr)).await.unwrap().0;
+        let (_sink, source) = ws.split();
+        let (tx, _rx) = tokio::sync::mpsc::channel(10);
+        let writer_task = tokio::spawn(async {});
+        let session = GeminiRealtimeSession::new_for_test(
+            "usage-flush-session".to_string(),
+            format!("ws://{}", addr),
+            "models/gemini-4-live".to_string(),
+            tx,
+            writer_task,
+            source,
+        );
+
+        // A usage-only frame defers: it is stashed for the closing response
+        // and surfaces nothing on its own.
+        let events = session
+            .translate_gemini_event(
+                r#"{"usageMetadata":{"promptTokenCount":82,"responseTokenCount":51,"totalTokenCount":133,"thoughtsTokenCount":28}}"#,
+            )
+            .expect("usage frame translates");
+        assert!(
+            !events.iter().any(|event| matches!(event, ServerEvent::Usage { .. })),
+            "standalone usage must defer, got {events:?}"
+        );
+
+        // The abrupt-close flush takes it back out, exactly once.
+        let flushed =
+            session.take_stashed_usage_event().expect("stashed usage must flush on abrupt close");
+        match flushed {
+            ServerEvent::Usage { usage, .. } => {
+                assert_eq!(usage.prompt_token_count, Some(82));
+                assert_eq!(usage.response_token_count, Some(51));
+                assert_eq!(usage.total_token_count, Some(133));
+                assert_eq!(usage.thoughts_token_count, Some(28));
+            }
+            other => panic!("expected Usage event, got {other:?}"),
+        }
+        assert!(session.take_stashed_usage_event().is_none());
     }
 
     #[test]
