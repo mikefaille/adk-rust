@@ -1088,6 +1088,7 @@ impl RealtimeRunner {
                 Ok(None)
             }
             ServerEvent::ResponseDone { response, .. } => meter.end_response(response).await,
+            ServerEvent::Usage { usage, .. } => meter.end_usage(usage).await,
             _ => Ok(None),
         }
     }

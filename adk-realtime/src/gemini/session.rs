@@ -1577,19 +1577,26 @@ impl GeminiRealtimeSession {
                 return Some(Ok(event));
             }
         }
-        if !self.connected.load(Ordering::SeqCst) {
-            return None;
+        // A parked terminal outcome remains drainable after `close()` flips
+        // `connected` off. Stashed usage still precedes the outcome, whether
+        // the terminal came from the socket or from a client-initiated close.
+        if self.terminal.lock().is_some() {
+            if let Some(event) = self.take_stashed_usage_event() {
+                return Some(Ok(event));
+            }
+            if let Some(outcome) = self.terminal.lock().take() {
+                self.connected.store(false, Ordering::SeqCst);
+                return match outcome {
+                    TerminalOutcome::Clean => None,
+                    TerminalOutcome::Error(err) => Some(Err(err)),
+                };
+            }
         }
-        // A terminal outcome deferred behind a flushed usage report resolves
-        // here: `connected` flips off as it goes out, so `events()` stops
-        // after surfacing it instead of reading a clean EOF, and a
-        // `next_event()` driver sees Usage-then-terminal in order.
-        if let Some(outcome) = self.terminal.lock().take() {
-            self.connected.store(false, Ordering::SeqCst);
-            return match outcome {
-                TerminalOutcome::Clean => None,
-                TerminalOutcome::Error(err) => Some(Err(err)),
-            };
+        if !self.connected.load(Ordering::SeqCst) {
+            if let Some(event) = self.take_stashed_usage_event() {
+                return Some(Ok(event));
+            }
+            return None;
         }
 
         let mut receiver = self.receiver.lock().await;
@@ -2717,7 +2724,7 @@ impl RealtimeSession for GeminiRealtimeSession {
 
     fn events(&self) -> Pin<Box<dyn Stream<Item = Result<ServerEvent>> + Send + '_>> {
         Box::pin(async_stream::stream! {
-            while self.is_connected() {
+            loop {
                 match self.receive_raw().await {
                     Some(Ok(event)) => yield Ok(event),
                     Some(Err(e)) => yield Err(e),
@@ -2728,6 +2735,16 @@ impl RealtimeSession for GeminiRealtimeSession {
     }
 
     async fn close(&self) -> Result<()> {
+        // Park a clean terminal outcome behind any deferred usage report so
+        // the next poll can surface it before the stream ends. Without this,
+        // flipping `connected` off here would make that final cumulative
+        // report unreachable even though it remains stashed.
+        if self.last_usage.lock().is_some() {
+            let mut terminal = self.terminal.lock();
+            if terminal.is_none() {
+                *terminal = Some(TerminalOutcome::Clean);
+            }
+        }
         self.connected.store(false, Ordering::SeqCst);
 
         // Attempt graceful close frame enqueue under a short timeout (500ms) so a full
@@ -5667,6 +5684,66 @@ mod gemini_38_compatibility_tests {
             .await
             .expect("post-terminal poll must not block on the open socket");
         assert!(fourth.is_none(), "dead transport must stay terminated, got {fourth:?}");
+    }
+
+    #[tokio::test]
+    async fn test_client_close_flushes_stashed_usage() {
+        // Client-initiated close() with deferred usage stashed: the next
+        // polls must surface the Usage, then end the stream, without
+        // re-polling the socket.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let _ = tokio_tungstenite::accept_async(stream).await;
+            }
+        });
+        let ws = tokio_tungstenite::connect_async(format!("ws://{}", addr)).await.unwrap().0;
+        let (_sink, source) = ws.split();
+        let (tx, _rx) = tokio::sync::mpsc::channel(10);
+        let writer_task = tokio::spawn(async {});
+        let session = GeminiRealtimeSession::new_for_test(
+            "usage-client-close-session".to_string(),
+            format!("ws://{}", addr),
+            "models/gemini-4-live".to_string(),
+            tx,
+            writer_task,
+            source,
+        );
+
+        let deferred = session
+            .translate_gemini_event(
+                r#"{"usageMetadata":{"promptTokenCount":82,"responseTokenCount":51,"totalTokenCount":133}}"#,
+            )
+            .expect("deferred usage frame translates");
+        assert!(
+            !deferred.iter().any(|event| matches!(event, ServerEvent::Usage { .. })),
+            "standalone usage must defer, got {deferred:?}"
+        );
+
+        session.close().await.expect("client close succeeds");
+
+        let first = tokio::time::timeout(std::time::Duration::from_secs(5), session.next_event())
+            .await
+            .expect("first poll after close must resolve")
+            .expect("stream must yield the flushed usage");
+        match first {
+            Ok(ServerEvent::Usage { usage, .. }) => {
+                assert_eq!(usage.prompt_token_count, Some(82));
+                assert_eq!(usage.response_token_count, Some(51));
+                assert_eq!(usage.total_token_count, Some(133));
+            }
+            other => panic!("expected flushed Usage after close(), got {other:?}"),
+        }
+        let second = tokio::time::timeout(std::time::Duration::from_secs(5), session.next_event())
+            .await
+            .expect("second poll after close must resolve");
+        assert!(second.is_none(), "terminal drain must end the stream, got {second:?}");
+        let third = tokio::time::timeout(std::time::Duration::from_secs(5), session.next_event())
+            .await
+            .expect("post-terminal poll must not block on the socket");
+        assert!(third.is_none(), "dead transport must stay terminated, got {third:?}");
+        assert!(!session.is_connected(), "close() must leave the session disconnected");
     }
 
     #[test]
