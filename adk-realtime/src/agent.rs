@@ -1476,13 +1476,17 @@ impl Agent for RealtimeAgent {
                                         })
                                     }
                                 };
-                                if let Some(usage) = usage {
-                                    let mut usage_event = Event::new(&invocation_id);
-                                    usage_event.author = agent_name.clone();
-                                    usage_event.llm_response.usage_metadata = Some(usage);
-                                    usage_event.llm_response.turn_complete = true;
-                                    yield Ok(usage_event);
-                                }
+                                // ResponseDone always closes the turn — even when this
+                                // response adds no new usage (a duplicate cumulative
+                                // report, or none at all). The completion signal must
+                                // fire regardless, with usage attached when there is
+                                // any; gating it on new usage would leave
+                                // duplicate-report turns with no end-of-turn event.
+                                let mut usage_event = Event::new(&invocation_id);
+                                usage_event.author = agent_name.clone();
+                                usage_event.llm_response.usage_metadata = usage;
+                                usage_event.llm_response.turn_complete = true;
+                                yield Ok(usage_event);
                             }
 
                             ServerEvent::Usage { usage, .. } => {

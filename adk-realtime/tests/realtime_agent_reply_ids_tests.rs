@@ -146,3 +146,88 @@ async fn each_reply_without_an_item_id_is_saved_under_its_own_id() {
         .map(|(author, text)| (author.to_string(), text.to_string()))
     );
 }
+
+/// A turn whose usage was already fully reported by a standalone `Usage` event
+/// still ends with a completion signal. The following `ResponseDone` carries
+/// identical (zero-delta) cumulative counts, so it attaches no new usage — but
+/// the turn did complete, and a consumer waiting on `turn_complete` must see it.
+#[tokio::test]
+async fn response_done_after_identical_usage_still_completes_the_turn() {
+    use adk_realtime::events::Usage;
+
+    let sessions = Arc::new(SqliteSessionService::new("sqlite::memory:").await.unwrap());
+    sessions.migrate().await.unwrap();
+    sessions
+        .create(CreateRequest {
+            app_name: APP.to_string(),
+            user_id: USER.to_string(),
+            session_id: Some(SESSION.to_string()),
+            state: HashMap::new(),
+        })
+        .await
+        .unwrap();
+
+    let usage = Usage {
+        prompt_token_count: Some(100),
+        response_token_count: Some(50),
+        total_token_count: Some(150),
+        cached_content_token_count: None,
+        thoughts_token_count: None,
+        tool_use_prompt_token_count: None,
+        prompt_tokens_details: None,
+        response_tokens_details: None,
+        cache_tokens_details: None,
+        tool_use_prompt_tokens_details: None,
+    };
+    let model = ScriptedRealtimeModel::new(vec![
+        ScriptedReply::new(vec![
+            ServerEvent::Usage { event_id: "evt-usage-1".to_string(), usage },
+            scripted::response_done(json!({
+                "serverContent": { "turnComplete": true },
+                "usageMetadata": {
+                    "promptTokenCount": 100,
+                    "responseTokenCount": 50,
+                    "totalTokenCount": 150
+                }
+            })),
+        ])
+        .on_text(),
+    ])
+    .with_idle_timeout(Duration::from_millis(100));
+    let agent = RealtimeAgent::builder("voice").model(Arc::new(model)).build().unwrap();
+    let runner = Runner::builder()
+        .app_name(APP)
+        .agent(Arc::new(agent))
+        .session_service(sessions.clone() as Arc<dyn SessionService>)
+        .build()
+        .unwrap();
+
+    let results: Vec<_> = runner
+        .run_str(USER, SESSION, Content::new("user").with_text("What is two plus two?"))
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+
+    // The Usage report itself is mid-turn signal (usage attached, not
+    // complete); the ResponseDone closes the turn with no new usage.
+    assert!(
+        results.iter().any(|result| matches!(
+            result,
+            Ok(event)
+                if !event.llm_response.turn_complete
+                    && event.llm_response.usage_metadata.is_some()
+        )),
+        "standalone usage must surface with metadata and no completion: {results:?}"
+    );
+    assert!(
+        results.iter().any(|result| matches!(
+            result,
+            Ok(event)
+                if event.llm_response.turn_complete
+                    && event.llm_response.usage_metadata.is_none()
+        )),
+        "a zero-delta ResponseDone must still complete the turn: {results:?}"
+    );
+}

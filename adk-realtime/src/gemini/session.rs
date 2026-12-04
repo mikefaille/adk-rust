@@ -84,7 +84,7 @@ pub(crate) fn capabilities_for(model: &str) -> GeminiLiveCapabilities {
         // omits `proactivity` unless it is `Some(true)`.
         GEMINI_4_LIVE => GeminiLiveCapabilities {
             configurable_thinking: true, // thinkingConfig accepted at setup
-            affective_dialog: true,      // accepted (honoring unproven)
+            affective_dialog: false,     // Live docs: removed on Gemini 4, omit the field
             proactive_audio: true,       // honored only as `true`; never emit `false`
             cached_content: false,       // Live stream caching unsupported
             audio_only_response: true,   // Output modality must be AUDIO
@@ -120,8 +120,9 @@ pub(crate) fn capabilities_for(model: &str) -> GeminiLiveCapabilities {
             affective_dialog: false,     // Live docs exclude 3.1 Flash Live
             proactive_audio: false,      // Live docs exclude 3.1 Flash Live
             cached_content: false,       // Live stream caching unsupported
-            audio_only_response: false,  // Allowed ["AUDIO", "TEXT"]
-            async_functions: false,      // Defaulted to blocking tool execution
+            audio_only_response: false,  // modalities pass through; the provider
+            // refuses bad combos (see a_refused_setup_ends_the_run_with_the_providers_reason)
+            async_functions: false, // Defaulted to blocking tool execution
             flat_voice_config: false,
         },
 
@@ -5338,7 +5339,7 @@ mod gemini_38_compatibility_tests {
     fn test_gemini_4_capabilities() {
         let caps = capabilities_for("models/gemini-4-live");
         assert!(caps.configurable_thinking);
-        assert!(caps.affective_dialog);
+        assert!(!caps.affective_dialog);
         assert!(caps.proactive_audio);
         assert!(!caps.cached_content);
         assert!(caps.audio_only_response);
@@ -5362,6 +5363,13 @@ mod gemini_38_compatibility_tests {
             capabilities_for("projects/p/locations/l/publishers/google/models/gemini-3.8-live");
         assert!(!vertex_38.configurable_thinking);
         assert!(!vertex_38.flat_voice_config);
+        // A Vertex 3.1 path resolves the 3.1 entry, not the unknown-model
+        // baseline: modalities pass through and the provider refuses bad
+        // combos, exactly like the Studio id.
+        let vertex_31 = capabilities_for(
+            "projects/p/locations/l/publishers/google/models/gemini-3.1-flash-live-preview",
+        );
+        assert_eq!(vertex_31, capabilities_for("models/gemini-3.1-flash-live-preview"));
     }
 
     #[test]
@@ -5876,7 +5884,11 @@ mod gemini_38_compatibility_tests {
 
     #[test]
     fn test_setup_rejects_affective_dialog_on_excluded_models() {
-        for model in ["models/gemini-3.1-flash-live-preview", "models/unknown-experimental-model"] {
+        for model in [
+            "models/gemini-3.1-flash-live-preview",
+            "models/gemini-4-live",
+            "models/unknown-experimental-model",
+        ] {
             let config = RealtimeConfig::default().with_affective_dialog(true);
             let err =
                 GeminiRealtimeSession::build_setup_message(model, config, None, None).unwrap_err();
