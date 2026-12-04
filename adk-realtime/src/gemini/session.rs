@@ -1068,7 +1068,13 @@ impl GeminiRealtimeSession {
         // chosen dialect still projects schemas (the OpenApiSubset drops
         // `additionalProperties` and composition) — that loss is deliberate
         // per-dialect, not a compile failure.
-        let tools = convert_tools(config.tools.clone(), &schema_cache, adapter.as_ref(), caps)?;
+        let tools = convert_tools(
+            config.tools.clone(),
+            &schema_cache,
+            adapter.as_ref(),
+            caps,
+            thinking_active(&config),
+        )?;
 
         let ws_stream = match &backend {
             GeminiLiveBackend::Studio { api_key, endpoint_url } => {
@@ -2592,13 +2598,19 @@ impl RealtimeSession for GeminiRealtimeSession {
             ))
         })?;
 
+        // Under Thinking, function responses ride NON_BLOCKING tools: a
+        // scheduling hint would re-serialize the turn, so it is omitted.
+        let scheduling = match &*self.active_config.lock() {
+            Some(active) if thinking_active(active) => None,
+            _ => response.scheduling,
+        };
         let msg = GeminiClientMessage {
             tool_response: Some(GeminiToolResponse {
                 function_responses: vec![GeminiFunctionResponse {
                     id: response.call_id,
                     name,
                     response: output,
-                    scheduling: response.scheduling,
+                    scheduling,
                 }],
             }),
             ..Default::default()
@@ -2886,8 +2898,14 @@ impl RealtimeSession for GeminiRealtimeSession {
                 let cache = adk_core::SchemaCache::new();
                 let adapter =
                     adk_gemini::schema_adapter::GeminiSchemaAdapter::with_dialect(self.dialect);
-                let compiled = convert_tools(config.tools.clone(), &cache, &adapter, caps)?
-                    .unwrap_or_default();
+                let compiled = convert_tools(
+                    config.tools.clone(),
+                    &cache,
+                    &adapter,
+                    caps,
+                    thinking_active(&config),
+                )?
+                .unwrap_or_default();
                 update.insert("tools".to_string(), json!({ "tools": compiled }));
             }
         }
@@ -3397,11 +3415,23 @@ pub(crate) fn translate_client_message(
 /// legacy field silently discards every constraint the subset cannot carry —
 /// `additionalProperties`, `allOf`, `if`/`then`, the exclusive bounds — leaving
 /// the model to guess at rules the caller still enforces.
+/// Whether a config activates Thinking at a level that must not block the
+/// turn (`LOW`/`MEDIUM`/`HIGH` in `extra.thinking_level`). `MINIMAL` keeps
+/// the blocking default: it is the no-reasoning intake tier.
+fn thinking_active(config: &RealtimeConfig) -> bool {
+    config.extra.as_ref().and_then(|extra| extra.get("thinking_level")).is_some_and(|level| {
+        level
+            .as_str()
+            .is_some_and(|s| matches!(s.to_ascii_uppercase().as_str(), "LOW" | "MEDIUM" | "HIGH"))
+    })
+}
+
 fn convert_tools(
     tools: Option<Vec<ToolDefinition>>,
     cache: &adk_core::SchemaCache,
     adapter: &dyn adk_core::SchemaAdapter,
     caps: GeminiLiveCapabilities,
+    thinking_active: bool,
 ) -> Result<Option<Vec<Value>>> {
     let Some(tools) = tools else {
         return Ok(None);
@@ -3413,9 +3443,20 @@ fn convert_tools(
             .validate_tool_name(&t.name)
             .map_err(|e| RealtimeError::protocol(format!("Invalid tool name {}: {}", t.name, e)))?;
 
+        // An explicitly BLOCKING tool cannot be honored while Thinking is
+        // active — the turn would stall behind the tool — so fail closed at
+        // setup instead of silently overriding the caller's declaration.
+        if thinking_active && t.behavior == Some(crate::config::ToolBehavior::Blocking) {
+            return Err(RealtimeError::config(format!(
+                "tool '{}' declares BLOCKING behavior, which cannot run under an active thinking_level",
+                t.name
+            )));
+        }
+
         let mut decl = json!({ "name": t.name });
         if caps.async_functions {
-            decl["behavior"] = json!("BLOCKING");
+            decl["behavior"] =
+                if thinking_active { json!("NON_BLOCKING") } else { json!("BLOCKING") };
         }
         if let Some(desc) = &t.description {
             decl["description"] = json!(desc);
@@ -3482,7 +3523,7 @@ mod tests {
             let adapter = adk_gemini::schema_adapter::GeminiSchemaAdapter::with_dialect(dialect);
             let cache = adk_core::SchemaCache::new();
             let caps = capabilities_for("models/gemini-3.1-flash-live-preview");
-            let tools = convert_tools(Some(vec![intake_tool()]), &cache, &adapter, caps)
+            let tools = convert_tools(Some(vec![intake_tool()]), &cache, &adapter, caps, false)
                 .expect("the fixture compiles")
                 .expect("tools were supplied");
             tools[0]["functionDeclarations"][0].clone()
@@ -3492,7 +3533,7 @@ mod tests {
             let adapter = adk_gemini::schema_adapter::GeminiSchemaAdapter::json_schema();
             let cache = adk_core::SchemaCache::new();
             let caps = capabilities_for(model);
-            let tools = convert_tools(Some(vec![tool]), &cache, &adapter, caps)
+            let tools = convert_tools(Some(vec![tool]), &cache, &adapter, caps, false)
                 .expect("the fixture compiles")
                 .expect("tools were supplied");
             tools[0]["functionDeclarations"][0].clone()
@@ -3539,10 +3580,15 @@ mod tests {
             let cache = adk_core::SchemaCache::new();
             let caps = capabilities_for("models/gemini-3.1-flash-live-preview");
 
-            let tools =
-                convert_tools(Some(vec![ToolDefinition::new("hangup")]), &cache, &adapter, caps)
-                    .expect("a parameterless tool compiles")
-                    .expect("tools were supplied");
+            let tools = convert_tools(
+                Some(vec![ToolDefinition::new("hangup")]),
+                &cache,
+                &adapter,
+                caps,
+                false,
+            )
+            .expect("a parameterless tool compiles")
+            .expect("tools were supplied");
             let declaration = &tools[0]["functionDeclarations"][0];
 
             assert_eq!(
@@ -3577,6 +3623,70 @@ mod tests {
                 "models/gemini-3.1-flash-live-preview",
             );
             assert!(legacy.get("behavior").is_none(), "{legacy}");
+        }
+
+        #[test]
+        fn thinking_tools_default_to_non_blocking_and_minimal_keeps_blocking() {
+            let adapter = adk_gemini::schema_adapter::GeminiSchemaAdapter::json_schema();
+            let cache = adk_core::SchemaCache::new();
+            let caps = capabilities_for("models/gemini-4-live");
+            for thinking in [true, false] {
+                let tools = convert_tools(
+                    Some(vec![ToolDefinition::new("request_dispatch")]),
+                    &cache,
+                    &adapter,
+                    caps,
+                    thinking,
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(
+                    tools[0]["functionDeclarations"][0]["behavior"],
+                    json!(if thinking { "NON_BLOCKING" } else { "BLOCKING" })
+                );
+            }
+            // MINIMAL is not an active Thinking level for tool behavior.
+            let minimal = RealtimeConfig {
+                extra: Some(json!({ "thinking_level": "MINIMAL" })),
+                ..Default::default()
+            };
+            assert!(!thinking_active(&minimal));
+            assert!(thinking_active(&RealtimeConfig {
+                extra: Some(json!({ "thinking_level": "low" })),
+                ..Default::default()
+            }));
+        }
+
+        #[test]
+        fn explicit_blocking_tool_is_rejected_under_thinking() {
+            let adapter = adk_gemini::schema_adapter::GeminiSchemaAdapter::json_schema();
+            let cache = adk_core::SchemaCache::new();
+            let caps = capabilities_for("models/gemini-4-live");
+            let err = convert_tools(
+                Some(vec![
+                    ToolDefinition::new("request_dispatch").with_behavior(ToolBehavior::Blocking),
+                ]),
+                &cache,
+                &adapter,
+                caps,
+                true,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("BLOCKING"), "{err}");
+            // The same declaration is honored without Thinking.
+            assert!(
+                convert_tools(
+                    Some(vec![
+                        ToolDefinition::new("request_dispatch")
+                            .with_behavior(ToolBehavior::NonBlocking),
+                    ]),
+                    &cache,
+                    &adapter,
+                    caps,
+                    true,
+                )
+                .is_ok()
+            );
         }
 
         /// Studio keeps its historical dialect unless a caller opts in.
@@ -4898,6 +5008,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tool_response_scheduling_is_omitted_under_thinking() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let _ = tokio_tungstenite::accept_async(stream).await;
+            }
+        });
+        let ws = tokio_tungstenite::connect_async(format!("ws://{addr}")).await.unwrap().0;
+        let (_sink, source) = ws.split();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(10);
+        let writer_task = tokio::spawn(async {});
+        let session = GeminiRealtimeSession::new_for_test(
+            "session-scheduling-thinking".to_string(),
+            format!("ws://{addr}"),
+            "models/gemini-4-live".to_string(),
+            tx,
+            writer_task,
+            source,
+        );
+        *session.active_config.lock() = Some(RealtimeConfig {
+            extra: Some(json!({ "thinking_level": "LOW" })),
+            ..Default::default()
+        });
+        let fc_raw = json!({
+            "toolCall": { "functionCalls": [{ "name": "probe", "id": "call_think_1", "args": {} }] }
+        })
+        .to_string();
+        assert_eq!(session.translate_gemini_event(&fc_raw).unwrap().len(), 1);
+        session
+            .send_tool_response(
+                ToolResponse::new("call_think_1", json!({ "result": "ok" }))
+                    .with_scheduling(FunctionResponseScheduling::WhenIdle),
+            )
+            .await
+            .unwrap();
+        let frame = rx.try_recv().expect("response must reach the write queue");
+        let wire: Value = match frame {
+            Message::Text(text) => serde_json::from_str(&text).unwrap(),
+            other => panic!("expected a text frame, got {other:?}"),
+        };
+        assert!(
+            wire["toolResponse"]["functionResponses"][0].get("scheduling").is_none(),
+            "scheduling must be omitted under Thinking: {wire}"
+        );
+    }
+
+    #[tokio::test]
     async fn test_tool_call_cancellation_evicts_call_names() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -6199,7 +6357,7 @@ mod gemini_38_compatibility_tests {
             }));
 
         let compiled_tools =
-            convert_tools(Some(vec![tool]), &cache, &adapter, caps).expect("compiles");
+            convert_tools(Some(vec![tool]), &cache, &adapter, caps, false).expect("compiles");
 
         let config = RealtimeConfig::default().with_instruction("Hello");
         let message = GeminiRealtimeSession::build_setup_message(
@@ -6970,9 +7128,10 @@ mod teardown_tests {
         let cache = adk_core::SchemaCache::new();
         let adapter = adk_gemini::schema_adapter::GeminiSchemaAdapter::new();
         let caps = capabilities_for("models/gemini-3.1-flash-live-preview");
-        let tools = convert_tools(Some(tool_with_constrained_schema()), &cache, &adapter, caps)
-            .unwrap()
-            .unwrap();
+        let tools =
+            convert_tools(Some(tool_with_constrained_schema()), &cache, &adapter, caps, false)
+                .unwrap()
+                .unwrap();
         let decl = &tools[0]["functionDeclarations"][0];
 
         assert!(decl.get("parameters").is_some(), "{decl}");
@@ -6988,9 +7147,10 @@ mod teardown_tests {
         let cache = adk_core::SchemaCache::new();
         let adapter = adk_gemini::schema_adapter::GeminiSchemaAdapter::json_schema();
         let caps = capabilities_for("models/gemini-3.1-flash-live-preview");
-        let tools = convert_tools(Some(tool_with_constrained_schema()), &cache, &adapter, caps)
-            .unwrap()
-            .unwrap();
+        let tools =
+            convert_tools(Some(tool_with_constrained_schema()), &cache, &adapter, caps, false)
+                .unwrap()
+                .unwrap();
         let decl = &tools[0]["functionDeclarations"][0];
 
         assert!(decl.get("parameters").is_none(), "both fields sent: {decl}");
@@ -7020,9 +7180,14 @@ mod teardown_tests {
         let adapter =
             adk_gemini::schema_adapter::GeminiSchemaAdapter::with_dialect(session.dialect);
         let caps = capabilities_for(&session.reconnect_model);
-        let tools =
-            convert_tools(config.tools.clone(), &adk_core::SchemaCache::new(), &adapter, caps)
-                .unwrap();
+        let tools = convert_tools(
+            config.tools.clone(),
+            &adk_core::SchemaCache::new(),
+            &adapter,
+            caps,
+            false,
+        )
+        .unwrap();
         session.send_setup_with_compiled_tools("models/test", config, tools, None).await.unwrap();
 
         let frame = next_frame(&mut server).await;
@@ -7352,8 +7517,13 @@ mod teardown_tests {
             let adapter =
                 adk_gemini::schema_adapter::GeminiSchemaAdapter::with_dialect(session.dialect);
             let caps = capabilities_for(&session.reconnect_model);
-            let tools =
-                convert_tools(config.tools.clone(), &adk_core::SchemaCache::new(), &adapter, caps)?;
+            let tools = convert_tools(
+                config.tools.clone(),
+                &adk_core::SchemaCache::new(),
+                &adapter,
+                caps,
+                thinking_active(&config),
+            )?;
             session.send_setup_with_compiled_tools(self.model_id(), config, tools, None).await?;
             Ok(Box::new(session))
         }
