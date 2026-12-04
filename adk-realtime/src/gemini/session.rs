@@ -1829,7 +1829,11 @@ impl GeminiRealtimeSession {
     /// context swap racing either could strand a tool response against the
     /// old tool set or land mid-utterance.
     pub fn is_turn_idle(&self) -> bool {
-        self.call_names.lock().len() == 0 && !self.speech_active.load(Ordering::SeqCst)
+        // `activity_open` covers manual-VAD sessions, where an outstanding
+        // `activityStart` (not `speech_active`) marks the user's utterance.
+        self.call_names.lock().len() == 0
+            && !self.speech_active.load(Ordering::SeqCst)
+            && !self.activity_open.load(Ordering::SeqCst)
     }
 
     /// Test entry point: no session, so no per-connection telemetry identity, no
@@ -6071,6 +6075,19 @@ mod gemini_38_compatibility_tests {
             .translate_gemini_event(r#"{"serverContent":{"turnComplete":true}}"#)
             .expect("turnComplete frame translates");
         assert!(session.is_turn_idle(), "a finished turn must release the speech latch");
+    }
+
+    #[tokio::test]
+    async fn test_manual_activity_open_blocks_turn_idle() {
+        // Manual VAD marks an outstanding utterance with `activity_open`,
+        // not `speech_active`; quiescence must respect it.
+        let active = RealtimeConfig::default().with_instruction("Stage 1");
+        let (session, _outbound) = context_update_session(active).await;
+        assert!(session.is_turn_idle());
+        session.activity_open.store(true, Ordering::SeqCst);
+        assert!(!session.is_turn_idle(), "an open manual activity must block quiescence");
+        session.activity_open.store(false, Ordering::SeqCst);
+        assert!(session.is_turn_idle());
     }
 
     #[test]

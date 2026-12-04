@@ -607,6 +607,7 @@ impl RealtimeRunnerBuilder {
             consecutive_tool_failures: Arc::new(AtomicUsize::new(0)),
             circuit_breaker_tripped: Arc::new(AtomicBool::new(false)),
             tool_fence: Arc::new(std::sync::Mutex::new(ToolCallFence::default())),
+            config_update_lock: tokio::sync::Mutex::new(()),
         })
     }
 }
@@ -674,6 +675,10 @@ pub struct RealtimeRunner {
     consecutive_tool_failures: Arc<AtomicUsize>,
     circuit_breaker_tripped: Arc<AtomicBool>,
     tool_fence: Arc<std::sync::Mutex<ToolCallFence>>,
+    /// Serializes `update_session_with_bridge` so two overlapping updates
+    /// cannot both build candidates from the same revision and overwrite
+    /// each other at commit.
+    config_update_lock: tokio::sync::Mutex<()>,
 }
 
 impl RealtimeRunner {
@@ -871,13 +876,23 @@ impl RealtimeRunner {
         config: SessionUpdateConfig,
         bridge_message: Option<String>,
     ) -> Result<()> {
+        // Serialize the whole build-mutate-commit sequence: two overlapping
+        // updates must not both derive candidates from the same revision.
+        let _update_guard = self.config_update_lock.lock().await;
         // Build the candidate locally first. The supervisor's stored config
         // is the recovery replay source, so it must not move until the
         // mutation actually applies: a send error or `RequiresResumption`
         // that never lands would otherwise replay a stage the live session
-        // never adopted.
+        // never adopted. A queued pending resumption holds the desired
+        // config the live session has not adopted yet, so a new delta merges
+        // into that desired config (last-write-wins per field) rather than
+        // the stored one, or it would silently drop the queued fields.
         let base_snapshot = self.supervisor.get_config().await;
-        let mut candidate_config = base_snapshot.config.clone();
+        let pending_config = match &*self.state.read().await {
+            RunnerState::PendingResumption { config, .. } => Some((**config).clone()),
+            _ => None,
+        };
+        let mut candidate_config = pending_config.unwrap_or_else(|| base_snapshot.config.clone());
         Self::merge_config(&mut candidate_config, &config);
 
         let candidate_for_mutate = candidate_config.clone();
@@ -919,7 +934,16 @@ impl RealtimeRunner {
 
         match mutate_res {
             ContextMutationOutcome::Applied => {
-                self.supervisor.update_config(|base| *base = candidate_config).await;
+                self.supervisor.update_config(|base| *base = candidate_config.clone()).await;
+                // A queued resumption still holds the pre-update desired
+                // config; sync it to what was just applied so its drain
+                // cannot replay stale fields over this commit.
+                {
+                    let mut state_guard = self.state.write().await;
+                    if let RunnerState::PendingResumption { config, .. } = &mut *state_guard {
+                        **config = candidate_config;
+                    }
+                }
                 tracing::info!("Context mutated natively mid-flight.");
                 if let Some(msg) = bridge_message {
                     let event = crate::events::ClientEvent::Message {
@@ -953,12 +977,8 @@ impl RealtimeRunner {
                         .await
                     {
                         Ok(_) => {
-                            // The replacement session now runs the queued
-                            // config; only now may the recovery replay source
-                            // adopt it.
-                            self.supervisor
-                                .update_config(|base| *base = queued_snapshot.config.clone())
-                                .await;
+                            // `execute_resumption_with` adopted the queued
+                            // config atomically with publication.
                             if let Some(msg) = bridge_message {
                                 tracing::info!(
                                     "Sending bridge message post-resumption via invoke_write."
@@ -1608,7 +1628,6 @@ impl RealtimeRunner {
             // the pending config at the supervisor's current revision.
             let current = self.supervisor.get_config().await;
             let snapshot = ConfigSnapshot { config: (*config).clone(), revision: current.revision };
-            let committed_config = snapshot.config.clone();
 
             let model = Arc::clone(&self.model);
             let cfg = snapshot.config.clone();
@@ -1621,7 +1640,8 @@ impl RealtimeRunner {
                 .await
             {
                 Ok(_) => {
-                    self.supervisor.update_config(|base| *base = committed_config.clone()).await;
+                    // `execute_resumption_with` adopted the pending config
+                    // atomically with publication.
                     if let Some(msg) = bridge_message {
                         tracing::info!("Sending bridge message post-resumption via invoke_write.");
                         let event = crate::events::ClientEvent::Message {
@@ -2450,6 +2470,42 @@ mod runner_tests {
             matches!(&*state, RunnerState::PendingResumption { config, .. } if config.instruction.as_deref() == Some("Stage 2")),
             "mutation must queue as pending resumption, got {state:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn pending_resumption_fields_survive_the_next_delta() {
+        // Queue voice=Puck while busy, then an instruction-only delta: the
+        // second candidate must merge into the pending desired config, or
+        // Puck is silently dropped when the resumption finally lands.
+        let counts = Arc::new(Counts::default());
+        counts.requires_resumption.store(true, Ordering::SeqCst);
+        let runner = runner_with_session(counts).await;
+        let before = runner.supervisor.get_config().await;
+        *runner.state.write().await = RunnerState::Generating;
+
+        runner
+            .update_session(SessionUpdateConfig(RealtimeConfig::default().with_voice("Puck")))
+            .await
+            .unwrap();
+        runner
+            .update_session(SessionUpdateConfig(
+                RealtimeConfig::default().with_instruction("Stage 2"),
+            ))
+            .await
+            .unwrap();
+
+        let after = runner.supervisor.get_config().await;
+        assert_eq!(after.config.voice, before.config.voice);
+        assert_eq!(after.config.instruction, before.config.instruction);
+        assert_eq!(after.revision, before.revision);
+        let state = runner.state.read().await;
+        match &*state {
+            RunnerState::PendingResumption { config, .. } => {
+                assert_eq!(config.voice.as_deref(), Some("Puck"));
+                assert_eq!(config.instruction.as_deref(), Some("Stage 2"));
+            }
+            other => panic!("Expected PendingResumption, got {other:?}"),
+        }
     }
 
     /// A runner whose `pay` tool counts executions, governed by `config`.

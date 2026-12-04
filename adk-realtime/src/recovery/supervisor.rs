@@ -817,6 +817,12 @@ impl RecoverySupervisor {
                         Arc::new(SessionGeneration::new(next_gen, new_session_arc.clone()));
                     let old = active.session.clone();
                     *state = ManagedState::Serving { active: Arc::clone(&gen_item), planned: None };
+                    // Adopt the queued config in the same write that
+                    // publishes the generation running it: recovery must
+                    // never observe a live generation beside the previous
+                    // config, even for one scheduling window.
+                    config.config = queued_snapshot.config.clone();
+                    config.revision = config.revision.wrapping_add(1);
                     (gen_item, old)
                 }
                 _ => return Err(RealtimeError::NotConnected),
