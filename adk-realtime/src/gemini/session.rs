@@ -67,7 +67,15 @@ pub(crate) struct GeminiLiveCapabilities {
 /// Resolve wire capabilities strictly by model identity.
 pub(crate) fn capabilities_for(model: &str) -> GeminiLiveCapabilities {
     let normalized = normalize_model_id(model);
-    let identifier = normalized.strip_prefix("models/").unwrap_or(&normalized);
+    // Vertex AI paths carry the model after `/models/` inside a resource
+    // name (`.../publishers/google/models/<id>`), while Studio uses the
+    // `models/<id>` prefix or the bare id. Match the trailing segment so
+    // both backends resolve the same capabilities.
+    let identifier = normalized
+        .rsplit_once("/models/")
+        .map(|(_, id)| id)
+        .or_else(|| normalized.strip_prefix("models/"))
+        .unwrap_or(&normalized);
 
     match identifier {
         // Gemini 4 Live accepts `thinkingConfig` at setup on the standard
@@ -827,12 +835,22 @@ pub struct GeminiRealtimeSession {
     /// Whether `voiceActivity` reported the user's speech onset and not yet its end, so the
     /// `interrupted` report of the same speech is not a second speech event.
     speech_active: Arc<AtomicBool>,
-    /// A terminal transport error held back one poll so a flushed stashed
+    /// A terminal outcome held back one poll so a flushed stashed
     /// [`ServerEvent::Usage`] can go out first. `connected` stays `true`
     /// until this is popped: otherwise `events()` would exit on the usage
-    /// frame and drop the error, and downstream recovery would read a
-    /// transport failure as a clean EOF.
-    pending_terminal_error: Arc<ParkingMutex<Option<RealtimeError>>>,
+    /// frame and drop the terminal outcome, and downstream recovery would
+    /// read a transport failure as a clean EOF — or a `next_event()` driver
+    /// would re-poll the dead socket past the end of the stream.
+    terminal: Arc<ParkingMutex<Option<TerminalOutcome>>>,
+}
+
+/// What a terminal frame resolves to once a flushed usage report has gone out.
+#[derive(Debug)]
+enum TerminalOutcome {
+    /// Server Close or clean stream end: the next poll ends the stream.
+    Clean,
+    /// Transport read failure: the next poll surfaces the error.
+    Error(RealtimeError),
 }
 
 const MAX_CALL_NAMES_CAPACITY: usize = 1000;
@@ -963,7 +981,7 @@ impl GeminiRealtimeSession {
             setup_complete_seen: Arc::new(AtomicBool::new(false)),
             last_usage: Arc::new(ParkingMutex::new(None)),
             speech_active: Arc::new(AtomicBool::new(false)),
-            pending_terminal_error: Arc::new(ParkingMutex::new(None)),
+            terminal: Arc::new(ParkingMutex::new(None)),
         }
     }
 
@@ -1189,7 +1207,7 @@ impl GeminiRealtimeSession {
             setup_complete_seen: Arc::new(AtomicBool::new(false)),
             last_usage: Arc::new(ParkingMutex::new(None)),
             speech_active: Arc::new(AtomicBool::new(false)),
-            pending_terminal_error: Arc::new(ParkingMutex::new(None)),
+            terminal: Arc::new(ParkingMutex::new(None)),
         };
 
         session
@@ -1523,7 +1541,6 @@ impl GeminiRealtimeSession {
         Ok(())
     }
 
-    /// Receive and parse the next message.
     /// Take any stashed (deferred) `usageMetadata` and surface it as a final
     /// [`ServerEvent::Usage`]. Called on every terminal receive path: a usage
     /// report that arrived apart from its turn must not be silently lost when
@@ -1544,20 +1561,35 @@ impl GeminiRealtimeSession {
         }
     }
 
+    /// Receive and parse the next message.
+    ///
+    /// Terminal states short-circuit here so a dead transport is never
+    /// re-polled: after a terminal outcome drains, every later call returns
+    /// `None` without touching `receiver` (re-polling a terminated
+    /// `SplitStream` past `None` violates the `Stream` contract, and
+    /// re-reading an errored socket misclassifies the failure downstream).
     async fn receive_raw(&self) -> Option<Result<ServerEvent>> {
-        // First check if there's anything in the queue
+        // First check if there's anything in the queue: queued events precede
+        // the terminal outcome causally, so they drain first.
         {
             let mut queue = self.event_queue.lock();
             if let Some(event) = queue.pop_front() {
                 return Some(Ok(event));
             }
         }
-        // A terminal transport error deferred behind a flushed usage report
-        // ends the stream next: `connected` flips off as it goes out, so
-        // `events()` stops after surfacing it instead of reading a clean EOF.
-        if let Some(err) = self.pending_terminal_error.lock().take() {
+        if !self.connected.load(Ordering::SeqCst) {
+            return None;
+        }
+        // A terminal outcome deferred behind a flushed usage report resolves
+        // here: `connected` flips off as it goes out, so `events()` stops
+        // after surfacing it instead of reading a clean EOF, and a
+        // `next_event()` driver sees Usage-then-terminal in order.
+        if let Some(outcome) = self.terminal.lock().take() {
             self.connected.store(false, Ordering::SeqCst);
-            return Some(Err(err));
+            return match outcome {
+                TerminalOutcome::Clean => None,
+                TerminalOutcome::Error(err) => Some(Err(err)),
+            };
         }
 
         let mut receiver = self.receiver.lock().await;
@@ -1623,12 +1655,15 @@ impl GeminiRealtimeSession {
                             .map(|frame| frame.reason.to_string())
                             .unwrap_or_default(),
                     });
-                    self.connected.store(false, Ordering::SeqCst);
-                    // Abrupt close: flush any stashed usage before the
-                    // stream ends so the final spend report is not lost.
+                    // Server Close ends the stream — but a stashed usage report
+                    // goes out first. The terminal outcome is parked,
+                    // `connected` stays true until the next poll drains it,
+                    // and the dead socket is never re-polled afterwards.
                     if let Some(event) = self.take_stashed_usage_event() {
+                        *self.terminal.lock() = Some(TerminalOutcome::Clean);
                         return Some(Ok(event));
                     }
+                    self.connected.store(false, Ordering::SeqCst);
                     return None;
                 }
                 Some(Ok(msg)) => {
@@ -1642,7 +1677,7 @@ impl GeminiRealtimeSession {
                             %e,
                             "receive failed with stashed usage unflushed; surfacing usage first and deferring the terminal error behind it"
                         );
-                        *self.pending_terminal_error.lock() = Some(err);
+                        *self.terminal.lock() = Some(TerminalOutcome::Error(err));
                         // `connected` stays true: `events()` must keep
                         // polling so the deferred error surfaces next instead
                         // of the stream ending on the usage frame.
@@ -5218,6 +5253,8 @@ mod tests {
 #[cfg(test)]
 mod gemini_38_compatibility_tests {
     use super::*;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
     #[test]
     fn test_gemini_38_capabilities() {
@@ -5270,6 +5307,18 @@ mod gemini_38_compatibility_tests {
         assert!(!capabilities_for("models/gemini-3.8-live-extended-thinking").flat_voice_config);
         assert!(!capabilities_for("models/gemini-3.1-flash-live-preview").flat_voice_config);
         assert!(!capabilities_for("models/unknown-experimental-model").flat_voice_config);
+
+        // Vertex AI resource paths must resolve the same capabilities as the
+        // Studio model id: the trailing segment after `/models/` is the key.
+        let vertex_caps =
+            capabilities_for("projects/p/locations/l/publishers/google/models/gemini-4-live");
+        assert!(vertex_caps.configurable_thinking);
+        assert!(vertex_caps.flat_voice_config);
+        assert!(vertex_caps.proactive_audio);
+        let vertex_38 =
+            capabilities_for("projects/p/locations/l/publishers/google/models/gemini-3.8-live");
+        assert!(!vertex_38.configurable_thinking);
+        assert!(!vertex_38.flat_voice_config);
     }
 
     #[test]
@@ -5486,6 +5535,138 @@ mod gemini_38_compatibility_tests {
             !session.is_connected(),
             "connection must read disconnected after the terminal error"
         );
+    }
+
+    #[tokio::test]
+    async fn test_no_stale_flush_after_inline_usage_then_close() {
+        // Deferred 133, then a turnClose carrying inline 197, then a server
+        // Close: the inline report supersedes the stash, so the close must
+        // end the stream with no second (stale) Usage.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await
+                && let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await
+            {
+                for frame in [
+                    r#"{"usageMetadata":{"promptTokenCount":82,"responseTokenCount":51,"totalTokenCount":133}}"#,
+                    r#"{"serverContent":{"turnComplete":true},"usageMetadata":{"promptTokenCount":120,"responseTokenCount":77,"totalTokenCount":197}}"#,
+                ] {
+                    let _ = ws.send(Message::Text(frame.to_string().into())).await;
+                }
+                let _ = ws.flush().await;
+                let _ = ws
+                    .send(Message::Close(Some(CloseFrame {
+                        code: CloseCode::Normal,
+                        reason: "done".into(),
+                    })))
+                    .await;
+                let _ = ws.flush().await;
+            }
+        });
+        let ws = tokio_tungstenite::connect_async(format!("ws://{}", addr)).await.unwrap().0;
+        let (_sink, source) = ws.split();
+        let (tx, _rx) = tokio::sync::mpsc::channel(10);
+        let writer_task = tokio::spawn(async {});
+        let session = GeminiRealtimeSession::new_for_test(
+            "usage-supersede-close-session".to_string(),
+            format!("ws://{}", addr),
+            "models/gemini-4-live".to_string(),
+            tx,
+            writer_task,
+            source,
+        );
+
+        let collected: Vec<_> = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            session.events().collect::<Vec<_>>(),
+        )
+        .await
+        .expect("event stream must terminate");
+        let usages: Vec<_> = collected
+            .iter()
+            .filter_map(|r| match r {
+                Ok(ServerEvent::Usage { usage, .. }) => Some(usage),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(usages.len(), 1, "exactly one usage report must surface, got {collected:?}");
+        assert_eq!(
+            usages[0].total_token_count,
+            Some(197),
+            "the inline report supersedes the stash, got {collected:?}"
+        );
+        assert!(
+            !session.is_connected(),
+            "connection must read disconnected after the server close"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_close_with_stash_flush_never_repolls_socket() {
+        // Usage-only frame, then a server Close frame while TCP stays open:
+        // Usage, then None — and a further poll must return None promptly
+        // instead of blocking on the live-but-silent socket.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await
+                && let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await
+            {
+                let _ = ws
+                    .send(Message::Text(
+                        r#"{"usageMetadata":{"promptTokenCount":82,"responseTokenCount":51,"totalTokenCount":133}}"#.to_string().into(),
+                    ))
+                    .await;
+                let _ = ws.flush().await;
+                let _ = ws
+                    .send(Message::Close(Some(CloseFrame {
+                        code: CloseCode::Normal,
+                        reason: "done".into(),
+                    })))
+                    .await;
+                let _ = ws.flush().await;
+                // Hold TCP open: a re-poll would block here.
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            }
+        });
+        let ws = tokio_tungstenite::connect_async(format!("ws://{}", addr)).await.unwrap().0;
+        let (_sink, source) = ws.split();
+        let (tx, _rx) = tokio::sync::mpsc::channel(10);
+        let writer_task = tokio::spawn(async {});
+        let session = GeminiRealtimeSession::new_for_test(
+            "usage-close-no-repoll-session".to_string(),
+            format!("ws://{}", addr),
+            "models/gemini-4-live".to_string(),
+            tx,
+            writer_task,
+            source,
+        );
+
+        let first = tokio::time::timeout(std::time::Duration::from_secs(10), session.next_event())
+            .await
+            .expect("first poll must resolve")
+            .expect("stream must yield");
+        assert!(
+            matches!(first, Ok(ServerEvent::Unknown)),
+            "deferred usage surfaces nothing, got {first:?}"
+        );
+        let second = tokio::time::timeout(std::time::Duration::from_secs(10), session.next_event())
+            .await
+            .expect("second poll must resolve")
+            .expect("stream must yield");
+        assert!(
+            matches!(second, Ok(ServerEvent::Usage { .. })),
+            "close must flush the stash, got {second:?}"
+        );
+        let third = tokio::time::timeout(std::time::Duration::from_secs(10), session.next_event())
+            .await
+            .expect("third poll must resolve");
+        assert!(third.is_none(), "terminal drain must end the stream, got {third:?}");
+        let fourth = tokio::time::timeout(std::time::Duration::from_secs(5), session.next_event())
+            .await
+            .expect("post-terminal poll must not block on the open socket");
+        assert!(fourth.is_none(), "dead transport must stay terminated, got {fourth:?}");
     }
 
     #[test]
@@ -5806,7 +5987,7 @@ mod teardown_tests {
             setup_complete_seen: Arc::new(AtomicBool::new(false)),
             last_usage: Arc::new(ParkingMutex::new(None)),
             speech_active: Arc::new(AtomicBool::new(false)),
-            pending_terminal_error: Arc::new(ParkingMutex::new(None)),
+            terminal: Arc::new(ParkingMutex::new(None)),
         };
 
         // Execution of close() must complete quickly despite channel full & writer blocked
@@ -6010,7 +6191,7 @@ mod teardown_tests {
             setup_complete_seen: Arc::new(AtomicBool::new(false)),
             last_usage: Arc::new(ParkingMutex::new(None)),
             speech_active: Arc::new(AtomicBool::new(false)),
-            pending_terminal_error: Arc::new(ParkingMutex::new(None)),
+            terminal: Arc::new(ParkingMutex::new(None)),
         };
 
         (session, server_ws)
