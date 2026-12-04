@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{RealtimeError, Result};
+use crate::events::Usage as EventUsage;
 
 /// Token usage one realtime response reported.
 ///
@@ -147,6 +148,102 @@ impl RealtimeUsage {
         })
     }
 
+    /// Reads the counts a provider-neutral [`Usage`](EventUsage) event
+    /// carries. `None` when it reports no prompt, response, or total count.
+    pub(crate) fn from_event_usage(usage: &EventUsage) -> Option<Self> {
+        if usage.prompt_token_count.is_none()
+            && usage.response_token_count.is_none()
+            && usage.total_token_count.is_none()
+        {
+            return None;
+        }
+        let modality = |details: Option<&Vec<crate::events::ModalityTokenCount>>,
+                        modality: &str|
+         -> Option<u32> {
+            details.and_then(|entries| {
+                entries
+                    .iter()
+                    .find(|entry| {
+                        entry
+                            .modality
+                            .as_deref()
+                            .is_some_and(|reported| reported.eq_ignore_ascii_case(modality))
+                    })
+                    .and_then(|entry| entry.token_count)
+            })
+        };
+        let input_tokens = usage.prompt_token_count.unwrap_or(0);
+        let output_tokens = usage.response_token_count.unwrap_or(0);
+        Some(Self {
+            input_tokens,
+            output_tokens,
+            total_tokens: usage
+                .total_token_count
+                .unwrap_or_else(|| input_tokens.saturating_add(output_tokens)),
+            input_text_tokens: modality(usage.prompt_tokens_details.as_ref(), "TEXT"),
+            input_audio_tokens: modality(usage.prompt_tokens_details.as_ref(), "AUDIO"),
+            cached_input_tokens: usage.cached_content_token_count,
+            output_text_tokens: modality(usage.response_tokens_details.as_ref(), "TEXT"),
+            output_audio_tokens: modality(usage.response_tokens_details.as_ref(), "AUDIO"),
+        })
+    }
+
+    /// The part of a session-cumulative report not already covered by
+    /// `previous`. A lower total is a new session's first report, not a
+    /// negative delta. Returns `None` when this report adds nothing.
+    pub(crate) fn cumulative_delta(self, previous: Option<Self>) -> Option<Self> {
+        let Some(previous) = previous else {
+            return (!self.is_zero()).then_some(self);
+        };
+        if self.total_tokens < previous.total_tokens {
+            return (!self.is_zero()).then_some(self);
+        }
+        let optional_delta = |current: Option<u32>, previous: Option<u32>| match (current, previous)
+        {
+            (Some(current), Some(previous)) => Some(current.saturating_sub(previous)),
+            (Some(current), None) => Some(current),
+            _ => None,
+        };
+        let delta = Self {
+            input_tokens: self.input_tokens.saturating_sub(previous.input_tokens),
+            output_tokens: self.output_tokens.saturating_sub(previous.output_tokens),
+            total_tokens: self.total_tokens.saturating_sub(previous.total_tokens),
+            input_text_tokens: optional_delta(self.input_text_tokens, previous.input_text_tokens),
+            input_audio_tokens: optional_delta(
+                self.input_audio_tokens,
+                previous.input_audio_tokens,
+            ),
+            cached_input_tokens: optional_delta(
+                self.cached_input_tokens,
+                previous.cached_input_tokens,
+            ),
+            output_text_tokens: optional_delta(
+                self.output_text_tokens,
+                previous.output_text_tokens,
+            ),
+            output_audio_tokens: optional_delta(
+                self.output_audio_tokens,
+                previous.output_audio_tokens,
+            ),
+        };
+        (!delta.is_zero()).then_some(delta)
+    }
+
+    fn is_zero(&self) -> bool {
+        self.input_tokens == 0
+            && self.output_tokens == 0
+            && self.total_tokens == 0
+            && [
+                self.input_text_tokens,
+                self.input_audio_tokens,
+                self.cached_input_tokens,
+                self.output_text_tokens,
+                self.output_audio_tokens,
+            ]
+            .into_iter()
+            .all(|count| count.is_none_or(|count| count == 0))
+    }
+
     /// The usage as the [`UsageMetadata`] ADK events carry, priced at `cost_usd` when known.
     pub fn to_usage_metadata(&self, cost_usd: Option<f64>) -> UsageMetadata {
         let signed = |n: u32| i32::try_from(n).unwrap_or(i32::MAX);
@@ -234,6 +331,8 @@ pub(crate) struct ResponseMeter {
     pricing: Option<RealtimePricing>,
     provider: String,
     hold: tokio::sync::Mutex<Option<ModelSpendHold>>,
+    /// Last Gemini session-cumulative report settled by this meter.
+    last_cumulative_usage: tokio::sync::Mutex<Option<RealtimeUsage>>,
 }
 
 impl std::fmt::Debug for ResponseMeter {
@@ -266,6 +365,7 @@ impl ResponseMeter {
             pricing,
             provider: vendor_for_model(model_id).to_string(),
             hold: tokio::sync::Mutex::new(None),
+            last_cumulative_usage: tokio::sync::Mutex::new(None),
         })
     }
 
@@ -292,7 +392,41 @@ impl ResponseMeter {
     /// [`RealtimeError::SpendRefused`] when a hold had to be opened here and the ledger
     /// refused it: the response already happened, so the caller ends the session.
     pub(crate) async fn end_response(&self, response: &Value) -> Result<Option<UsageMetadata>> {
-        let usage = RealtimeUsage::from_response(response);
+        self.settle_usage(RealtimeUsage::from_response(response)).await
+    }
+
+    /// Settles a standalone usage event. Reports with no billable delta do not
+    /// open or consume a hold.
+    ///
+    /// # Errors
+    ///
+    /// [`RealtimeError::SpendRefused`] when a hold had to be opened here and the ledger
+    /// refused it: the response already happened, so the caller ends the session.
+    pub(crate) async fn end_usage(&self, usage: &EventUsage) -> Result<Option<UsageMetadata>> {
+        let Some(usage) = RealtimeUsage::from_event_usage(usage) else {
+            return Ok(None);
+        };
+        self.settle_usage(Some(usage)).await
+    }
+
+    async fn settle_usage(&self, reported: Option<RealtimeUsage>) -> Result<Option<UsageMetadata>> {
+        let mut cumulative_guard: Option<tokio::sync::MutexGuard<'_, Option<RealtimeUsage>>> = None;
+        let mut cumulative_to_store = None;
+        let usage = match reported {
+            Some(current) if self.provider.eq_ignore_ascii_case("gemini") => {
+                let guard = self.last_cumulative_usage.lock().await;
+                let delta = current.cumulative_delta(*guard);
+                cumulative_guard = Some(guard);
+                match delta {
+                    Some(delta) => {
+                        cumulative_to_store = Some(current);
+                        Some(delta)
+                    }
+                    None => return Ok(None),
+                }
+            }
+            other => other,
+        };
         let mut hold = match self.hold.lock().await.take() {
             Some(hold) => hold,
             None => self.reserve().await?,
@@ -307,6 +441,9 @@ impl ResponseMeter {
         };
         hold.observe(&observed);
         hold.settle().await;
+        if let (Some(guard), Some(current)) = (cumulative_guard.as_mut(), cumulative_to_store) {
+            **guard = Some(current);
+        }
         Ok(metadata)
     }
 
@@ -408,5 +545,108 @@ mod tests {
         assert_eq!(ledger.spent(&key, SpendPeriod::Day).await.unwrap(), 50_000);
         let refused = meter.begin_response().await.unwrap_err();
         assert!(matches!(refused, RealtimeError::SpendRefused(_)), "{refused}");
+    }
+
+    fn event_usage(prompt: u32, response: u32, total: u32) -> crate::events::Usage {
+        crate::events::Usage {
+            prompt_token_count: Some(prompt),
+            response_token_count: Some(response),
+            total_token_count: Some(total),
+            cached_content_token_count: None,
+            thoughts_token_count: None,
+            tool_use_prompt_token_count: None,
+            prompt_tokens_details: None,
+            response_tokens_details: None,
+            cache_tokens_details: None,
+            tool_use_prompt_tokens_details: None,
+        }
+    }
+
+    #[test]
+    fn cumulative_delta_treats_lower_total_as_new_session() {
+        let previous = RealtimeUsage {
+            input_tokens: 10,
+            output_tokens: 5,
+            total_tokens: 15,
+            ..Default::default()
+        };
+        let current = RealtimeUsage {
+            input_tokens: 2,
+            output_tokens: 1,
+            total_tokens: 3,
+            ..Default::default()
+        };
+
+        assert_eq!(current.cumulative_delta(Some(previous)), Some(current));
+    }
+
+    #[test]
+    fn cumulative_delta_keeps_newly_appearing_modality_counts() {
+        // A bucket that first appears on a later report (cached tokens kicking
+        // in, or the first audio bucket after a text-only turn) is real spend
+        // at its own rate, not a missing baseline to discard.
+        let previous = RealtimeUsage {
+            input_tokens: 100,
+            output_tokens: 50,
+            total_tokens: 150,
+            input_text_tokens: Some(100),
+            ..Default::default()
+        };
+        let current = RealtimeUsage {
+            input_tokens: 160,
+            output_tokens: 80,
+            total_tokens: 240,
+            input_text_tokens: Some(120),
+            input_audio_tokens: Some(40),
+            cached_input_tokens: Some(30),
+            output_audio_tokens: Some(25),
+            ..Default::default()
+        };
+
+        let delta = current.cumulative_delta(Some(previous)).expect("delta must be reported");
+        assert_eq!(delta.input_text_tokens, Some(20));
+        assert_eq!(delta.input_audio_tokens, Some(40));
+        assert_eq!(delta.cached_input_tokens, Some(30));
+        assert_eq!(delta.output_audio_tokens, Some(25));
+        // A bucket still absent stays absent, not zero-priced.
+        assert_eq!(delta.output_text_tokens, None);
+    }
+
+    #[tokio::test]
+    async fn gemini_cumulative_usage_settles_each_delta_once() {
+        let ledger = Arc::new(InMemorySpendLedger::new(SpendLimits::new()));
+        let config = RunConfig::builder().spend_ledger(ledger.clone()).build();
+        let pricing = RealtimePricing {
+            input_text_micro_usd_per_million: 1_000_000,
+            output_text_micro_usd_per_million: 1_000_000,
+            ..RealtimePricing::default()
+        };
+        let meter =
+            ResponseMeter::for_run(&config, "voice", "agent", "gemini-4-live", Some(pricing))
+                .unwrap();
+        let key = SpendKey::org("voice").with_vendor("gemini");
+
+        let first = meter
+            .end_response(&json!({
+                "usageMetadata": {
+                    "promptTokenCount": 500_000,
+                    "responseTokenCount": 250_000,
+                    "totalTokenCount": 750_000
+                }
+            }))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.cost, Some(0.75));
+        assert_eq!(ledger.spent(&key, SpendPeriod::Day).await.unwrap(), 750_000);
+
+        let duplicate = meter.end_usage(&event_usage(500_000, 250_000, 750_000)).await.unwrap();
+        assert!(duplicate.is_none());
+        assert_eq!(ledger.spent(&key, SpendPeriod::Day).await.unwrap(), 750_000);
+
+        let final_usage =
+            meter.end_usage(&event_usage(1_000_000, 500_000, 1_500_000)).await.unwrap().unwrap();
+        assert_eq!(final_usage.cost, Some(0.75));
+        assert_eq!(ledger.spent(&key, SpendPeriod::Day).await.unwrap(), 1_500_000);
     }
 }

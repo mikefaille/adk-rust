@@ -301,6 +301,7 @@ pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
     ModelCatalogEntry::default("cohere", COHERE_DEFAULT, ModelRole::Balanced),
     ModelCatalogEntry::default("openai-realtime", OPENAI_REALTIME_DEFAULT, ModelRole::Realtime),
     ModelCatalogEntry::default_preview("gemini-live", GEMINI_LIVE_DEFAULT, ModelRole::Realtime),
+    ModelCatalogEntry::preview("gemini-live", "gemini-4-live", ModelRole::Realtime),
     ModelCatalogEntry::active(
         "gemini-live",
         "gemini-live-2.5-flash-native-audio",

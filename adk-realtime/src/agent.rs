@@ -1032,6 +1032,9 @@ impl Agent for RealtimeAgent {
             let mut reply_item: Option<String> = None;
             // Why the provider closed the session, when its close code reports a failure.
             let mut failed_close: Option<crate::session::DisconnectReason> = None;
+            // Gemini reports session-cumulative usage; without a ledger meter,
+            // ResponseDone reports must be converted to per-response deltas.
+            let mut last_cumulative_usage: Option<RealtimeUsage> = None;
             loop {
                 let event = session.next_event().await;
 
@@ -1453,15 +1456,73 @@ impl Agent for RealtimeAgent {
                                             return;
                                         }
                                     },
-                                    None => RealtimeUsage::from_response(&response).map(|usage| {
-                                        usage.to_usage_metadata(pricing.map(|pricing| pricing.cost_usd(&usage)))
-                                    }),
+                                    None => {
+                                        let current = RealtimeUsage::from_response(&response);
+                                        let usage = match current {
+                                            Some(current)
+                                                if response.get("usageMetadata").is_some() =>
+                                            {
+                                                let delta = current
+                                                    .cumulative_delta(last_cumulative_usage);
+                                                last_cumulative_usage = Some(current);
+                                                delta
+                                            }
+                                            other => other,
+                                        };
+                                        usage.map(|usage| {
+                                            usage.to_usage_metadata(
+                                                pricing.map(|pricing| pricing.cost_usd(&usage)),
+                                            )
+                                        })
+                                    }
                                 };
-                                if let Some(usage) = usage {
+                                // ResponseDone always closes the turn — even when this
+                                // response adds no new usage (a duplicate cumulative
+                                // report, or none at all). The completion signal must
+                                // fire regardless, with usage attached when there is
+                                // any; gating it on new usage would leave
+                                // duplicate-report turns with no end-of-turn event.
+                                let mut usage_event = Event::new(&invocation_id);
+                                usage_event.author = agent_name.clone();
+                                usage_event.llm_response.usage_metadata = usage;
+                                usage_event.llm_response.turn_complete = true;
+                                yield Ok(usage_event);
+                            }
+
+                            ServerEvent::Usage { usage, .. } => {
+                                let usage_metadata = match &meter {
+                                    Some(meter) => match meter.end_usage(&usage).await {
+                                        Ok(usage) => usage,
+                                        Err(e) => {
+                                            yield Err(AdkError::model(e.to_string()));
+                                            let _ = session.close().await;
+                                            return;
+                                        }
+                                    },
+                                    None => {
+                                        let mut metadata = None;
+                                        if let Some(current) =
+                                            RealtimeUsage::from_event_usage(&usage)
+                                        {
+                                            if let Some(delta) =
+                                                current.cumulative_delta(last_cumulative_usage)
+                                            {
+                                                metadata = Some(delta.to_usage_metadata(
+                                                    pricing.map(|pricing| pricing.cost_usd(&delta)),
+                                                ));
+                                            }
+                                            last_cumulative_usage = Some(current);
+                                        }
+                                        metadata
+                                    }
+                                };
+                                if let Some(usage_metadata) = usage_metadata {
                                     let mut usage_event = Event::new(&invocation_id);
                                     usage_event.author = agent_name.clone();
-                                    usage_event.llm_response.usage_metadata = Some(usage);
-                                    usage_event.llm_response.turn_complete = true;
+                                    usage_event.llm_response.usage_metadata = Some(usage_metadata);
+                                    // Not turn_complete: a Usage report can arrive
+                                    // mid-turn (e.g. on a toolCall frame); ResponseDone
+                                    // owns the end-of-turn signal.
                                     yield Ok(usage_event);
                                 }
                             }
