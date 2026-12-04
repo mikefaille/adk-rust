@@ -62,6 +62,10 @@ pub(crate) struct GeminiLiveCapabilities {
     /// gemini-4-live (including replicated `voice_...` ids); 3.8 keeps the
     /// nested form for rollback.
     pub flat_voice_config: bool,
+    /// Native `BidiGenerateContentContextUpdate` support: `systemInstruction`
+    /// and the wrapped `tools` shape swap in place on the open socket. Proven
+    /// only on gemini-4-live; every other model keeps the resumption path.
+    pub native_context_update: bool,
 }
 
 /// Resolve wire capabilities strictly by model identity.
@@ -90,6 +94,7 @@ pub(crate) fn capabilities_for(model: &str) -> GeminiLiveCapabilities {
             audio_only_response: true,   // Output modality must be AUDIO
             async_functions: true,       // NON_BLOCKING wire behavior supported
             flat_voice_config: true,     // speechConfig.voiceConfig.voice accepted
+            native_context_update: true, // contextUpdate swaps proven on this model
         },
 
         // Standard Gemini 3.8 Live: interleaved reasoning, audio-only, async functions by default
@@ -101,6 +106,7 @@ pub(crate) fn capabilities_for(model: &str) -> GeminiLiveCapabilities {
             audio_only_response: true,    // Output modality must be AUDIO
             async_functions: true,        // NON_BLOCKING wire behavior supported
             flat_voice_config: false,     // rollback keeps prebuiltVoiceConfig.voiceName
+            native_context_update: false,
         },
 
         // Gemini 3.8 Live Extended Thinking: supports thinking_config, requires async tools
@@ -112,6 +118,7 @@ pub(crate) fn capabilities_for(model: &str) -> GeminiLiveCapabilities {
             audio_only_response: true,
             async_functions: true,
             flat_voice_config: false,
+            native_context_update: false,
         },
 
         // Legacy 3.1 Flash Live Preview
@@ -124,6 +131,7 @@ pub(crate) fn capabilities_for(model: &str) -> GeminiLiveCapabilities {
             // refuses bad combos (see a_refused_setup_ends_the_run_with_the_providers_reason)
             async_functions: false, // Defaulted to blocking tool execution
             flat_voice_config: false,
+            native_context_update: false,
         },
 
         // Safe baseline for unknown / experimental live endpoints
@@ -135,6 +143,7 @@ pub(crate) fn capabilities_for(model: &str) -> GeminiLiveCapabilities {
             audio_only_response: true,
             async_functions: false,
             flat_voice_config: false,
+            native_context_update: false,
         },
     }
 }
@@ -291,6 +300,8 @@ pub(crate) struct GeminiClientMessage<'a> {
     tool_response: Option<GeminiToolResponse>,
     #[serde(skip_serializing_if = "Option::is_none")]
     client_content: Option<GeminiClientContent>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_update: Option<Value>,
 }
 
 /// Configuration for Gemini 3.8 Live session resumption.
@@ -836,6 +847,12 @@ pub struct GeminiRealtimeSession {
     /// Whether `voiceActivity` reported the user's speech onset and not yet its end, so the
     /// `interrupted` report of the same speech is not a second speech event.
     speech_active: Arc<AtomicBool>,
+    /// The config this connection's `setup` frame carried, updated only after
+    /// a native context update is accepted into the outbound queue. Recovery
+    /// replays the supervisor's snapshot, so this mirrors it per connection:
+    /// it is the baseline `mutate_context` diffs against for the setup-only
+    /// fields (`thinkingLevel`, `silenceDurationMs`) it must refuse natively.
+    active_config: Arc<ParkingMutex<Option<RealtimeConfig>>>,
     /// A terminal outcome held back one poll so a flushed stashed
     /// [`ServerEvent::Usage`] can go out first. `connected` stays `true`
     /// until this is popped: otherwise `events()` would exit on the usage
@@ -890,7 +907,6 @@ impl CallNamesMap {
         removed
     }
 
-    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.map.len()
     }
@@ -982,6 +998,7 @@ impl GeminiRealtimeSession {
             setup_complete_seen: Arc::new(AtomicBool::new(false)),
             last_usage: Arc::new(ParkingMutex::new(None)),
             speech_active: Arc::new(AtomicBool::new(false)),
+            active_config: Arc::new(ParkingMutex::new(None)),
             terminal: Arc::new(ParkingMutex::new(None)),
         }
     }
@@ -1208,6 +1225,7 @@ impl GeminiRealtimeSession {
             setup_complete_seen: Arc::new(AtomicBool::new(false)),
             last_usage: Arc::new(ParkingMutex::new(None)),
             speech_active: Arc::new(AtomicBool::new(false)),
+            active_config: Arc::new(ParkingMutex::new(Some(config.clone()))),
             terminal: Arc::new(ParkingMutex::new(None)),
         };
 
@@ -1806,6 +1824,18 @@ impl GeminiRealtimeSession {
         self.call_names.lock().len()
     }
 
+    /// Whether the turn is quiescent for a native context update: no tool
+    /// call is awaiting its response and no user speech is in flight. A
+    /// context swap racing either could strand a tool response against the
+    /// old tool set or land mid-utterance.
+    pub fn is_turn_idle(&self) -> bool {
+        // `activity_open` covers manual-VAD sessions, where an outstanding
+        // `activityStart` (not `speech_active`) marks the user's utterance.
+        self.call_names.lock().len() == 0
+            && !self.speech_active.load(Ordering::SeqCst)
+            && !self.activity_open.load(Ordering::SeqCst)
+    }
+
     /// Test entry point: no session, so no per-connection telemetry identity, no
     /// speech-onset latch, and no usage stash. `voiceActivity` still translates —
     /// it carries its own offset — but an `interrupted` never synthesizes a
@@ -1877,6 +1907,13 @@ impl GeminiRealtimeSession {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let has_usage = value.get("usageMetadata").is_some();
+        if turn_complete {
+            // A finished turn ends any barge-in onset: `interrupted` can
+            // latch `speech_active` without a following `voiceActivity`
+            // ACTIVITY_END, and without this the latch would wedge
+            // `is_turn_idle()` false for the rest of the connection.
+            self.speech_active.store(false, Ordering::SeqCst);
+        }
         // A report that belongs to a response that closes later: stashed, not emitted.
         // `turnComplete` with inline counts is reported immediately by the core.
         // A `toolCall` frame does not close the turn — the model continues after
@@ -2799,10 +2836,81 @@ impl RealtimeSession for GeminiRealtimeSession {
         &self,
         config: crate::config::RealtimeConfig,
     ) -> Result<ContextMutationOutcome> {
+        let caps = capabilities_for(&self.reconnect_model);
+        if !caps.native_context_update {
+            return Ok(ContextMutationOutcome::RequiresResumption(Box::new(config)));
+        }
+        if !self.is_turn_idle() {
+            return Err(RealtimeError::provider(
+                "context mutation requires turn quiescence (no in-flight tool call or speech)",
+            ));
+        }
+
+        let active = self.active_config.lock().clone();
+        if let Some(active) = &active {
+            // `generationConfig.thinkingLevel` and `realtimeInputConfig` are
+            // setup-only on the wire (1007 on `contextUpdate`); any change to
+            // them — or to any field other than instruction/tools — needs a
+            // fresh setup, not a native swap.
+            let mut candidate_cmp = config.clone();
+            let active_cmp = active.clone();
+            candidate_cmp.instruction = active_cmp.instruction.clone();
+            candidate_cmp.tools = active_cmp.tools.clone();
+            if candidate_cmp != active_cmp
+                || config.instruction.is_none() && active.instruction.is_some()
+            {
+                return Ok(ContextMutationOutcome::RequiresResumption(Box::new(config)));
+            }
+        }
+
+        // Build the wrapped frame: only fields that actually changed ride
+        // it, so a no-op mutation sends nothing.
+        let mut update = serde_json::Map::new();
+        let instruction_changed =
+            active.as_ref().is_none_or(|a| a.instruction != config.instruction);
+        if instruction_changed && let Some(text) = &config.instruction {
+            update.insert("systemInstruction".to_string(), json!({ "parts": [{ "text": text }] }));
+        }
+        // `None` and `Some(vec![])` both mean "no tools": they must compare
+        // equal, or a config that merely re-spells emptiness sends a no-op
+        // clear frame (and invalidates the prompt prefix cache for nothing).
+        let tools_empty =
+            |tools: &Option<Vec<ToolDefinition>>| tools.as_ref().is_none_or(Vec::is_empty);
+        let tools_changed = active.as_ref().is_none_or(|a| {
+            !(tools_empty(&a.tools) && tools_empty(&config.tools)) && a.tools != config.tools
+        });
+        if tools_changed {
+            if tools_empty(&config.tools) {
+                update.insert("tools".to_string(), json!({ "tools": [] }));
+            } else {
+                let cache = adk_core::SchemaCache::new();
+                let adapter =
+                    adk_gemini::schema_adapter::GeminiSchemaAdapter::with_dialect(self.dialect);
+                let compiled = convert_tools(config.tools.clone(), &cache, &adapter, caps)?
+                    .unwrap_or_default();
+                update.insert("tools".to_string(), json!({ "tools": compiled }));
+            }
+        }
+        if update.is_empty() {
+            *self.active_config.lock() = Some(config);
+            return Ok(ContextMutationOutcome::Applied);
+        }
+
+        // Log hygiene: the instruction text is caller prompt content — only
+        // its length and which fields changed may reach the logs.
         tracing::info!(
-            "Gemini API does not support native mid-flight context swaps; signalling resumption needed."
+            instruction_bytes = config.instruction.as_ref().map_or(0, String::len),
+            instruction_changed,
+            tools_changed,
+            "sending Gemini Live contextUpdate"
         );
-        Ok(ContextMutationOutcome::RequiresResumption(Box::new(config)))
+        let frame = GeminiClientMessage {
+            context_update: Some(Value::Object(update)),
+            ..Default::default()
+        };
+        self.send_raw(&frame).await?;
+        *self.active_config.lock() = Some(config);
+        Ok(ContextMutationOutcome::Applied)
     }
 }
 
@@ -5345,9 +5453,11 @@ mod gemini_38_compatibility_tests {
         assert!(caps.audio_only_response);
         assert!(caps.async_functions);
         assert!(caps.flat_voice_config);
+        assert!(caps.native_context_update);
 
         // The 3.8 rollback target must keep the nested voice form.
         assert!(!capabilities_for("models/gemini-3.8-live").flat_voice_config);
+        assert!(!capabilities_for("models/gemini-3.8-live").native_context_update);
         assert!(!capabilities_for("models/gemini-3.8-live-extended-thinking").flat_voice_config);
         assert!(!capabilities_for("models/gemini-3.1-flash-live-preview").flat_voice_config);
         assert!(!capabilities_for("models/unknown-experimental-model").flat_voice_config);
@@ -5822,6 +5932,164 @@ mod gemini_38_compatibility_tests {
         assert!(!session.is_connected(), "close() must leave the session disconnected");
     }
 
+    async fn context_update_session(
+        active: RealtimeConfig,
+    ) -> (GeminiRealtimeSession, tokio::sync::mpsc::Receiver<Message>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let _ = tokio_tungstenite::accept_async(stream).await;
+            }
+        });
+        let ws = tokio_tungstenite::connect_async(format!("ws://{}", addr)).await.unwrap().0;
+        let (_sink, source) = ws.split();
+        let (tx, rx) = tokio::sync::mpsc::channel(10);
+        let writer_task = tokio::spawn(async {});
+        let session = GeminiRealtimeSession::new_for_test(
+            "context-update-session".to_string(),
+            format!("ws://{}", addr),
+            "models/gemini-4-live".to_string(),
+            tx,
+            writer_task,
+            source,
+        );
+        *session.active_config.lock() = Some(active);
+        (session, rx)
+    }
+
+    #[tokio::test]
+    async fn test_mutate_context_sends_wrapped_system_instruction_and_tools() {
+        let active = RealtimeConfig::default().with_instruction("Stage 1 instructions");
+        let (session, mut outbound) = context_update_session(active).await;
+        let candidate =
+            RealtimeConfig::default().with_instruction("Stage 2 instructions").with_tools(vec![
+                ToolDefinition::new("submit_result")
+                    .with_description("Submit the stage result")
+                    .with_parameters(json!({
+                        "type": "object",
+                        "properties": { "ok": { "type": "boolean" } }
+                    })),
+            ]);
+
+        let outcome = session.mutate_context(candidate.clone()).await.unwrap();
+        assert!(matches!(outcome, ContextMutationOutcome::Applied), "{outcome:?}");
+        let frame = outbound.recv().await.expect("contextUpdate frame must be queued");
+        let text = match frame {
+            Message::Text(text) => text.to_string(),
+            other => panic!("expected text frame, got {other:?}"),
+        };
+        let sent: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            sent["contextUpdate"]["systemInstruction"],
+            json!({ "parts": [{ "text": "Stage 2 instructions" }] })
+        );
+        let tools = &sent["contextUpdate"]["tools"]["tools"];
+        assert!(tools.is_array(), "tools must use the wrapped Tools shape: {sent}");
+        assert_eq!(tools[0]["functionDeclarations"][0]["name"], json!("submit_result"));
+        // Session baseline moves only after the frame is queued.
+        assert_eq!(session.active_config.lock().as_ref(), Some(&candidate));
+    }
+
+    #[tokio::test]
+    async fn test_mutate_context_clears_tools_with_empty_wrapper() {
+        let active = RealtimeConfig::default()
+            .with_instruction("Stage 1 instructions")
+            .with_tools(vec![ToolDefinition::new("submit_result")]);
+        let (session, mut outbound) = context_update_session(active).await;
+        let mut candidate = RealtimeConfig::default().with_instruction("Stage 1 instructions");
+        candidate.tools = None;
+
+        let outcome = session.mutate_context(candidate).await.unwrap();
+        assert!(matches!(outcome, ContextMutationOutcome::Applied), "{outcome:?}");
+        let frame = outbound.recv().await.expect("contextUpdate frame must be queued");
+        let text = match frame {
+            Message::Text(text) => text.to_string(),
+            other => panic!("expected text frame, got {other:?}"),
+        };
+        let sent: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(sent["contextUpdate"]["tools"], json!({ "tools": [] }));
+        assert!(sent["contextUpdate"].get("systemInstruction").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_mutate_context_requires_resumption_for_setup_only_changes() {
+        // thinkingLevel change
+        let active = RealtimeConfig::default().with_instruction("Stage 1");
+        let (session, mut outbound) = context_update_session(active).await;
+        let candidate = RealtimeConfig {
+            extra: Some(json!({ "thinking_level": "LOW" })),
+            ..RealtimeConfig::default().with_instruction("Stage 1")
+        };
+        let outcome = session.mutate_context(candidate).await.unwrap();
+        assert!(matches!(outcome, ContextMutationOutcome::RequiresResumption(_)), "{outcome:?}");
+        assert!(outbound.try_recv().is_err(), "no frame may be sent for a setup-only change");
+
+        // silenceDurationMs change
+        let active = RealtimeConfig::default().with_instruction("Stage 1");
+        let (session, mut outbound) = context_update_session(active).await;
+        let candidate = RealtimeConfig {
+            turn_detection: Some(
+                crate::config::VadConfig::server_vad().with_silence_duration(1200),
+            ),
+            ..RealtimeConfig::default().with_instruction("Stage 1")
+        };
+        let outcome = session.mutate_context(candidate).await.unwrap();
+        assert!(matches!(outcome, ContextMutationOutcome::RequiresResumption(_)), "{outcome:?}");
+        assert!(outbound.try_recv().is_err(), "no frame may be sent for a setup-only change");
+    }
+
+    #[tokio::test]
+    async fn test_mutate_context_refuses_to_race_an_in_flight_tool_call() {
+        let active = RealtimeConfig::default().with_instruction("Stage 1");
+        let (session, mut outbound) = context_update_session(active).await;
+        session.call_names.lock().insert("call-1".to_string(), "submit_result".to_string());
+        assert!(!session.is_turn_idle());
+
+        let err = session
+            .mutate_context(RealtimeConfig::default().with_instruction("Stage 2"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("quiescence"), "{err}");
+        assert!(
+            outbound.try_recv().is_err(),
+            "no frame may be sent while a tool call is in flight"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_turn_complete_clears_speech_latch_after_interrupted() {
+        // `interrupted` synthesizes a barge-in onset and latches speech; no
+        // `voiceActivity` ACTIVITY_END follows. The turn finishing must
+        // release the latch or `is_turn_idle()` wedges false forever.
+        let active = RealtimeConfig::default().with_instruction("Stage 1");
+        let (session, _outbound) = context_update_session(active).await;
+        assert!(session.is_turn_idle());
+
+        session
+            .translate_gemini_event(r#"{"serverContent":{"interrupted":true}}"#)
+            .expect("interrupted frame translates");
+        assert!(!session.is_turn_idle(), "barge-in onset must latch speech activity");
+
+        session
+            .translate_gemini_event(r#"{"serverContent":{"turnComplete":true}}"#)
+            .expect("turnComplete frame translates");
+        assert!(session.is_turn_idle(), "a finished turn must release the speech latch");
+    }
+
+    #[tokio::test]
+    async fn test_manual_activity_open_blocks_turn_idle() {
+        // Manual VAD marks an outstanding utterance with `activity_open`,
+        // not `speech_active`; quiescence must respect it.
+        let active = RealtimeConfig::default().with_instruction("Stage 1");
+        let (session, _outbound) = context_update_session(active).await;
+        assert!(session.is_turn_idle());
+        session.activity_open.store(true, Ordering::SeqCst);
+        assert!(!session.is_turn_idle(), "an open manual activity must block quiescence");
+        session.activity_open.store(false, Ordering::SeqCst);
+        assert!(session.is_turn_idle());
+    }
+
     #[test]
     fn test_setup_emits_proactivity_on_supported_model() {
         let config = RealtimeConfig::default().with_proactive_audio(true);
@@ -6144,6 +6412,7 @@ mod teardown_tests {
             setup_complete_seen: Arc::new(AtomicBool::new(false)),
             last_usage: Arc::new(ParkingMutex::new(None)),
             speech_active: Arc::new(AtomicBool::new(false)),
+            active_config: Arc::new(ParkingMutex::new(None)),
             terminal: Arc::new(ParkingMutex::new(None)),
         };
 
@@ -6348,6 +6617,7 @@ mod teardown_tests {
             setup_complete_seen: Arc::new(AtomicBool::new(false)),
             last_usage: Arc::new(ParkingMutex::new(None)),
             speech_active: Arc::new(AtomicBool::new(false)),
+            active_config: Arc::new(ParkingMutex::new(None)),
             terminal: Arc::new(ParkingMutex::new(None)),
         };
 
