@@ -1516,7 +1516,9 @@ impl Agent for RealtimeAgent {
                                     let mut usage_event = Event::new(&invocation_id);
                                     usage_event.author = agent_name.clone();
                                     usage_event.llm_response.usage_metadata = Some(usage_metadata);
-                                    usage_event.llm_response.turn_complete = true;
+                                    // Not turn_complete: a Usage report can arrive
+                                    // mid-turn (e.g. on a toolCall frame); ResponseDone
+                                    // owns the end-of-turn signal.
                                     yield Ok(usage_event);
                                 }
                             }

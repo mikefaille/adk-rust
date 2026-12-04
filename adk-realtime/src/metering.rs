@@ -201,6 +201,7 @@ impl RealtimeUsage {
         let optional_delta = |current: Option<u32>, previous: Option<u32>| match (current, previous)
         {
             (Some(current), Some(previous)) => Some(current.saturating_sub(previous)),
+            (Some(current), None) => Some(current),
             _ => None,
         };
         let delta = Self {
@@ -577,6 +578,38 @@ mod tests {
         };
 
         assert_eq!(current.cumulative_delta(Some(previous)), Some(current));
+    }
+
+    #[test]
+    fn cumulative_delta_keeps_newly_appearing_modality_counts() {
+        // A bucket that first appears on a later report (cached tokens kicking
+        // in, or the first audio bucket after a text-only turn) is real spend
+        // at its own rate, not a missing baseline to discard.
+        let previous = RealtimeUsage {
+            input_tokens: 100,
+            output_tokens: 50,
+            total_tokens: 150,
+            input_text_tokens: Some(100),
+            ..Default::default()
+        };
+        let current = RealtimeUsage {
+            input_tokens: 160,
+            output_tokens: 80,
+            total_tokens: 240,
+            input_text_tokens: Some(120),
+            input_audio_tokens: Some(40),
+            cached_input_tokens: Some(30),
+            output_audio_tokens: Some(25),
+            ..Default::default()
+        };
+
+        let delta = current.cumulative_delta(Some(previous)).expect("delta must be reported");
+        assert_eq!(delta.input_text_tokens, Some(20));
+        assert_eq!(delta.input_audio_tokens, Some(40));
+        assert_eq!(delta.cached_input_tokens, Some(30));
+        assert_eq!(delta.output_audio_tokens, Some(25));
+        // A bucket still absent stays absent, not zero-priced.
+        assert_eq!(delta.output_text_tokens, None);
     }
 
     #[tokio::test]
