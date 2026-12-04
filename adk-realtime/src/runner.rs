@@ -881,9 +881,41 @@ impl RealtimeRunner {
         Self::merge_config(&mut candidate_config, &config);
 
         let candidate_for_mutate = candidate_config.clone();
-        let mutate_res = self
-            .invoke_write(|s| async move { s.mutate_context(candidate_for_mutate).await })
-            .await?;
+        // Mutate directly on the admitted generation, not through
+        // `invoke_write`: a non-transport precondition (e.g. a quiescence
+        // refusal) must return cleanly without `report_failure`, or it
+        // would tear down a healthy socket. Only transport/send failures
+        // take the write-failure path.
+        let gen_item = match self.supervisor.admit_write().await {
+            Ok(item) => item,
+            Err(err) => {
+                return Err(RealtimeError::write_failed(
+                    Arc::new(err),
+                    crate::DeliveryCertainty::NotAttempted,
+                ));
+            }
+        };
+        let mutate_res = match gen_item.session.mutate_context(candidate_for_mutate).await {
+            Ok(outcome) => outcome,
+            Err(err)
+                if matches!(
+                    err,
+                    RealtimeError::ConnectionError(_) | RealtimeError::MessageError(_)
+                ) =>
+            {
+                let err_arc = Arc::new(err);
+                let report = FailureReport {
+                    generation: gen_item.id,
+                    cause: RecoveryCause::WriteFailed(err_arc.clone()),
+                };
+                let _ = self.supervisor.report_failure(report).await;
+                return Err(RealtimeError::write_failed(
+                    err_arc,
+                    crate::DeliveryCertainty::Indeterminate,
+                ));
+            }
+            Err(err) => return Err(err),
+        };
 
         match mutate_res {
             ContextMutationOutcome::Applied => {
@@ -2386,6 +2418,14 @@ mod runner_tests {
             .await
             .unwrap_err();
         assert!(!err.to_string().is_empty());
+        // A non-transport precondition refusal must surface cleanly — never
+        // as a write failure, which would report a transport failure and
+        // tear down a healthy session.
+        assert!(
+            matches!(err, RealtimeError::ProviderError(_)),
+            "quiescence-style refusal must not become a write failure: {err:?}"
+        );
+        assert_eq!(runner.supervisor.status().await, TransportStatus::Healthy);
         let after = runner.supervisor.get_config().await;
         assert_eq!(after.config.instruction, before.config.instruction);
         assert_eq!(after.revision, before.revision);

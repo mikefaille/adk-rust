@@ -1903,6 +1903,13 @@ impl GeminiRealtimeSession {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let has_usage = value.get("usageMetadata").is_some();
+        if turn_complete {
+            // A finished turn ends any barge-in onset: `interrupted` can
+            // latch `speech_active` without a following `voiceActivity`
+            // ACTIVITY_END, and without this the latch would wedge
+            // `is_turn_idle()` false for the rest of the connection.
+            self.speech_active.store(false, Ordering::SeqCst);
+        }
         // A report that belongs to a response that closes later: stashed, not emitted.
         // `turnComplete` with inline counts is reported immediately by the core.
         // A `toolCall` frame does not close the turn — the model continues after
@@ -2860,14 +2867,25 @@ impl RealtimeSession for GeminiRealtimeSession {
         if instruction_changed && let Some(text) = &config.instruction {
             update.insert("systemInstruction".to_string(), json!({ "parts": [{ "text": text }] }));
         }
-        let tools_changed = active.as_ref().is_none_or(|a| a.tools != config.tools);
+        // `None` and `Some(vec![])` both mean "no tools": they must compare
+        // equal, or a config that merely re-spells emptiness sends a no-op
+        // clear frame (and invalidates the prompt prefix cache for nothing).
+        let tools_empty =
+            |tools: &Option<Vec<ToolDefinition>>| tools.as_ref().is_none_or(Vec::is_empty);
+        let tools_changed = active.as_ref().is_none_or(|a| {
+            !(tools_empty(&a.tools) && tools_empty(&config.tools)) && a.tools != config.tools
+        });
         if tools_changed {
-            let cache = adk_core::SchemaCache::new();
-            let adapter =
-                adk_gemini::schema_adapter::GeminiSchemaAdapter::with_dialect(self.dialect);
-            let compiled =
-                convert_tools(config.tools.clone(), &cache, &adapter, caps)?.unwrap_or_default();
-            update.insert("tools".to_string(), json!({ "tools": compiled }));
+            if tools_empty(&config.tools) {
+                update.insert("tools".to_string(), json!({ "tools": [] }));
+            } else {
+                let cache = adk_core::SchemaCache::new();
+                let adapter =
+                    adk_gemini::schema_adapter::GeminiSchemaAdapter::with_dialect(self.dialect);
+                let compiled = convert_tools(config.tools.clone(), &cache, &adapter, caps)?
+                    .unwrap_or_default();
+                update.insert("tools".to_string(), json!({ "tools": compiled }));
+            }
         }
         if update.is_empty() {
             *self.active_config.lock() = Some(config);
@@ -6033,6 +6051,26 @@ mod gemini_38_compatibility_tests {
             outbound.try_recv().is_err(),
             "no frame may be sent while a tool call is in flight"
         );
+    }
+
+    #[tokio::test]
+    async fn test_turn_complete_clears_speech_latch_after_interrupted() {
+        // `interrupted` synthesizes a barge-in onset and latches speech; no
+        // `voiceActivity` ACTIVITY_END follows. The turn finishing must
+        // release the latch or `is_turn_idle()` wedges false forever.
+        let active = RealtimeConfig::default().with_instruction("Stage 1");
+        let (session, _outbound) = context_update_session(active).await;
+        assert!(session.is_turn_idle());
+
+        session
+            .translate_gemini_event(r#"{"serverContent":{"interrupted":true}}"#)
+            .expect("interrupted frame translates");
+        assert!(!session.is_turn_idle(), "barge-in onset must latch speech activity");
+
+        session
+            .translate_gemini_event(r#"{"serverContent":{"turnComplete":true}}"#)
+            .expect("turnComplete frame translates");
+        assert!(session.is_turn_idle(), "a finished turn must release the speech latch");
     }
 
     #[test]
