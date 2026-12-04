@@ -1883,7 +1883,7 @@ impl GeminiRealtimeSession {
         // mid-turn report. (The core returns call events early on that path
         // without surfacing usage, so without deferral those counts would be
         // dropped entirely.)
-        let defer_usage = has_usage && ((has_content && !turn_complete) || !has_content);
+        let defer_usage = has_usage && (!has_content || !turn_complete);
         if defer_usage {
             if let Some(usage) = value.get("usageMetadata") {
                 // An empty `usageMetadata: {}` carries no counts; it must not
