@@ -1568,6 +1568,34 @@ impl GeminiRealtimeSession {
     /// `None` without touching `receiver` (re-polling a terminated
     /// `SplitStream` past `None` violates the `Stream` contract, and
     /// re-reading an errored socket misclassifies the failure downstream).
+    /// Drain a parked terminal outcome (or stashed usage on a dead session)
+    /// without touching the socket. `Some(..)` means the caller must return
+    /// that value; `None` means it may proceed to poll the receiver.
+    fn drain_terminal(&self) -> Option<Option<Result<ServerEvent>>> {
+        // A parked terminal outcome remains drainable after `connected`
+        // flips off. Stashed usage still precedes the outcome, whether the
+        // terminal came from the socket or from a client-initiated close.
+        if self.terminal.lock().is_some() {
+            if let Some(event) = self.take_stashed_usage_event() {
+                return Some(Some(Ok(event)));
+            }
+            if let Some(outcome) = self.terminal.lock().take() {
+                self.connected.store(false, Ordering::SeqCst);
+                return Some(match outcome {
+                    TerminalOutcome::Clean => None,
+                    TerminalOutcome::Error(err) => Some(Err(err)),
+                });
+            }
+        }
+        if !self.connected.load(Ordering::SeqCst) {
+            if let Some(event) = self.take_stashed_usage_event() {
+                return Some(Some(Ok(event)));
+            }
+            return Some(None);
+        }
+        None
+    }
+
     async fn receive_raw(&self) -> Option<Result<ServerEvent>> {
         // First check if there's anything in the queue: queued events precede
         // the terminal outcome causally, so they drain first.
@@ -1577,29 +1605,17 @@ impl GeminiRealtimeSession {
                 return Some(Ok(event));
             }
         }
-        // A parked terminal outcome remains drainable after `close()` flips
-        // `connected` off. Stashed usage still precedes the outcome, whether
-        // the terminal came from the socket or from a client-initiated close.
-        if self.terminal.lock().is_some() {
-            if let Some(event) = self.take_stashed_usage_event() {
-                return Some(Ok(event));
-            }
-            if let Some(outcome) = self.terminal.lock().take() {
-                self.connected.store(false, Ordering::SeqCst);
-                return match outcome {
-                    TerminalOutcome::Clean => None,
-                    TerminalOutcome::Error(err) => Some(Err(err)),
-                };
-            }
-        }
-        if !self.connected.load(Ordering::SeqCst) {
-            if let Some(event) = self.take_stashed_usage_event() {
-                return Some(Ok(event));
-            }
-            return None;
+        if let Some(drained) = self.drain_terminal() {
+            return drained;
         }
 
         let mut receiver = self.receiver.lock().await;
+        // A concurrent caller may have parked a terminal outcome (or another
+        // close may have landed) while this call waited on the receiver lock;
+        // re-check before polling a possibly dead socket.
+        if let Some(drained) = self.drain_terminal() {
+            return drained;
+        }
 
         loop {
             match receiver.next().await {
@@ -1663,11 +1679,14 @@ impl GeminiRealtimeSession {
                             .unwrap_or_default(),
                     });
                     // Server Close ends the stream — but a stashed usage report
-                    // goes out first. The terminal outcome is parked,
-                    // `connected` stays true until the next poll drains it,
-                    // and the dead socket is never re-polled afterwards.
+                    // goes out first. The terminal outcome is parked and
+                    // `connected` flips immediately (`is_connected()` must not
+                    // claim a closed socket is alive); the drain in
+                    // `receive_raw` does not depend on `connected`, and the
+                    // dead socket is never re-polled afterwards.
                     if let Some(event) = self.take_stashed_usage_event() {
                         *self.terminal.lock() = Some(TerminalOutcome::Clean);
+                        self.connected.store(false, Ordering::SeqCst);
                         return Some(Ok(event));
                     }
                     self.connected.store(false, Ordering::SeqCst);
@@ -1685,9 +1704,11 @@ impl GeminiRealtimeSession {
                             "receive failed with stashed usage unflushed; surfacing usage first and deferring the terminal error behind it"
                         );
                         *self.terminal.lock() = Some(TerminalOutcome::Error(err));
-                        // `connected` stays true: `events()` must keep
-                        // polling so the deferred error surfaces next instead
-                        // of the stream ending on the usage frame.
+                        // `connected` flips immediately; `events()` loops
+                        // unconditionally and `receive_raw` drains the parked
+                        // terminal before checking `connected`, so the
+                        // deferred error still surfaces next.
+                        self.connected.store(false, Ordering::SeqCst);
                         return Some(Ok(event));
                     }
                     self.connected.store(false, Ordering::SeqCst);
@@ -1865,7 +1886,12 @@ impl GeminiRealtimeSession {
         let defer_usage = has_usage && ((has_content && !turn_complete) || !has_content);
         if defer_usage {
             if let Some(usage) = value.get("usageMetadata") {
-                *self.last_usage.lock() = Some(usage.clone());
+                // An empty `usageMetadata: {}` carries no counts; it must not
+                // clobber a previously stashed valid report.
+                let is_empty = usage.as_object().is_some_and(|obj| obj.is_empty());
+                if !is_empty {
+                    *self.last_usage.lock() = Some(usage.clone());
+                }
             }
         } else if has_usage {
             // Fresh inline counts supersede the stash: usage is cumulative,
@@ -5500,6 +5526,44 @@ mod gemini_38_compatibility_tests {
     }
 
     #[tokio::test]
+    async fn test_empty_usage_metadata_does_not_clobber_stash() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let _ = tokio_tungstenite::accept_async(stream).await;
+            }
+        });
+        let ws = tokio_tungstenite::connect_async(format!("ws://{}", addr)).await.unwrap().0;
+        let (_sink, source) = ws.split();
+        let (tx, _rx) = tokio::sync::mpsc::channel(10);
+        let writer_task = tokio::spawn(async {});
+        let session = GeminiRealtimeSession::new_for_test(
+            "usage-empty-frame-session".to_string(),
+            format!("ws://{}", addr),
+            "models/gemini-4-live".to_string(),
+            tx,
+            writer_task,
+            source,
+        );
+        session
+            .translate_gemini_event(
+                r#"{"usageMetadata":{"promptTokenCount":82,"responseTokenCount":51,"totalTokenCount":133}}"#,
+            )
+            .expect("deferred usage frame translates");
+        session
+            .translate_gemini_event(r#"{"usageMetadata":{}}"#)
+            .expect("empty usage frame translates");
+        let flushed = session
+            .take_stashed_usage_event()
+            .expect("empty frame must not clobber the stashed report");
+        assert!(
+            matches!(flushed, ServerEvent::Usage { ref usage, .. } if usage.total_token_count == Some(133)),
+            "stash must survive an empty usageMetadata frame, got {flushed:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn test_events_yields_usage_then_error_on_abrupt_drop() {
         // Usage-only frame, then the server drops TCP without a close frame:
         // events() must surface the flushed Usage AND then the transport
@@ -5572,12 +5636,12 @@ mod gemini_38_compatibility_tests {
                     let _ = ws.send(Message::Text(frame.to_string().into())).await;
                 }
                 let _ = ws.flush().await;
-                let _ = ws
-                    .send(Message::Close(Some(CloseFrame {
-                        code: CloseCode::Normal,
-                        reason: "done".into(),
-                    })))
-                    .await;
+                ws.send(Message::Close(Some(CloseFrame {
+                    code: CloseCode::Normal,
+                    reason: "done".into(),
+                })))
+                .await
+                .expect("mock close frame must send, or the close is not clean");
                 let _ = ws.flush().await;
             }
         });
@@ -5600,6 +5664,10 @@ mod gemini_38_compatibility_tests {
         )
         .await
         .expect("event stream must terminate");
+        assert!(
+            collected.iter().all(|r| r.is_ok()),
+            "a clean server close must produce no errors, got {collected:?}"
+        );
         let usages: Vec<_> = collected
             .iter()
             .filter_map(|r| match r {

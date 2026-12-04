@@ -1054,16 +1054,26 @@ impl RealtimeRunner {
             ev = session.next_event() => ev,
         };
 
-        // Never yield after an event has been obtained: the caller's `select!`
-        // may cancel this future at a yield point, which would drop the event
-        // a buffered session already handed over.
-        let event = event?;
-        if let Ok(inner) = &event
-            && let Err(error) = self.observe_event(inner).await
-        {
-            return Some(Err(error));
+        // Return the event unmetered: metering awaits, and a caller driving
+        // this future inside `tokio::select!` could drop it mid-meter and
+        // lose an event the session already handed over. Callers meter via
+        // `meter_polled` once the event is theirs (outside any `select!`).
+        event
+    }
+
+    /// Meter an event obtained from [`poll_session_next`](Self::poll_session_next),
+    /// preserving the metering error as the event error.
+    async fn meter_polled(
+        &self,
+        polled: Option<Result<ServerEvent>>,
+    ) -> Option<Result<ServerEvent>> {
+        match polled {
+            Some(Ok(event)) => match self.observe_event(&event).await {
+                Ok(_) => Some(Ok(event)),
+                Err(error) => Some(Err(error)),
+            },
+            other => other,
         }
-        Some(event)
     }
 
     /// Meters `event` when it starts or ends a response.
@@ -1178,7 +1188,10 @@ impl RealtimeRunner {
             let current_gen_id = gen_item.id;
             let session = gen_item.session;
 
-            match self.poll_session_next(&mut watcher, current_gen_id, &session).await {
+            match self
+                .meter_polled(self.poll_session_next(&mut watcher, current_gen_id, &session).await)
+                .await
+            {
                 Some(Ok(ServerEvent::PlannedRotation { time_left })) => {
                     let _ = self.handle_planned_rotation(current_gen_id, time_left.clone()).await;
                     return Some(Ok(ServerEvent::PlannedRotation { time_left }));
@@ -1323,6 +1336,10 @@ impl RealtimeRunner {
                     }
                 }
                 event_res = self.poll_session_next(&mut watcher, current_gen_id, &session) => {
+                    // Meter after `select!` has resolved: this branch owns the
+                    // event, so metering here cannot be cancelled by a sibling
+                    // branch dropping the consumed event mid-meter.
+                    let event_res = self.meter_polled(event_res).await;
                     match event_res {
                         Some(Ok(event)) => {
                             if let Some(call) =
