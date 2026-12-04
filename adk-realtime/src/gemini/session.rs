@@ -58,8 +58,9 @@ pub(crate) struct GeminiLiveCapabilities {
     pub audio_only_response: bool,
     pub async_functions: bool,
     /// Flat `speechConfig.voiceConfig.voice` wire field instead of the nested
-    /// `prebuiltVoiceConfig.voiceName` (proven on gemini-4-live in spike #3991;
-    /// 3.8 keeps the nested form for rollback).
+    /// `prebuiltVoiceConfig.voiceName`. The endpoint accepts the flat field on
+    /// gemini-4-live (including replicated `voice_...` ids); 3.8 keeps the
+    /// nested form for rollback.
     pub flat_voice_config: bool,
 }
 
@@ -69,10 +70,10 @@ pub(crate) fn capabilities_for(model: &str) -> GeminiLiveCapabilities {
     let identifier = normalized.strip_prefix("models/").unwrap_or(&normalized);
 
     match identifier {
-        // Gemini 4 Live (spike #3991, Studio v1beta): thinking is configurable
-        // at setup on the standard model, the flat voice field is accepted,
-        // and `proactivity.proactiveAudio = false` closes 1007 — the setup
-        // builder therefore omits `proactivity` unless it is `Some(true)`.
+        // Gemini 4 Live accepts `thinkingConfig` at setup on the standard
+        // model and the flat voice field, while `proactivity.proactiveAudio
+        // = false` closes the socket (1007) — the setup builder therefore
+        // omits `proactivity` unless it is `Some(true)`.
         GEMINI_4_LIVE => GeminiLiveCapabilities {
             configurable_thinking: true, // thinkingConfig accepted at setup
             affective_dialog: true,      // accepted (honoring unproven)
@@ -826,6 +827,12 @@ pub struct GeminiRealtimeSession {
     /// Whether `voiceActivity` reported the user's speech onset and not yet its end, so the
     /// `interrupted` report of the same speech is not a second speech event.
     speech_active: Arc<AtomicBool>,
+    /// A terminal transport error held back one poll so a flushed stashed
+    /// [`ServerEvent::Usage`] can go out first. `connected` stays `true`
+    /// until this is popped: otherwise `events()` would exit on the usage
+    /// frame and drop the error, and downstream recovery would read a
+    /// transport failure as a clean EOF.
+    pending_terminal_error: Arc<ParkingMutex<Option<RealtimeError>>>,
 }
 
 const MAX_CALL_NAMES_CAPACITY: usize = 1000;
@@ -956,6 +963,7 @@ impl GeminiRealtimeSession {
             setup_complete_seen: Arc::new(AtomicBool::new(false)),
             last_usage: Arc::new(ParkingMutex::new(None)),
             speech_active: Arc::new(AtomicBool::new(false)),
+            pending_terminal_error: Arc::new(ParkingMutex::new(None)),
         }
     }
 
@@ -1181,6 +1189,7 @@ impl GeminiRealtimeSession {
             setup_complete_seen: Arc::new(AtomicBool::new(false)),
             last_usage: Arc::new(ParkingMutex::new(None)),
             speech_active: Arc::new(AtomicBool::new(false)),
+            pending_terminal_error: Arc::new(ParkingMutex::new(None)),
         };
 
         session
@@ -1362,7 +1371,7 @@ impl GeminiRealtimeSession {
         if let Some(voice) = &config.voice {
             // gemini-4-live accepts the flat `voiceConfig.voice` field (also
             // the shape replicated `voice_...` ids ride on); 3.8 rollback
-            // keeps the nested prebuilt form. Capability-selected, #3991.
+            // keeps the nested prebuilt form. Capability-selected.
             generation_config["speechConfig"] = if caps.flat_voice_config {
                 json!({
                     "voiceConfig": {
@@ -1518,7 +1527,7 @@ impl GeminiRealtimeSession {
     /// Take any stashed (deferred) `usageMetadata` and surface it as a final
     /// [`ServerEvent::Usage`]. Called on every terminal receive path: a usage
     /// report that arrived apart from its turn must not be silently lost when
-    /// the socket dies before the turn closes (spike #3991: counts are
+    /// the socket dies before the turn closes (usage counts are
     /// session-cumulative, so losing the last report loses real spend).
     fn take_stashed_usage_event(&self) -> Option<ServerEvent> {
         let usage = self.last_usage.lock().take()?;
@@ -1542,6 +1551,13 @@ impl GeminiRealtimeSession {
             if let Some(event) = queue.pop_front() {
                 return Some(Ok(event));
             }
+        }
+        // A terminal transport error deferred behind a flushed usage report
+        // ends the stream next: `connected` flips off as it goes out, so
+        // `events()` stops after surfacing it instead of reading a clean EOF.
+        if let Some(err) = self.pending_terminal_error.lock().take() {
+            self.connected.store(false, Ordering::SeqCst);
+            return Some(Err(err));
         }
 
         let mut receiver = self.receiver.lock().await;
@@ -1620,15 +1636,20 @@ impl GeminiRealtimeSession {
                     return Some(Ok(ServerEvent::Unknown));
                 }
                 Some(Err(e)) => {
-                    self.connected.store(false, Ordering::SeqCst);
+                    let err = RealtimeError::connection(format!("Receive error: {}", e));
                     if let Some(event) = self.take_stashed_usage_event() {
                         tracing::error!(
                             %e,
-                            "receive failed with stashed usage unflushed; surfacing usage before the error path ends the stream"
+                            "receive failed with stashed usage unflushed; surfacing usage first and deferring the terminal error behind it"
                         );
+                        *self.pending_terminal_error.lock() = Some(err);
+                        // `connected` stays true: `events()` must keep
+                        // polling so the deferred error surfaces next instead
+                        // of the stream ending on the usage frame.
                         return Some(Ok(event));
                     }
-                    return Some(Err(RealtimeError::connection(format!("Receive error: {}", e))));
+                    self.connected.store(false, Ordering::SeqCst);
+                    return Some(Err(err));
                 }
                 None => {
                     self.connected.store(false, Ordering::SeqCst);
@@ -1794,11 +1815,22 @@ impl GeminiRealtimeSession {
         let has_usage = value.get("usageMetadata").is_some();
         // A report that belongs to a response that closes later: stashed, not emitted.
         // `turnComplete` with inline counts is reported immediately by the core.
-        let defer_usage = has_usage
-            && ((has_content && !turn_complete)
-                || (!has_content && value.get("toolCall").is_none()));
-        if defer_usage && let Some(usage) = value.get("usageMetadata") {
-            *self.last_usage.lock() = Some(usage.clone());
+        // A `toolCall` frame does not close the turn — the model continues after
+        // the tool response — so counts riding one are stashed like any other
+        // mid-turn report. (The core returns call events early on that path
+        // without surfacing usage, so without deferral those counts would be
+        // dropped entirely.)
+        let defer_usage = has_usage && ((has_content && !turn_complete) || !has_content);
+        if defer_usage {
+            if let Some(usage) = value.get("usageMetadata") {
+                *self.last_usage.lock() = Some(usage.clone());
+            }
+        } else if has_usage {
+            // Fresh inline counts supersede the stash: usage is cumulative,
+            // so a report that arrived apart from its turn is older than the
+            // one riding this frame. Without this the close flush would emit
+            // the stale stashed report after the newer inline one.
+            self.last_usage.lock().take();
         }
 
         let speech_already_reported = self.speech_active.load(Ordering::SeqCst);
@@ -5242,8 +5274,8 @@ mod gemini_38_compatibility_tests {
 
     #[test]
     fn test_setup_omits_proactivity_when_disabled_on_gemini_4() {
-        // Spike #3991: `proactiveAudio: false` closes the socket (1007) on
-        // gemini-4-live, so an explicit disable must serialize as omitted.
+        // `proactiveAudio: false` closes the socket (1007) on gemini-4-live,
+        // so an explicit disable must serialize as omitted.
         let config = RealtimeConfig::default().with_proactive_audio(false);
         let message =
             GeminiRealtimeSession::build_setup_message("models/gemini-4-live", config, None, None)
@@ -5349,6 +5381,111 @@ mod gemini_38_compatibility_tests {
             other => panic!("expected Usage event, got {other:?}"),
         }
         assert!(session.take_stashed_usage_event().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_inline_usage_supersedes_stash() {
+        // Deferred 133 followed by a turnClose carrying inline 197: the
+        // inline report is newer (counts are cumulative), so the stash must
+        // be cleared and the close flush must yield nothing.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let _ = tokio_tungstenite::accept_async(stream).await;
+            }
+        });
+        let ws = tokio_tungstenite::connect_async(format!("ws://{}", addr)).await.unwrap().0;
+        let (_sink, source) = ws.split();
+        let (tx, _rx) = tokio::sync::mpsc::channel(10);
+        let writer_task = tokio::spawn(async {});
+        let session = GeminiRealtimeSession::new_for_test(
+            "usage-supersede-session".to_string(),
+            format!("ws://{}", addr),
+            "models/gemini-4-live".to_string(),
+            tx,
+            writer_task,
+            source,
+        );
+
+        let deferred = session
+            .translate_gemini_event(
+                r#"{"usageMetadata":{"promptTokenCount":82,"responseTokenCount":51,"totalTokenCount":133}}"#,
+            )
+            .expect("deferred usage frame translates");
+        assert!(
+            !deferred.iter().any(|event| matches!(event, ServerEvent::Usage { .. })),
+            "standalone usage must defer, got {deferred:?}"
+        );
+
+        let closed = session
+            .translate_gemini_event(
+                r#"{"serverContent":{"turnComplete":true},"usageMetadata":{"promptTokenCount":120,"responseTokenCount":77,"totalTokenCount":197}}"#,
+            )
+            .expect("turnClose frame translates");
+        assert!(
+            closed.iter().any(|event| matches!(event, ServerEvent::Usage { .. })),
+            "inline usage must surface, got {closed:?}"
+        );
+        assert!(
+            session.take_stashed_usage_event().is_none(),
+            "stale stash must be cleared once inline usage is emitted"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_events_yields_usage_then_error_on_abrupt_drop() {
+        // Usage-only frame, then the server drops TCP without a close frame:
+        // events() must surface the flushed Usage AND then the transport
+        // error — never a clean EOF that recovery would misread.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await
+                && let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await
+            {
+                let _ = ws
+                    .send(Message::Text(
+                        r#"{"usageMetadata":{"promptTokenCount":82,"responseTokenCount":51,"totalTokenCount":133}}"#.to_string().into(),
+                    ))
+                    .await;
+                let _ = ws.flush().await;
+                // Abrupt drop: no close frame.
+            }
+        });
+        let ws = tokio_tungstenite::connect_async(format!("ws://{}", addr)).await.unwrap().0;
+        let (_sink, source) = ws.split();
+        let (tx, _rx) = tokio::sync::mpsc::channel(10);
+        let writer_task = tokio::spawn(async {});
+        let session = GeminiRealtimeSession::new_for_test(
+            "usage-error-session".to_string(),
+            format!("ws://{}", addr),
+            "models/gemini-4-live".to_string(),
+            tx,
+            writer_task,
+            source,
+        );
+
+        let collected: Vec<_> = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            session.events().collect::<Vec<_>>(),
+        )
+        .await
+        .expect("event stream must terminate");
+        assert!(
+            collected.iter().any(|r| matches!(r, Ok(ServerEvent::Usage { .. }))),
+            "flushed usage must surface, got {collected:?}"
+        );
+        let usage_pos =
+            collected.iter().position(|r| matches!(r, Ok(ServerEvent::Usage { .. }))).unwrap();
+        assert!(
+            matches!(collected.get(usage_pos + 1), Some(Err(RealtimeError::ConnectionError(_)))),
+            "transport error must follow the flushed usage, got {collected:?}"
+        );
+        assert!(
+            !session.is_connected(),
+            "connection must read disconnected after the terminal error"
+        );
     }
 
     #[test]
@@ -5669,6 +5806,7 @@ mod teardown_tests {
             setup_complete_seen: Arc::new(AtomicBool::new(false)),
             last_usage: Arc::new(ParkingMutex::new(None)),
             speech_active: Arc::new(AtomicBool::new(false)),
+            pending_terminal_error: Arc::new(ParkingMutex::new(None)),
         };
 
         // Execution of close() must complete quickly despite channel full & writer blocked
@@ -5872,6 +6010,7 @@ mod teardown_tests {
             setup_complete_seen: Arc::new(AtomicBool::new(false)),
             last_usage: Arc::new(ParkingMutex::new(None)),
             speech_active: Arc::new(AtomicBool::new(false)),
+            pending_terminal_error: Arc::new(ParkingMutex::new(None)),
         };
 
         (session, server_ws)

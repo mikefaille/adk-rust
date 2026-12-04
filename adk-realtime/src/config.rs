@@ -856,8 +856,8 @@ impl RealtimeConfig {
 
     /// Like [`Self::with_context_window_compression`], but pins both the
     /// compression threshold (`triggerTokens`) and the size the window is cut
-    /// back to (`slidingWindow.targetTokens`) — both proven accepted on
-    /// gemini-4-live at 16000/8000 in spike #3991. Either may be `None` to
+    /// back to (`slidingWindow.targetTokens`) — the endpoint accepts both
+    /// on gemini-4-live (verified at 16000/8000). Either may be `None` to
     /// keep the server default for that side.
     pub fn with_sliding_window(
         self,
