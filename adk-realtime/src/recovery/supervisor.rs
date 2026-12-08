@@ -8,7 +8,7 @@ use crate::recovery::{
 use crate::session::RealtimeSession;
 use std::num::NonZeroU32;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -48,17 +48,29 @@ impl WriteGate {
     }
 }
 
-/// A session generation paired with its monotonic ID and monotonic write gate.
+/// A session generation paired with its monotonic ID, continuity, and monotonic write gate.
 #[derive(Clone)]
 pub(crate) struct SessionGeneration {
     pub(crate) id: u64,
     pub(crate) session: Arc<dyn RealtimeSession>,
     pub(crate) write_gate: WriteGate,
+    pub(crate) continuity: Option<RecoveryContinuity>,
+    /// Snapshot of `SupervisorCore::reconnected_epoch` when this generation was published.
+    pub(crate) reconnected_epoch: u64,
 }
 
 impl SessionGeneration {
     pub fn new(id: u64, session: Arc<dyn RealtimeSession>) -> Self {
-        Self { id, session, write_gate: WriteGate::new_open() }
+        Self::with_continuity(id, session, None, 0)
+    }
+
+    pub fn with_continuity(
+        id: u64,
+        session: Arc<dyn RealtimeSession>,
+        continuity: Option<RecoveryContinuity>,
+        reconnected_epoch: u64,
+    ) -> Self {
+        Self { id, session, write_gate: WriteGate::new_open(), continuity, reconnected_epoch }
     }
 
     pub fn fail(&self) -> bool {
@@ -395,17 +407,35 @@ pub(crate) struct SupervisorCore {
     pub(crate) config: ConfigSnapshot,
     pub(crate) next_generation_id: u64,
     pub(crate) next_txn_id: u64,
+    /// Monotonic counter shared with [`RecoverySupervisor`] and bumped only on non-resumed
+    /// (`Reconnected`) transitions under `core.write()`.
+    ///
+    /// Using an epoch rather than inspecting only the latest `continuity` prevents missed resets
+    /// if a `Reconnected` generation fails and is replaced by a `Resumed` generation before a
+    /// consumer polls, while guaranteeing each non-resumed boundary resets cumulative state once.
+    pub(crate) reconnected_epoch: Arc<AtomicU64>,
 }
 
 impl SupervisorCore {
+    pub fn advance_reconnected_epoch(&self) -> u64 {
+        self.reconnected_epoch.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
     pub fn publish_serving(
         &mut self,
         session: Arc<dyn RealtimeSession>,
         failed_generation: Option<Arc<SessionGeneration>>,
+        continuity: Option<RecoveryContinuity>,
     ) -> (u64, Option<Arc<dyn RealtimeSession>>) {
         let next_gen = self.next_generation_id;
         self.next_generation_id += 1;
-        let new_gen = Arc::new(SessionGeneration::new(next_gen, session));
+        let epoch = if continuity == Some(RecoveryContinuity::Reconnected) {
+            self.advance_reconnected_epoch()
+        } else {
+            self.reconnected_epoch.load(Ordering::Acquire)
+        };
+        let new_gen =
+            Arc::new(SessionGeneration::with_continuity(next_gen, session, continuity, epoch));
         let old_session = match &self.state {
             ManagedState::Serving { active, .. } => Some(active.session.clone()),
             ManagedState::Recovering { failed, .. } => Some(failed.session.clone()),
@@ -450,6 +480,7 @@ impl Drop for CandidateCleanupGuard {
 pub(crate) struct RecoverySupervisor {
     policy: RecoveryPolicy,
     core: Arc<tokio::sync::RwLock<SupervisorCore>>,
+    reconnected_epoch: Arc<AtomicU64>,
     replacement_lock: Arc<tokio::sync::Mutex<()>>,
     generation_tx: tokio::sync::watch::Sender<u64>,
     #[cfg(any(test, feature = "recovery-test-utils"))]
@@ -528,6 +559,7 @@ impl RecoverySupervisor {
         initial_config: crate::config::RealtimeConfig,
     ) -> Self {
         let (generation_tx, _) = tokio::sync::watch::channel(0);
+        let reconnected_epoch = Arc::new(AtomicU64::new(0));
         Self {
             policy,
             core: Arc::new(tokio::sync::RwLock::new(SupervisorCore {
@@ -535,7 +567,9 @@ impl RecoverySupervisor {
                 config: ConfigSnapshot { config: initial_config, revision: 0 },
                 next_generation_id: 0,
                 next_txn_id: 1,
+                reconnected_epoch: Arc::clone(&reconnected_epoch),
             })),
+            reconnected_epoch,
             replacement_lock: Arc::new(tokio::sync::Mutex::new(())),
             generation_tx,
             #[cfg(any(test, feature = "recovery-test-utils"))]
@@ -555,6 +589,7 @@ impl RecoverySupervisor {
             Err(_) => crate::config::RealtimeConfig::default(),
         };
         let (generation_tx, _) = tokio::sync::watch::channel(0);
+        let reconnected_epoch = Arc::new(AtomicU64::new(0));
         let gen_0 = Arc::new(SessionGeneration::new(0, initial_session));
         Self {
             policy,
@@ -563,7 +598,9 @@ impl RecoverySupervisor {
                 config: ConfigSnapshot { config: initial_cfg, revision: 0 },
                 next_generation_id: 1,
                 next_txn_id: 1,
+                reconnected_epoch: Arc::clone(&reconnected_epoch),
             })),
+            reconnected_epoch,
             replacement_lock: Arc::new(tokio::sync::Mutex::new(())),
             generation_tx,
             #[cfg(any(test, feature = "recovery-test-utils"))]
@@ -603,6 +640,16 @@ impl RecoverySupervisor {
     /// Retrieve a watcher for generation change signals.
     pub(crate) fn subscribe_generation(&self) -> tokio::sync::watch::Receiver<u64> {
         self.generation_tx.subscribe()
+    }
+
+    /// Continuity classification of the currently active session generation, if any.
+    pub(crate) async fn active_generation_continuity(&self) -> Option<RecoveryContinuity> {
+        self.get_active_generation().await.ok().and_then(|g| g.continuity)
+    }
+
+    /// Monotonic count of non-resumed reconnections published so far.
+    pub(crate) fn active_reconnected_epoch(&self) -> u64 {
+        self.reconnected_epoch.load(Ordering::Acquire)
     }
 
     /// Check current transport status projection.
@@ -703,7 +750,8 @@ impl RecoverySupervisor {
 
         let (new_gen, old_session) = {
             let mut core_guard = self.core.write().await;
-            let SupervisorCore { state, config, next_generation_id, .. } = &mut *core_guard;
+            let SupervisorCore { state, config, next_generation_id, reconnected_epoch, .. } =
+                &mut *core_guard;
             if config.revision != expected_revision {
                 return Err(RealtimeError::config("stale config revision during publication"));
             }
@@ -717,7 +765,14 @@ impl RecoverySupervisor {
                     }
                     let next_gen = *next_generation_id;
                     *next_generation_id += 1;
-                    let gen_item = Arc::new(SessionGeneration::new(next_gen, new_session.clone()));
+                    // Fresh connection without a resumption handle always resets cumulative state.
+                    let epoch = reconnected_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+                    let gen_item = Arc::new(SessionGeneration::with_continuity(
+                        next_gen,
+                        new_session.clone(),
+                        Some(RecoveryContinuity::Reconnected),
+                        epoch,
+                    ));
                     let old = active.session.clone();
                     *state = ManagedState::Serving { active: Arc::clone(&gen_item), planned: None };
                     (gen_item, Some(old))
@@ -726,7 +781,13 @@ impl RecoverySupervisor {
                     txn.cancel_token.cancel();
                     let next_gen = *next_generation_id;
                     *next_generation_id += 1;
-                    let gen_item = Arc::new(SessionGeneration::new(next_gen, new_session.clone()));
+                    let epoch = reconnected_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+                    let gen_item = Arc::new(SessionGeneration::with_continuity(
+                        next_gen,
+                        new_session.clone(),
+                        Some(RecoveryContinuity::Reconnected),
+                        epoch,
+                    ));
                     let old = failed.session.clone();
                     *state = ManagedState::Serving { active: Arc::clone(&gen_item), planned: None };
                     (gen_item, Some(old))
@@ -795,7 +856,8 @@ impl RecoverySupervisor {
 
         let (new_gen, old_session) = {
             let mut core_guard = self.core.write().await;
-            let SupervisorCore { state, config, next_generation_id, .. } = &mut *core_guard;
+            let SupervisorCore { state, config, next_generation_id, reconnected_epoch, .. } =
+                &mut *core_guard;
             if config.revision != queued_snapshot.revision {
                 return Err(RealtimeError::config("stale config revision post-resumption connect"));
             }
@@ -813,8 +875,15 @@ impl RecoverySupervisor {
                     }
                     let next_gen = *next_generation_id;
                     *next_generation_id += 1;
-                    let gen_item =
-                        Arc::new(SessionGeneration::new(next_gen, new_session_arc.clone()));
+                    // Intentional resumption opens a fresh session without a handle, resetting
+                    // server-side cumulative counters.
+                    let epoch = reconnected_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+                    let gen_item = Arc::new(SessionGeneration::with_continuity(
+                        next_gen,
+                        new_session_arc.clone(),
+                        Some(RecoveryContinuity::Reconnected),
+                        epoch,
+                    ));
                     let old = active.session.clone();
                     *state = ManagedState::Serving { active: Arc::clone(&gen_item), planned: None };
                     // Adopt the queued config in the same write that
@@ -1489,8 +1558,11 @@ impl RecoverySupervisor {
                                 } else {
                                     let session = recovered.session.clone();
                                     let continuity = recovered.continuity;
-                                    let (next_gen, old) =
-                                        core_guard.publish_serving(session.clone(), None);
+                                    let (next_gen, old) = core_guard.publish_serving(
+                                        session.clone(),
+                                        None,
+                                        Some(continuity),
+                                    );
                                     old_session_to_close = old;
                                     published_next_gen = Some(next_gen);
                                     if let Some(ref mut cg) = candidate_guard {
@@ -1548,8 +1620,11 @@ impl RecoverySupervisor {
                                 } else {
                                     let session = recovered.session.clone();
                                     let continuity = recovered.continuity;
-                                    let (next_gen, old) =
-                                        core_guard.publish_serving(session.clone(), None);
+                                    let (next_gen, old) = core_guard.publish_serving(
+                                        session.clone(),
+                                        None,
+                                        Some(continuity),
+                                    );
                                     old_session_to_close = old;
                                     published_next_gen = Some(next_gen);
                                     if let Some(ref mut cg) = candidate_guard {

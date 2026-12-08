@@ -648,12 +648,17 @@ pub struct TranscriptionConfig {
     /// them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub language_codes: Vec<LanguageCode>,
+    /// Optional domain vocabulary hints for speech recognition biasing.
+    /// Gemini Live sends non-empty lists as `inputAudioTranscription.customVocabulary`;
+    /// other providers ignore them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_vocabulary: Option<Vec<String>>,
 }
 
 impl TranscriptionConfig {
     /// Use whisper-1 for transcription.
     pub fn whisper() -> Self {
-        Self { model: "whisper-1".to_string(), language_codes: Vec::new() }
+        Self { model: "whisper-1".to_string(), language_codes: Vec::new(), custom_vocabulary: None }
     }
 }
 
@@ -750,6 +755,42 @@ impl RealtimeConfig {
         let mut transcription =
             self.input_audio_transcription.take().unwrap_or_else(TranscriptionConfig::whisper);
         transcription.language_codes = language_codes;
+        self.input_audio_transcription = Some(transcription);
+        self
+    }
+
+    /// Supply domain vocabulary hints for input audio transcription.
+    ///
+    /// Automatically enables `input_audio_transcription` (defaulting to
+    /// [`TranscriptionConfig::whisper`]) if it was unset, and clears `custom_vocabulary` to `None`
+    /// (omitted on the wire) when `vocabulary` is empty. On Gemini Live this field is
+    /// setup-only: changing it on an active session causes `mutate_context` to return
+    /// `ContextMutationOutcome::RequiresResumption` so the session reconnects cleanly.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// # use adk_realtime::config::RealtimeConfig;
+    /// let config = RealtimeConfig::default()
+    ///     .with_transcription_custom_vocabulary(["Kubernetes", "BigQuery"]);
+    /// assert_eq!(
+    ///     config.input_audio_transcription.as_ref().and_then(|t| t.custom_vocabulary.as_deref()),
+    ///     Some(&["Kubernetes".to_string(), "BigQuery".to_string()][..]),
+    /// );
+    ///
+    /// let cleared = config.with_transcription_custom_vocabulary(Vec::<String>::new());
+    /// assert!(
+    ///     cleared.input_audio_transcription.as_ref().and_then(|t| t.custom_vocabulary.as_ref()).is_none()
+    /// );
+    /// ```
+    pub fn with_transcription_custom_vocabulary(
+        mut self,
+        vocabulary: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        let mut transcription =
+            self.input_audio_transcription.take().unwrap_or_else(TranscriptionConfig::whisper);
+        let words: Vec<String> = vocabulary.into_iter().map(Into::into).collect();
+        transcription.custom_vocabulary = (!words.is_empty()).then_some(words);
         self.input_audio_transcription = Some(transcription);
         self
     }
