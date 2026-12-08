@@ -338,17 +338,45 @@ impl ModelSpendHold {
         let state = self.inner.take()?;
         state.settle().await
     }
+
+    /// Commits the observed cost, or releases the hold when no response arrived,
+    /// surfacing ledger errors instead of swallowing them.
+    ///
+    /// Prefer this over [`Self::settle`] when downstream state (such as a session-cumulative
+    /// usage baseline) must advance only after the ledger confirms persistence.
+    ///
+    /// Returns `Ok(Some(provider))` when committed under a reported provider that differs from
+    /// the reserved vendor, or `Ok(None)` when committed under the reserved vendor, released
+    /// cleanly after no response, or already settled.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if releasing an unused reservation or committing the observed spend
+    /// fails. If a reported-provider commit succeeds and only releasing the original hold fails,
+    /// the error is logged and `Ok(Some(provider))` is still returned so callers do not retry
+    /// and double-charge.
+    pub async fn try_settle(mut self) -> Result<Option<String>> {
+        let Some(state) = self.inner.take() else {
+            return Ok(None);
+        };
+        state.try_settle().await
+    }
 }
 
 impl HoldState {
     async fn settle(self) -> Option<String> {
+        self.try_settle().await.ok().flatten()
+    }
+
+    async fn try_settle(self) -> Result<Option<String>> {
         let Self { ledger, reservation, key, estimate, saw_response, cost_micro_usd, provider } =
             self;
         if !saw_response {
             if let Err(error) = ledger.release(reservation).await {
                 tracing::warn!(error = %error, spend.key = %key, "failed to release model spend reservation");
+                return Err(error);
             }
-            return None;
+            return Ok(None);
         }
         let amount = match cost_micro_usd {
             Some(amount) => amount,
@@ -370,10 +398,12 @@ impl HoldState {
                 Ok(corrected_reservation) => {
                     match ledger.commit(corrected_reservation, amount).await {
                         Ok(()) => {
+                            // Spend is already durable under `corrected`; do not surface a cleanup
+                            // failure as `Err` or callers that retry on failure would double-charge.
                             if let Err(error) = ledger.release(reservation).await {
                                 tracing::warn!(error = %error, spend.key = %key, "failed to release model spend reservation");
                             }
-                            return reported;
+                            return Ok(reported);
                         }
                         Err(error) => tracing::warn!(
                             error = %error,
@@ -396,8 +426,9 @@ impl HoldState {
                 spend.amount_micro_usd = amount,
                 "failed to commit model spend"
             );
+            return Err(error);
         }
-        reported
+        Ok(reported)
     }
 }
 
@@ -1278,5 +1309,58 @@ mod tests {
                 false
             ))
         );
+    }
+
+    #[derive(Debug)]
+    struct FailingCommitLedger {
+        inner: InMemorySpendLedger,
+        fail_commit: AtomicBool,
+    }
+
+    #[async_trait]
+    impl SpendLedger for FailingCommitLedger {
+        async fn reserve(&self, key: &SpendKey, amount_micro_usd: u64) -> Result<ReservationId> {
+            self.inner.reserve(key, amount_micro_usd).await
+        }
+
+        async fn commit(&self, id: ReservationId, actual_micro_usd: u64) -> Result<()> {
+            if self.fail_commit.load(Ordering::SeqCst) {
+                return Err(crate::AdkError::new(
+                    crate::ErrorComponent::Model,
+                    crate::ErrorCategory::Unavailable,
+                    "spend.transient",
+                    "transient ledger commit failure",
+                ));
+            }
+            self.inner.commit(id, actual_micro_usd).await
+        }
+
+        async fn release(&self, id: ReservationId) -> Result<()> {
+            self.inner.release(id).await
+        }
+
+        async fn spent(&self, key: &SpendKey, period: SpendPeriod) -> Result<u64> {
+            self.inner.spent(key, period).await
+        }
+    }
+
+    #[tokio::test]
+    async fn try_settle_surfaces_ledger_commit_failures() {
+        let ledger = Arc::new(FailingCommitLedger {
+            inner: InMemorySpendLedger::default(),
+            fail_commit: AtomicBool::new(true),
+        });
+        let key = SpendKey::org("acme").with_vendor("gemini");
+        let mut hold = ModelSpendHold::reserve(ledger.clone(), key.clone(), 10_000).await.unwrap();
+        hold.observe_cost(Some(4_200));
+        let err = hold.try_settle().await.unwrap_err();
+        assert_eq!(err.code, "spend.transient");
+        assert_eq!(ledger.spent(&key, SpendPeriod::Day).await.unwrap(), 0);
+
+        ledger.fail_commit.store(false, Ordering::SeqCst);
+        let mut hold = ModelSpendHold::reserve(ledger.clone(), key.clone(), 10_000).await.unwrap();
+        hold.observe_cost(Some(4_200));
+        assert_eq!(hold.try_settle().await.unwrap(), None);
+        assert_eq!(ledger.spent(&key, SpendPeriod::Day).await.unwrap(), 4_200);
     }
 }

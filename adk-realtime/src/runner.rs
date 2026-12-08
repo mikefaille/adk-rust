@@ -807,6 +807,46 @@ impl RealtimeRunner {
         self.supervisor.subscribe_generation()
     }
 
+    /// Continuity classification (`Resumed` vs `Reconnected`) of the active session
+    /// generation, or `None` for the initial session.
+    ///
+    /// Callers maintaining cumulative usage baselines should compare [`Self::reconnected_epoch`]
+    /// rather than inspecting this classification alone so a missed intermediate `Reconnected`
+    /// generation followed by a `Resumed` rotation still resets the baseline.
+    pub async fn active_generation_continuity(
+        &self,
+    ) -> Option<crate::recovery::RecoveryContinuity> {
+        self.supervisor.active_generation_continuity().await
+    }
+
+    /// Monotonic count of non-resumed session reconnections published by the
+    /// supervisor so far (`0` for the initial session and across `Resumed` rotations).
+    ///
+    /// Pair with [`Self::subscribe_generation`]: snapshot `reconnected_epoch().await`
+    /// initially, then on each generation change reset per-session cumulative usage baselines
+    /// only when the epoch advances. `Resumed` rotations keep server-side cumulative counters
+    /// alive and leave this epoch unchanged.
+    ///
+    /// # Examples
+    ///
+    /// ```rust,no_run
+    /// # use adk_realtime::runner::RealtimeRunner;
+    /// # async fn example(runner: RealtimeRunner) {
+    /// let mut rx = runner.subscribe_generation();
+    /// let mut last_epoch = runner.reconnected_epoch().await;
+    /// while rx.changed().await.is_ok() {
+    ///     let epoch = runner.reconnected_epoch().await;
+    ///     if epoch != last_epoch {
+    ///         last_epoch = epoch;
+    ///         // Reset caller-side cumulative token baseline for the fresh session.
+    ///     }
+    /// }
+    /// # }
+    /// ```
+    pub async fn reconnected_epoch(&self) -> u64 {
+        self.supervisor.active_reconnected_epoch().await
+    }
+
     /// Returns the connected provider's native audio output format.
     ///
     /// This format specifies the sample rate, channel count, and encoding (e.g. PCM16 24kHz)
@@ -1252,6 +1292,12 @@ impl RealtimeRunner {
                 continue;
             }
 
+            // Sync before polling events so a fresh session's first cumulative usage report is
+            // not diffed against the prior session's baseline.
+            if let Some(meter) = &self.meter {
+                meter.sync_reconnected_epoch(gen_item.reconnected_epoch).await;
+            }
+
             let current_gen_id = gen_item.id;
             let session = gen_item.session;
 
@@ -1376,6 +1422,12 @@ impl RealtimeRunner {
 
             if *watcher.borrow_and_update() != gen_item.id {
                 continue;
+            }
+
+            // Sync before polling events so a fresh session's first cumulative usage report is
+            // not diffed against the prior session's baseline.
+            if let Some(meter) = &self.meter {
+                meter.sync_reconnected_epoch(gen_item.reconnected_epoch).await;
             }
 
             let current_gen_id = gen_item.id;
@@ -4629,5 +4681,215 @@ mod runner_tests {
         );
 
         barrier.release();
+    }
+
+    async fn run_continuity_usage_case(continuity: crate::recovery::RecoveryContinuity) -> u64 {
+        use adk_core::{
+            ApprovalScope, InMemorySpendLedger, RunConfig, SpendKey, SpendLedger, SpendLimits,
+            SpendPeriod,
+        };
+
+        struct GeminiMockModel;
+
+        #[async_trait]
+        impl RealtimeModel for GeminiMockModel {
+            fn provider(&self) -> &str {
+                "gemini"
+            }
+            fn model_id(&self) -> &str {
+                "gemini-4-live"
+            }
+            fn supported_input_formats(&self) -> Vec<AudioFormat> {
+                vec![]
+            }
+            fn supported_output_formats(&self) -> Vec<AudioFormat> {
+                vec![]
+            }
+            fn available_voices(&self) -> Vec<&str> {
+                vec![]
+            }
+            async fn connect(&self, _config: RealtimeConfig) -> Result<BoxedSession> {
+                Err(RealtimeError::connection("mock model does not connect"))
+            }
+        }
+
+        struct FixedContinuityRecovery {
+            session2: Arc<dyn RealtimeSession>,
+            continuity: crate::recovery::RecoveryContinuity,
+        }
+
+        #[async_trait]
+        impl crate::recovery::RealtimeRecovery for FixedContinuityRecovery {
+            fn classify(&self, _cause: &RecoveryCause) -> crate::recovery::RecoveryDisposition {
+                crate::recovery::RecoveryDisposition::Recoverable
+            }
+
+            async fn recover(
+                &self,
+                _context: crate::recovery::RecoveryContext<'_>,
+            ) -> Result<crate::recovery::RecoveredSession> {
+                Ok(crate::recovery::RecoveredSession::new(self.session2.clone(), self.continuity))
+            }
+        }
+
+        struct UsageThenDropSession {
+            events: parking_lot::Mutex<std::collections::VecDeque<Result<ServerEvent>>>,
+            connected: AtomicBool,
+            rec: FixedContinuityRecovery,
+        }
+
+        #[async_trait]
+        impl RealtimeSession for UsageThenDropSession {
+            fn session_id(&self) -> &str {
+                "s0"
+            }
+            fn is_connected(&self) -> bool {
+                self.connected.load(Ordering::SeqCst)
+            }
+            fn recovery(&self) -> Option<&dyn crate::recovery::RealtimeRecovery> {
+                Some(&self.rec)
+            }
+            async fn send_audio(&self, _audio: &AudioChunk) -> Result<()> {
+                Ok(())
+            }
+            async fn send_audio_base64(&self, _audio: &str) -> Result<()> {
+                Ok(())
+            }
+            async fn send_text(&self, _text: &str) -> Result<()> {
+                Ok(())
+            }
+            async fn send_tool_response(&self, _response: ToolResponse) -> Result<()> {
+                Ok(())
+            }
+            async fn commit_audio(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn clear_audio(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn create_response(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn interrupt(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn send_event(&self, _event: ClientEvent) -> Result<()> {
+                Ok(())
+            }
+            async fn next_event(&self) -> Option<Result<ServerEvent>> {
+                match self.events.lock().pop_front() {
+                    Some(item) => {
+                        if item.is_err() {
+                            self.connected.store(false, Ordering::SeqCst);
+                        }
+                        Some(item)
+                    }
+                    None => {
+                        self.connected.store(false, Ordering::SeqCst);
+                        None
+                    }
+                }
+            }
+            fn events(
+                &self,
+            ) -> Pin<Box<dyn futures::Stream<Item = Result<ServerEvent>> + Send + '_>> {
+                Box::pin(futures::stream::empty())
+            }
+            async fn close(&self) -> Result<()> {
+                self.connected.store(false, Ordering::SeqCst);
+                Ok(())
+            }
+            async fn mutate_context(
+                &self,
+                _config: RealtimeConfig,
+            ) -> Result<ContextMutationOutcome> {
+                Ok(ContextMutationOutcome::Applied)
+            }
+        }
+
+        fn usage_evt(prompt: u32, response: u32, total: u32) -> ServerEvent {
+            ServerEvent::Usage {
+                event_id: format!("u-{total}"),
+                usage: crate::events::Usage {
+                    prompt_token_count: Some(prompt),
+                    response_token_count: Some(response),
+                    total_token_count: Some(total),
+                    cached_content_token_count: None,
+                    thoughts_token_count: None,
+                    tool_use_prompt_token_count: None,
+                    prompt_tokens_details: None,
+                    response_tokens_details: None,
+                    cache_tokens_details: None,
+                    tool_use_prompt_tokens_details: None,
+                },
+            }
+        }
+
+        let ledger = Arc::new(InMemorySpendLedger::new(SpendLimits::new()));
+        let run_cfg = RunConfig::builder().spend_ledger(ledger.clone()).build();
+        let pricing = crate::metering::RealtimePricing {
+            input_text_micro_usd_per_million: 1_000_000,
+            output_text_micro_usd_per_million: 1_000_000,
+            ..crate::metering::RealtimePricing::default()
+        };
+
+        let runner = RealtimeRunner::builder()
+            .model(Arc::new(GeminiMockModel) as BoxedModel)
+            .tool_governance(run_cfg, ApprovalScope::new("voice", "u1", "c1"))
+            .realtime_pricing(pricing)
+            .recovery_policy(
+                RecoveryPolicy::default()
+                    .with_max_attempts(std::num::NonZeroU32::new(2).unwrap())
+                    .with_initial_delay(Duration::ZERO),
+            )
+            .build()
+            .unwrap();
+
+        let session1 = Arc::new(ScriptedSession::new(
+            Arc::new(Counts::default()),
+            vec![usage_evt(120_000, 80_000, 200_000)],
+        ));
+        let session0 = Arc::new(UsageThenDropSession {
+            events: parking_lot::Mutex::new(
+                vec![
+                    Ok(usage_evt(100_000, 50_000, 150_000)),
+                    Err(RealtimeError::connection("socket reset")),
+                ]
+                .into(),
+            ),
+            connected: AtomicBool::new(true),
+            rec: FixedContinuityRecovery { session2: session1, continuity },
+        });
+
+        runner.set_initial_session(session0).await.unwrap();
+        assert_eq!(runner.reconnected_epoch().await, 0);
+        assert_eq!(runner.active_generation_continuity().await, None);
+
+        assert!(matches!(runner.next_event().await, Some(Ok(ServerEvent::Usage { .. }))));
+        assert!(matches!(runner.next_event().await, Some(Ok(ServerEvent::Usage { .. }))));
+        assert_eq!(runner.active_generation_continuity().await, Some(continuity));
+        let expected_epoch = match continuity {
+            crate::recovery::RecoveryContinuity::Reconnected => 1,
+            crate::recovery::RecoveryContinuity::Resumed => 0,
+        };
+        assert_eq!(runner.reconnected_epoch().await, expected_epoch);
+
+        let key = SpendKey::org("voice").with_vendor("gemini");
+        ledger.spent(&key, SpendPeriod::Day).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn reconnected_session_resets_usage_baseline_even_above_prior_total() {
+        let total =
+            run_continuity_usage_case(crate::recovery::RecoveryContinuity::Reconnected).await;
+        // Prior 150_000 + fresh non-resumed 200_000 = 350_000 (not 200_000).
+        assert_eq!(total, 350_000);
+    }
+
+    #[tokio::test]
+    async fn resumed_session_retains_usage_baseline_for_delta() {
+        let total = run_continuity_usage_case(crate::recovery::RecoveryContinuity::Resumed).await;
+        // Resumed session cumulative total 200_000 minus prior baseline 150_000 = 50_000 delta (200_000 total).
+        assert_eq!(total, 200_000);
     }
 }

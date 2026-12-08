@@ -323,6 +323,12 @@ impl RealtimePricing {
     }
 }
 
+#[derive(Debug, Default)]
+struct CumulativeBaselineState {
+    last_reconnected_epoch: u64,
+    last_usage: Option<RealtimeUsage>,
+}
+
 /// Meters the responses of one session in the run's spend ledger.
 pub(crate) struct ResponseMeter {
     ledger: Arc<dyn SpendLedger>,
@@ -331,8 +337,9 @@ pub(crate) struct ResponseMeter {
     pricing: Option<RealtimePricing>,
     provider: String,
     hold: tokio::sync::Mutex<Option<ModelSpendHold>>,
-    /// Last Gemini session-cumulative report settled by this meter.
-    last_cumulative_usage: tokio::sync::Mutex<Option<RealtimeUsage>>,
+    /// Last Gemini session-cumulative report settled by this meter, paired with
+    /// the monotonic non-resumed reconnection epoch it belongs to.
+    cumulative_state: tokio::sync::Mutex<CumulativeBaselineState>,
 }
 
 impl std::fmt::Debug for ResponseMeter {
@@ -365,8 +372,21 @@ impl ResponseMeter {
             pricing,
             provider: vendor_for_model(model_id).to_string(),
             hold: tokio::sync::Mutex::new(None),
-            last_cumulative_usage: tokio::sync::Mutex::new(None),
+            cumulative_state: tokio::sync::Mutex::new(CumulativeBaselineState::default()),
         })
+    }
+
+    /// Syncs the meter to the active generation's reconnection epoch before events are polled.
+    ///
+    /// Idempotent while `epoch` is unchanged (preserving `last_usage` across `Resumed` rotations),
+    /// and clears the baseline once when `epoch` advances so the fresh session's first cumulative
+    /// usage report is billed in full instead of diffed against the prior session.
+    pub(crate) async fn sync_reconnected_epoch(&self, epoch: u64) {
+        let mut state = self.cumulative_state.lock().await;
+        if state.last_reconnected_epoch != epoch {
+            state.last_reconnected_epoch = epoch;
+            state.last_usage = None;
+        }
     }
 
     /// Reserves the hold for a response that is starting. A hold already open — a second
@@ -410,12 +430,13 @@ impl ResponseMeter {
     }
 
     async fn settle_usage(&self, reported: Option<RealtimeUsage>) -> Result<Option<UsageMetadata>> {
-        let mut cumulative_guard: Option<tokio::sync::MutexGuard<'_, Option<RealtimeUsage>>> = None;
+        let mut cumulative_guard: Option<tokio::sync::MutexGuard<'_, CumulativeBaselineState>> =
+            None;
         let mut cumulative_to_store = None;
         let usage = match reported {
             Some(current) if self.provider.eq_ignore_ascii_case("gemini") => {
-                let guard = self.last_cumulative_usage.lock().await;
-                let delta = current.cumulative_delta(*guard);
+                let guard = self.cumulative_state.lock().await;
+                let delta = current.cumulative_delta(guard.last_usage);
                 cumulative_guard = Some(guard);
                 match delta {
                     Some(delta) => {
@@ -440,9 +461,23 @@ impl ResponseMeter {
             ..LlmResponse::default()
         };
         hold.observe(&observed);
-        hold.settle().await;
-        if let (Some(guard), Some(current)) = (cumulative_guard.as_mut(), cumulative_to_store) {
-            **guard = Some(current);
+        // Hold `cumulative_guard` across `try_settle().await` so concurrent responses cannot race
+        // baseline updates. On ledger failure, retain `last_usage` and warn instead of failing the
+        // event stream: the next Gemini cumulative report re-includes the unsettled delta for retry.
+        match hold.try_settle().await {
+            Ok(_) => {
+                if let (Some(guard), Some(current)) =
+                    (cumulative_guard.as_mut(), cumulative_to_store)
+                {
+                    guard.last_usage = Some(current);
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "spend ledger commit failed; retaining prior Gemini cumulative usage baseline for retry"
+                );
+            }
         }
         Ok(metadata)
     }
@@ -648,5 +683,76 @@ mod tests {
             meter.end_usage(&event_usage(1_000_000, 500_000, 1_500_000)).await.unwrap().unwrap();
         assert_eq!(final_usage.cost, Some(0.75));
         assert_eq!(ledger.spent(&key, SpendPeriod::Day).await.unwrap(), 1_500_000);
+    }
+
+    #[derive(Debug)]
+    struct FlakyCommitLedger {
+        inner: InMemorySpendLedger,
+        fail_commit: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl SpendLedger for FlakyCommitLedger {
+        async fn reserve(
+            &self,
+            key: &SpendKey,
+            amount_micro_usd: u64,
+        ) -> adk_core::Result<adk_core::ReservationId> {
+            self.inner.reserve(key, amount_micro_usd).await
+        }
+
+        async fn commit(
+            &self,
+            id: adk_core::ReservationId,
+            actual_micro_usd: u64,
+        ) -> adk_core::Result<()> {
+            if self.fail_commit.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(adk_core::AdkError::new(
+                    adk_core::ErrorComponent::Realtime,
+                    adk_core::ErrorCategory::Unavailable,
+                    "spend.transient",
+                    "transient ledger commit failure",
+                ));
+            }
+            self.inner.commit(id, actual_micro_usd).await
+        }
+
+        async fn release(&self, id: adk_core::ReservationId) -> adk_core::Result<()> {
+            self.inner.release(id).await
+        }
+
+        async fn spent(&self, key: &SpendKey, period: SpendPeriod) -> adk_core::Result<u64> {
+            self.inner.spent(key, period).await
+        }
+    }
+
+    #[tokio::test]
+    async fn flaky_ledger_failure_retains_baseline_and_recovers_full_unsettled_delta() {
+        let ledger = Arc::new(FlakyCommitLedger {
+            inner: InMemorySpendLedger::new(SpendLimits::new()),
+            fail_commit: std::sync::atomic::AtomicBool::new(true),
+        });
+        let config = RunConfig::builder().spend_ledger(ledger.clone()).build();
+        let pricing = RealtimePricing {
+            input_text_micro_usd_per_million: 1_000_000,
+            output_text_micro_usd_per_million: 1_000_000,
+            ..RealtimePricing::default()
+        };
+        let meter =
+            ResponseMeter::for_run(&config, "voice", "agent", "gemini-4-live", Some(pricing))
+                .unwrap();
+        let key = SpendKey::org("voice").with_vendor("gemini");
+
+        // Report 1 commits against a failing ledger: commit fails, so baseline must remain unset.
+        meter.end_usage(&event_usage(600_000, 400_000, 1_000_000)).await.unwrap();
+        assert_eq!(ledger.spent(&key, SpendPeriod::Day).await.unwrap(), 0);
+
+        // Once the ledger recovers, report 2 must settle the full cumulative 2_500_000 tokens
+        // (not 2_500_000 - 1_000_000 = 1_500_000).
+        ledger.fail_commit.store(false, std::sync::atomic::Ordering::SeqCst);
+        let settled =
+            meter.end_usage(&event_usage(1_500_000, 1_000_000, 2_500_000)).await.unwrap().unwrap();
+        assert_eq!(settled.total_token_count, 2_500_000);
+        assert_eq!(ledger.spent(&key, SpendPeriod::Day).await.unwrap(), 2_500_000);
     }
 }
