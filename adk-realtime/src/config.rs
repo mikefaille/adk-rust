@@ -766,6 +766,23 @@ impl RealtimeConfig {
     /// (omitted on the wire) when `vocabulary` is empty. On Gemini Live this field is
     /// setup-only: changing it on an active session causes `mutate_context` to return
     /// `ContextMutationOutcome::RequiresResumption` so the session reconnects cleanly.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// # use adk_realtime::config::RealtimeConfig;
+    /// let config = RealtimeConfig::default()
+    ///     .with_transcription_custom_vocabulary(["Kubernetes", "BigQuery"]);
+    /// assert_eq!(
+    ///     config.input_audio_transcription.as_ref().and_then(|t| t.custom_vocabulary.as_deref()),
+    ///     Some(&["Kubernetes".to_string(), "BigQuery".to_string()][..]),
+    /// );
+    ///
+    /// let cleared = config.with_transcription_custom_vocabulary(Vec::<String>::new());
+    /// assert!(
+    ///     cleared.input_audio_transcription.as_ref().and_then(|t| t.custom_vocabulary.as_ref()).is_none()
+    /// );
+    /// ```
     pub fn with_transcription_custom_vocabulary(
         mut self,
         vocabulary: impl IntoIterator<Item = impl Into<String>>,

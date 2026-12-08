@@ -378,14 +378,25 @@ impl ResponseMeter {
 
     /// Syncs the meter to the active generation's reconnection epoch before events are polled.
     ///
-    /// Idempotent while `epoch` is unchanged (preserving `last_usage` across `Resumed` rotations),
-    /// and clears the baseline once when `epoch` advances so the fresh session's first cumulative
-    /// usage report is billed in full instead of diffed against the prior session.
+    /// Idempotent while `epoch` stays at or below the highest seen epoch (preserving `last_usage`
+    /// across `Resumed` rotations), and when `epoch` advances clears `last_usage` and releases
+    /// any orphaned open hold from the dead session so the fresh session's first cumulative usage
+    /// report is billed in full instead of diffed against the prior session.
     pub(crate) async fn sync_reconnected_epoch(&self, epoch: u64) {
-        let mut state = self.cumulative_state.lock().await;
-        if state.last_reconnected_epoch != epoch {
-            state.last_reconnected_epoch = epoch;
-            state.last_usage = None;
+        let advanced = {
+            let mut state = self.cumulative_state.lock().await;
+            if epoch > state.last_reconnected_epoch {
+                state.last_reconnected_epoch = epoch;
+                state.last_usage = None;
+                true
+            } else {
+                false
+            }
+        };
+        if advanced {
+            // Drop `cumulative_state` lock first, then release any un-settled hold opened on
+            // the prior session before it dropped.
+            self.abandon().await;
         }
     }
 
@@ -463,7 +474,8 @@ impl ResponseMeter {
         hold.observe(&observed);
         // Hold `cumulative_guard` across `try_settle().await` so concurrent responses cannot race
         // baseline updates. On ledger failure, retain `last_usage` and warn instead of failing the
-        // event stream: the next Gemini cumulative report re-includes the unsettled delta for retry.
+        // event stream: the next Gemini cumulative report re-includes the unsettled delta for retry,
+        // and returning `Ok(None)` avoids double-emitting usage metadata if the retry succeeds.
         match hold.try_settle().await {
             Ok(_) => {
                 if let (Some(guard), Some(current)) =
@@ -477,6 +489,7 @@ impl ResponseMeter {
                     error = %error,
                     "spend ledger commit failed; retaining prior Gemini cumulative usage baseline for retry"
                 );
+                return Ok(None);
             }
         }
         Ok(metadata)
@@ -743,8 +756,11 @@ mod tests {
                 .unwrap();
         let key = SpendKey::org("voice").with_vendor("gemini");
 
-        // Report 1 commits against a failing ledger: commit fails, so baseline must remain unset.
-        meter.end_usage(&event_usage(600_000, 400_000, 1_000_000)).await.unwrap();
+        // Report 1 commits against a failing ledger: commit fails, so baseline must remain unset
+        // and no usage metadata is emitted (preventing double-emission when retry succeeds).
+        assert!(
+            meter.end_usage(&event_usage(600_000, 400_000, 1_000_000)).await.unwrap().is_none()
+        );
         assert_eq!(ledger.spent(&key, SpendPeriod::Day).await.unwrap(), 0);
 
         // Once the ledger recovers, report 2 must settle the full cumulative 2_500_000 tokens
@@ -754,5 +770,38 @@ mod tests {
             meter.end_usage(&event_usage(1_500_000, 1_000_000, 2_500_000)).await.unwrap().unwrap();
         assert_eq!(settled.total_token_count, 2_500_000);
         assert_eq!(ledger.spent(&key, SpendPeriod::Day).await.unwrap(), 2_500_000);
+    }
+
+    #[tokio::test]
+    async fn sync_reconnected_epoch_ignores_stale_lower_epoch() {
+        let key = SpendKey::org("voice").with_vendor("gemini");
+        // Default per-call hold is 50_000 micro-USD: after `first` + `second` spend 100_000, only
+        // 50_000 remains in the 150_000 cap, so `third` would fail unless `sync_reconnected_epoch(2)`
+        // released the orphaned `begin_response()` hold.
+        let ledger =
+            Arc::new(InMemorySpendLedger::new(SpendLimits::new().limit(key.clone(), 150_000)));
+        let config = RunConfig::builder().spend_ledger(ledger.clone()).build();
+        let meter =
+            ResponseMeter::for_run(&config, "voice", "agent", "gemini-4-live", None).unwrap();
+
+        meter.sync_reconnected_epoch(1).await;
+        let first = meter.end_usage(&event_usage(300, 200, 500)).await.unwrap().unwrap();
+        assert_eq!(first.total_token_count, 500);
+
+        // Open an in-flight hold (`ResponseCreated`), then verify:
+        // 1) a stale epoch (0) neither wipes the baseline nor drops the hold,
+        // 2) a newer epoch (2) abandons the orphaned hold (zero spent when no done arrived)
+        //    and resets the cumulative baseline.
+        meter.begin_response().await.unwrap();
+        meter.sync_reconnected_epoch(0).await;
+        let second = meter.end_usage(&event_usage(450, 350, 800)).await.unwrap().unwrap();
+        assert_eq!(second.total_token_count, 300);
+
+        meter.begin_response().await.unwrap();
+        meter.sync_reconnected_epoch(2).await;
+        assert_eq!(ledger.spent(&key, SpendPeriod::Day).await.unwrap(), 100_000);
+        let third = meter.end_usage(&event_usage(450, 350, 800)).await.unwrap().unwrap();
+        assert_eq!(third.total_token_count, 800);
+        assert_eq!(ledger.spent(&key, SpendPeriod::Day).await.unwrap(), 150_000);
     }
 }

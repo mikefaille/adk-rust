@@ -2340,7 +2340,8 @@ impl RealtimeRecovery for GeminiRealtimeSession {
     async fn recover(&self, context: RecoveryContext<'_>) -> Result<RecoveredSession> {
         let deadline = context.deadline();
         let config = context.config();
-        let prior_handle = self.fresh_resume_handle();
+        let prior_handle =
+            self.fresh_resume_handle().filter(|_| config.session_resumption != Some(false));
 
         struct CandidateGuard {
             session: Option<Arc<GeminiRealtimeSession>>,
@@ -7648,11 +7649,11 @@ mod teardown_tests {
     async fn custom_vocabulary_serializes_into_setup_and_requires_resumption_on_change() {
         let initial = RealtimeConfig::default()
             .with_transcription()
-            .with_transcription_custom_vocabulary(["ZenithCall", "Santé Ouest"]);
+            .with_transcription_custom_vocabulary(["Kubernetes", "BigQuery"]);
         let js = setup_json(initial.clone());
         assert_eq!(
             js["setup"]["inputAudioTranscription"]["customVocabulary"],
-            json!(["ZenithCall", "Santé Ouest"])
+            json!(["Kubernetes", "BigQuery"])
         );
 
         let empty_js = setup_json(
@@ -7667,7 +7668,7 @@ mod teardown_tests {
         *session.active_config.lock() = Some(initial);
         let updated = RealtimeConfig::default()
             .with_transcription()
-            .with_transcription_custom_vocabulary(["ZenithCall", "Anton's"]);
+            .with_transcription_custom_vocabulary(["Kubernetes", "PostgreSQL"]);
         let outcome = session.mutate_context(updated).await.unwrap();
         assert!(
             matches!(outcome, ContextMutationOutcome::RequiresResumption(_)),
@@ -7711,6 +7712,16 @@ mod teardown_tests {
                 "fallback retry must omit stale handle: {setup3}"
             );
             ws3.send(Message::Text(r#"{"setupComplete":{}}"#.into())).await.unwrap();
+
+            // Connection 4: `session_resumption == Some(false)` omits handle despite latched state -> Reconnected
+            let (stream4, _) = listener.accept().await.unwrap();
+            let mut ws4 = tokio_tungstenite::accept_async(stream4).await.unwrap();
+            let setup4 = next_frame(&mut ws4).await;
+            assert!(
+                setup4["setup"].get("sessionResumption").is_none(),
+                "disabled session_resumption must omit sessionResumption: {setup4}"
+            );
+            ws4.send(Message::Text(r#"{"setupComplete":{}}"#.into())).await.unwrap();
         });
 
         let (mut session, _loop_srv) = session_on_loopback(ActivityDetection::Automatic).await;
@@ -7748,6 +7759,21 @@ mod teardown_tests {
         let reconnected = session.recover(ctx2).await.unwrap();
         assert_eq!(reconnected.continuity(), RecoveryContinuity::Reconnected);
         let _ = reconnected.session().close().await;
+
+        // Case 3: latched handle with `session_resumption = Some(false)` opens a fresh session -> Reconnected
+        *session.last_resume_handle.lock() =
+            Some(("resume-h3".to_string(), std::time::Instant::now()));
+        let disabled_cfg = RealtimeConfig::default().with_session_resumption(false);
+        let cause3 = crate::recovery::RecoveryCause::UnexpectedEof;
+        let ctx3 = crate::recovery::RecoveryContext::new(
+            std::num::NonZeroU32::new(3).unwrap(),
+            &cause3,
+            &disabled_cfg,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+        );
+        let no_resume = session.recover(ctx3).await.unwrap();
+        assert_eq!(no_resume.continuity(), RecoveryContinuity::Reconnected);
+        let _ = no_resume.session().close().await;
 
         server_task.await.unwrap();
     }

@@ -16,7 +16,7 @@ use crate::session::{ContextMutationOutcome, RealtimeSession};
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
@@ -608,6 +608,7 @@ impl RealtimeRunnerBuilder {
             circuit_breaker_tripped: Arc::new(AtomicBool::new(false)),
             tool_fence: Arc::new(std::sync::Mutex::new(ToolCallFence::default())),
             config_update_lock: tokio::sync::Mutex::new(()),
+            last_polled_reconnected_epoch: AtomicU64::new(0),
         })
     }
 }
@@ -679,6 +680,8 @@ pub struct RealtimeRunner {
     /// cannot both build candidates from the same revision and overwrite
     /// each other at commit.
     config_update_lock: tokio::sync::Mutex<()>,
+    /// `reconnected_epoch` of the generation from which the runner last polled events.
+    last_polled_reconnected_epoch: AtomicU64,
 }
 
 impl RealtimeRunner {
@@ -811,8 +814,9 @@ impl RealtimeRunner {
     /// generation, or `None` for the initial session.
     ///
     /// Callers maintaining cumulative usage baselines should compare [`Self::reconnected_epoch`]
-    /// rather than inspecting this classification alone so a missed intermediate `Reconnected`
-    /// generation followed by a `Resumed` rotation still resets the baseline.
+    /// (or [`Self::last_polled_reconnected_epoch`] at event consumption sites) rather than
+    /// inspecting this classification alone so a missed intermediate `Reconnected` generation
+    /// followed by a `Resumed` rotation still resets the baseline.
     pub async fn active_generation_continuity(
         &self,
     ) -> Option<crate::recovery::RecoveryContinuity> {
@@ -822,10 +826,11 @@ impl RealtimeRunner {
     /// Monotonic count of non-resumed session reconnections published by the
     /// supervisor so far (`0` for the initial session and across `Resumed` rotations).
     ///
-    /// Pair with [`Self::subscribe_generation`]: snapshot `reconnected_epoch().await`
-    /// initially, then on each generation change reset per-session cumulative usage baselines
-    /// only when the epoch advances. `Resumed` rotations keep server-side cumulative counters
-    /// alive and leave this epoch unchanged.
+    /// Lock-free atomic read: safe to call synchronously inside `tokio::select!` arms.
+    /// Pair with [`Self::subscribe_generation`] for generation notifications, and prefer
+    /// [`Self::last_polled_reconnected_epoch`] immediately before settling an event returned
+    /// by [`Self::next_event`] so background planned rotations cannot race ahead of an already-
+    /// polled event from the previous generation.
     ///
     /// # Examples
     ///
@@ -833,18 +838,28 @@ impl RealtimeRunner {
     /// # use adk_realtime::runner::RealtimeRunner;
     /// # async fn example(runner: RealtimeRunner) {
     /// let mut rx = runner.subscribe_generation();
-    /// let mut last_epoch = runner.reconnected_epoch().await;
+    /// let mut last_epoch = runner.reconnected_epoch();
     /// while rx.changed().await.is_ok() {
-    ///     let epoch = runner.reconnected_epoch().await;
-    ///     if epoch != last_epoch {
+    ///     let epoch = runner.reconnected_epoch();
+    ///     if epoch > last_epoch {
     ///         last_epoch = epoch;
     ///         // Reset caller-side cumulative token baseline for the fresh session.
     ///     }
     /// }
     /// # }
     /// ```
-    pub async fn reconnected_epoch(&self) -> u64 {
-        self.supervisor.active_reconnected_epoch().await
+    pub fn reconnected_epoch(&self) -> u64 {
+        self.supervisor.active_reconnected_epoch()
+    }
+
+    /// `reconnected_epoch` of the generation from which [`Self::next_event`] or [`Self::run`]
+    /// most recently polled events.
+    ///
+    /// Reading this before updating caller-side cumulative usage baselines on a polled
+    /// `ServerEvent::Usage` guarantees exact event-to-epoch attribution even if a background
+    /// planned rotation publishes a new generation before the caller handles the event.
+    pub fn last_polled_reconnected_epoch(&self) -> u64 {
+        self.last_polled_reconnected_epoch.load(Ordering::Acquire)
     }
 
     /// Returns the connected provider's native audio output format.
@@ -1293,7 +1308,8 @@ impl RealtimeRunner {
             }
 
             // Sync before polling events so a fresh session's first cumulative usage report is
-            // not diffed against the prior session's baseline.
+            // not diffed against the prior session's baseline, and record the polling epoch.
+            self.last_polled_reconnected_epoch.store(gen_item.reconnected_epoch, Ordering::Release);
             if let Some(meter) = &self.meter {
                 meter.sync_reconnected_epoch(gen_item.reconnected_epoch).await;
             }
@@ -1425,7 +1441,8 @@ impl RealtimeRunner {
             }
 
             // Sync before polling events so a fresh session's first cumulative usage report is
-            // not diffed against the prior session's baseline.
+            // not diffed against the prior session's baseline, and record the polling epoch.
+            self.last_polled_reconnected_epoch.store(gen_item.reconnected_epoch, Ordering::Release);
             if let Some(meter) = &self.meter {
                 meter.sync_reconnected_epoch(gen_item.reconnected_epoch).await;
             }
@@ -4862,17 +4879,20 @@ mod runner_tests {
         });
 
         runner.set_initial_session(session0).await.unwrap();
-        assert_eq!(runner.reconnected_epoch().await, 0);
+        assert_eq!(runner.reconnected_epoch(), 0);
+        assert_eq!(runner.last_polled_reconnected_epoch(), 0);
         assert_eq!(runner.active_generation_continuity().await, None);
 
         assert!(matches!(runner.next_event().await, Some(Ok(ServerEvent::Usage { .. }))));
+        assert_eq!(runner.last_polled_reconnected_epoch(), 0);
         assert!(matches!(runner.next_event().await, Some(Ok(ServerEvent::Usage { .. }))));
         assert_eq!(runner.active_generation_continuity().await, Some(continuity));
         let expected_epoch = match continuity {
             crate::recovery::RecoveryContinuity::Reconnected => 1,
             crate::recovery::RecoveryContinuity::Resumed => 0,
         };
-        assert_eq!(runner.reconnected_epoch().await, expected_epoch);
+        assert_eq!(runner.reconnected_epoch(), expected_epoch);
+        assert_eq!(runner.last_polled_reconnected_epoch(), expected_epoch);
 
         let key = SpendKey::org("voice").with_vendor("gemini");
         ledger.spent(&key, SpendPeriod::Day).await.unwrap()
