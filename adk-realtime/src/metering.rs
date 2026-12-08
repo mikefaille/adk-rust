@@ -486,7 +486,7 @@ impl ResponseMeter {
             }
             Err(error) => {
                 tracing::warn!(
-                    error = %error,
+                    error = %error.diagnostics(),
                     "spend ledger commit failed; retaining prior Gemini cumulative usage baseline for retry"
                 );
                 return Ok(None);
