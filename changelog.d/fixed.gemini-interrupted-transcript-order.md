@@ -1,0 +1,1 @@
+- **Gemini interrupted frames emit `TranscriptDelta` before `ResponseCancelled`** (`adk-realtime`): when a single `serverContent` frame carries both `interrupted: true` and `outputTranscription`, `ServerEvent::TranscriptDelta` now precedes `SpeechStarted` / `ResponseCancelled` so cancellation remains the terminal event for the abandoned generation.

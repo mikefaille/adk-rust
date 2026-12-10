@@ -2008,24 +2008,7 @@ impl GeminiRealtimeSession {
         if let Some(content) = value.get("serverContent") {
             let mut events = Vec::new();
 
-            // Barge-in: the caller spoke over the model, so this generation is
-            // abandoned and the client must empty its playback queue.
             let interrupted = content.get("interrupted").and_then(Value::as_bool).unwrap_or(false);
-            if interrupted {
-                // The user's speech cut the model's reply off: the barge-in onset
-                // OpenAI sends as `speech_started`. Without a `voiceActivity` onset
-                // there is no offset, so `audio_start_ms` is 0; an onset the
-                // server already reported is reported once.
-                if !speech_already_reported {
-                    events.push(ServerEvent::SpeechStarted {
-                        event_id: uuid::Uuid::new_v4().to_string(),
-                        audio_start_ms: 0,
-                    });
-                }
-                events.push(ServerEvent::ResponseCancelled {
-                    event_id: uuid::Uuid::new_v4().to_string(),
-                });
-            }
 
             // `modelTurn` content in an interrupted frame belongs to the
             // generation that was just abandoned — a new generation only starts
@@ -2072,8 +2055,9 @@ impl GeminiRealtimeSession {
             }
 
             // Output transcription: the model's spoken words as text (enabled via
-            // outputAudioTranscription). Surfaced as a transcript delta so it
-            // reads the same as OpenAI's audio transcript.
+            // outputAudioTranscription). Emitted before `ResponseCancelled` on an
+            // interrupted frame so partial spoken words stay chronologically ahead
+            // of cancellation instead of re-arming generation after cancel.
             if let Some(text) = content
                 .get("outputTranscription")
                 .and_then(|o| o.get("text"))
@@ -2087,6 +2071,24 @@ impl GeminiRealtimeSession {
                     output_index: 0,
                     content_index: 0,
                     delta: text.to_string(),
+                });
+            }
+
+            // Barge-in: the caller spoke over the model, so this generation is
+            // abandoned and the client must empty its playback queue.
+            if interrupted {
+                // The user's speech cut the model's reply off: the barge-in onset
+                // OpenAI sends as `speech_started`. Without a `voiceActivity` onset
+                // there is no offset, so `audio_start_ms` is 0; an onset the
+                // server already reported is reported once.
+                if !speech_already_reported {
+                    events.push(ServerEvent::SpeechStarted {
+                        event_id: uuid::Uuid::new_v4().to_string(),
+                        audio_start_ms: 0,
+                    });
+                }
+                events.push(ServerEvent::ResponseCancelled {
+                    event_id: uuid::Uuid::new_v4().to_string(),
                 });
             }
 
@@ -4435,6 +4437,51 @@ mod tests {
         assert!(
             !events.iter().any(|e| matches!(e, ServerEvent::AudioDelta { .. })),
             "abandoned model audio must not survive, got {events:?}"
+        );
+    }
+
+    #[test]
+    fn interrupted_frame_emits_output_transcription_before_cancellation() {
+        // Partial assistant speech recorded on an interrupted frame occurred
+        // before cancellation; surfacing `TranscriptDelta` ahead of
+        // `ResponseCancelled` keeps `ResponseCancelled` terminal for the
+        // cancelled generation while preserving caller `InputTranscriptDelta`
+        // after it.
+        let raw = json!({
+            "serverContent": {
+                "interrupted": true,
+                "modelTurn": { "parts": [{ "inlineData": { "data": "AAAA" } }] },
+                "outputTranscription": { "text": "Is your callback number 514" },
+                "inputTranscription": { "text": "yeah" }
+            }
+        })
+        .to_string();
+        let events = GeminiRealtimeSession::translate_event_static(&raw).unwrap();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    ServerEvent::TranscriptDelta { delta: assistant, .. },
+                    ServerEvent::ResponseCancelled { .. },
+                    ServerEvent::InputTranscriptDelta { delta: caller, .. },
+                ] if assistant == "Is your callback number 514" && caller == "yeah"
+            ),
+            "expected [TranscriptDelta, ResponseCancelled, InputTranscriptDelta], got {events:?}"
+        );
+
+        let value: Value = serde_json::from_str(&raw).unwrap();
+        let with_onset = GeminiRealtimeSession::translate_message_core(&value, false).unwrap();
+        assert!(
+            matches!(
+                with_onset.as_slice(),
+                [
+                    ServerEvent::TranscriptDelta { delta: assistant, .. },
+                    ServerEvent::SpeechStarted { audio_start_ms: 0, .. },
+                    ServerEvent::ResponseCancelled { .. },
+                    ServerEvent::InputTranscriptDelta { delta: caller, .. },
+                ] if assistant == "Is your callback number 514" && caller == "yeah"
+            ),
+            "expected [TranscriptDelta, SpeechStarted, ResponseCancelled, InputTranscriptDelta], got {with_onset:?}"
         );
     }
 
