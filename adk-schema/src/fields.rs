@@ -36,6 +36,10 @@ pub struct FieldEntry {
     pub min_length: Option<u64>,
     /// `maxLength` string-length ceiling, if declared.
     pub max_length: Option<u64>,
+    /// `minimum` numeric floor, if declared.
+    pub minimum: Option<serde_json::Number>,
+    /// `maximum` numeric ceiling, if declared.
+    pub maximum: Option<serde_json::Number>,
     /// Vendor `x-` keywords, uninterpreted.
     pub extensions: Map<String, Value>,
 }
@@ -167,6 +171,8 @@ fn collect_properties(
                 format: declared_string(definition, "format"),
                 min_length: declared_length(definition, "minLength"),
                 max_length: declared_length(definition, "maxLength"),
+                minimum: declared_number(definition, "minimum"),
+                maximum: declared_number(definition, "maximum"),
                 extensions: vendor_extensions(definition),
             });
     }
@@ -196,10 +202,30 @@ fn merge_definition(existing: &mut FieldEntry, definition: &Value) {
             None => existing.enum_values = Some(values),
         }
     }
-    if existing.const_value.is_none()
-        && let Some(value) = definition.get("const")
-    {
-        existing.const_value = Some(value.clone());
+    if let Some(value) = definition.get("const") {
+        match &existing.const_value {
+            None => existing.const_value = Some(value.clone()),
+            // Conflicting `const`s across unconditional branches make
+            // the intersection unsatisfiable: represent that as an
+            // empty value set rather than silently keeping one side.
+            Some(current) if !json_schema_eq(current, value) => {
+                existing.const_value = None;
+                existing.enum_values = Some(Vec::new());
+            }
+            Some(_) => {}
+        }
+    }
+    if let Some(minimum) = declared_number(definition, "minimum") {
+        existing.minimum = Some(match &existing.minimum {
+            Some(current) => tighter_bound(current, &minimum, true),
+            None => minimum,
+        });
+    }
+    if let Some(maximum) = declared_number(definition, "maximum") {
+        existing.maximum = Some(match &existing.maximum {
+            Some(current) => tighter_bound(current, &maximum, false),
+            None => maximum,
+        });
     }
     if let Some(description) = declared_string(definition, "description") {
         existing.description = Some(description);
@@ -216,6 +242,29 @@ fn merge_definition(existing: &mut FieldEntry, definition: &Value) {
             Some(existing.max_length.map_or(max_length, |current| current.min(max_length)));
     }
     existing.extensions.extend(vendor_extensions(definition));
+}
+
+fn declared_number(definition: &Value, keyword: &str) -> Option<serde_json::Number> {
+    definition.get(keyword).and_then(Value::as_number).cloned()
+}
+
+/// The tighter of two numeric bounds (`minimum` keeps the larger,
+/// `maximum` keeps the smaller) under `f64` comparison.
+fn tighter_bound(
+    current: &serde_json::Number,
+    candidate: &serde_json::Number,
+    keep_larger: bool,
+) -> serde_json::Number {
+    match (current.as_f64(), candidate.as_f64()) {
+        (Some(a), Some(b)) => {
+            if (keep_larger && b > a) || (!keep_larger && b < a) {
+                candidate.clone()
+            } else {
+                current.clone()
+            }
+        }
+        _ => current.clone(),
+    }
 }
 
 fn declared_length(definition: &Value, keyword: &str) -> Option<u64> {
@@ -524,6 +573,34 @@ mod tests {
                 Some(vec![serde_json::json!("y")]),
                 "enum intersection keeps only shared values"
             );
+        }
+
+        #[test]
+        fn numeric_bounds_merge_and_tighten() {
+            let fields = schema(json!({
+                "allOf": [
+                    { "properties": { "a": { "type": "number", "minimum": 1.5, "maximum": 10 } } },
+                    { "properties": { "a": { "minimum": 3, "maximum": 8 } } }
+                ]
+            }))
+            .fields();
+
+            assert_eq!(fields[0].minimum, Some(serde_json::Number::from(3)));
+            assert_eq!(fields[0].maximum, Some(serde_json::Number::from(8)));
+        }
+
+        #[test]
+        fn conflicting_consts_intersect_to_empty() {
+            let fields = schema(json!({
+                "allOf": [
+                    { "properties": { "a": { "const": "x" } } },
+                    { "properties": { "a": { "const": "y" } } }
+                ]
+            }))
+            .fields();
+
+            assert_eq!(fields[0].const_value, None);
+            assert_eq!(fields[0].enum_values, Some(Vec::new()));
         }
 
         #[test]

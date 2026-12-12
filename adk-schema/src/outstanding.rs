@@ -33,6 +33,17 @@ pub struct Outstanding {
 }
 
 impl Outstanding {
+    /// Whether at least one `if` rule was encountered during evaluation.
+    pub fn has_conditional_rules(&self) -> bool {
+        !self.rules.is_empty()
+    }
+
+    /// Whether at least one `if` rule evaluated to
+    /// [`ConditionOutcome::Matched`].
+    pub fn any_conditional_matched(&self) -> bool {
+        self.rules.iter().any(|rule| rule.outcome == ConditionOutcome::Matched)
+    }
+
     /// Whether the instance satisfies every requirement the schema can decide.
     pub fn is_complete(&self) -> bool {
         self.missing.is_empty()
@@ -113,6 +124,31 @@ impl Condition {
 
     fn unsupported_keyword() -> Self {
         Self::undecided(BTreeSet::new(), BTreeSet::new(), true)
+    }
+}
+
+/// Polarity of the current clause position for absent-key handling in
+/// `Partial` mode: positive positions treat an absent `required` key
+/// as undecided, negative positions (under an odd number of `not`s)
+/// treat it as falsified, and invariant positions (inside `oneOf`,
+/// where a second match flips the outcome) stay undecided either way.
+/// Absent `properties` keys are undecided at every polarity in
+/// `Partial` mode, so negation alone never waives obligations behind
+/// keys that have not been collected yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Polarity {
+    Positive,
+    Negative,
+    Invariant,
+}
+
+impl Polarity {
+    fn flip(self) -> Self {
+        match self {
+            Self::Positive => Self::Negative,
+            Self::Negative => Self::Positive,
+            Self::Invariant => Self::Invariant,
+        }
     }
 }
 
@@ -265,6 +301,7 @@ fn evaluate_clause(
     clause: &Value,
     collected: &Map<String, Value>,
     mode: EvaluationMode,
+    polarity: Polarity,
 ) -> Condition {
     match clause {
         Value::Bool(true) => Condition::Matched,
@@ -285,7 +322,9 @@ fn evaluate_clause(
                         for key in keys.iter().filter_map(Value::as_str) {
                             if collected.contains_key(key) {
                                 outcomes.push(Condition::Matched);
-                            } else if mode == EvaluationMode::Complete {
+                            } else if mode == EvaluationMode::Complete
+                                || polarity == Polarity::Negative
+                            {
                                 outcomes.push(Condition::Unmatched);
                             } else {
                                 outcomes.push(Condition::Undecided {
@@ -324,7 +363,7 @@ fn evaluate_clause(
                         Ok(branches) => outcomes.push(combine_all(
                             branches
                                 .into_iter()
-                                .map(|branch| evaluate_clause(branch, collected, mode)),
+                                .map(|branch| evaluate_clause(branch, collected, mode, polarity)),
                         )),
                         Err(unsupported) => outcomes.push(unsupported),
                     },
@@ -332,22 +371,23 @@ fn evaluate_clause(
                         Ok(branches) => outcomes.push(combine_any(
                             branches
                                 .into_iter()
-                                .map(|branch| evaluate_clause(branch, collected, mode)),
+                                .map(|branch| evaluate_clause(branch, collected, mode, polarity)),
                         )),
                         Err(unsupported) => outcomes.push(unsupported),
                     },
                     "oneOf" => match combinator_branches(Some(operand)) {
-                        Ok(branches) => outcomes.push(combine_one(
-                            branches
-                                .into_iter()
-                                .map(|branch| evaluate_clause(branch, collected, mode)),
-                        )),
+                        Ok(branches) => {
+                            outcomes.push(combine_one(branches.into_iter().map(|branch| {
+                                evaluate_clause(branch, collected, mode, Polarity::Invariant)
+                            })))
+                        }
                         Err(unsupported) => outcomes.push(unsupported),
                     },
                     "not" => outcomes.push(invert(evaluate_clause(
                         operand,
                         collected,
-                        EvaluationMode::Complete,
+                        mode,
+                        polarity.flip(),
                     ))),
                     _ => outcomes.push(Condition::unsupported_keyword()),
                 }
@@ -539,7 +579,8 @@ impl<R: SchemaRole> SchemaDocument<R> {
 
         let missing: BTreeSet<String> = walk
             .active_required
-            .difference(&collected.keys().cloned().collect())
+            .iter()
+            .filter(|key| !collected.contains_key(key.as_str()))
             .cloned()
             .collect();
 
@@ -590,6 +631,12 @@ fn collect_active(
     mode: EvaluationMode,
     walk: &mut ObligationWalk,
 ) -> BTreeSet<String> {
+    // Applicator `$ref` is not resolved here: record it as an
+    // unsupported condition so completeness fails closed instead of
+    // silently waiving whatever the reference required.
+    if node.get("$ref").is_some() {
+        walk.unsupported_conditions.insert(child(pointer, "$ref"));
+    }
     let mut contributed = required_set(Some(node));
     walk.active_required.extend(contributed.clone());
 
@@ -617,7 +664,7 @@ fn collect_active(
     }
 
     if let Some(if_clause) = node.get("if") {
-        let condition = evaluate_clause(if_clause, collected, mode);
+        let condition = evaluate_clause(if_clause, collected, mode, Polarity::Positive);
         let (outcome, absent_gates, unsupported_gates, has_unsupported_keyword) = match &condition {
             Condition::Matched => {
                 (ConditionOutcome::Matched, BTreeSet::new(), BTreeSet::new(), false)
@@ -679,7 +726,6 @@ fn collect_active(
     }
     contributed
 }
-
 /// Static scan unioning every key required under a conditional
 /// context. `not` subtrees are never descended into: negation forbids
 /// or waives, it never requires.
@@ -1208,6 +1254,58 @@ mod tests {
                 props_only.outstanding_with(&collected(json!({})), EvaluationMode::Complete);
             assert_eq!(complete.rules[0].outcome, ConditionOutcome::Matched);
             assert_eq!(complete.missing, ["x".to_string()].into());
+        }
+
+        #[test]
+        fn not_over_properties_without_required_stays_undecided() {
+            // Absent key under `not` must not waive the `then` branch
+            // before the deciding key is even collected.
+            let doc = schema(json!({
+                "if": { "not": { "properties": { "request_kind": { "const": "information" } } } },
+                "then": { "required": ["caller_name"] }
+            }));
+            let result = doc.outstanding_with(&collected(json!({})), EvaluationMode::Partial);
+
+            assert_eq!(result.rules[0].outcome, ConditionOutcome::Undecided);
+            assert!(result.undecided.contains("request_kind"), "{result:?}");
+            assert!(!result.is_complete());
+        }
+
+        #[test]
+        fn double_negation_matches_positive_semantics() {
+            let doc = schema(json!({
+                "if": {
+                    "not": {
+                        "not": {
+                            "properties": { "request_kind": { "const": "order" } },
+                            "required": ["request_kind"]
+                        }
+                    }
+                },
+                "then": { "required": ["caller_name"] }
+            }));
+            let absent = doc.outstanding_with(&collected(json!({})), EvaluationMode::Partial);
+            assert_eq!(absent.rules[0].outcome, ConditionOutcome::Undecided);
+            assert!(absent.undecided.contains("request_kind"), "{absent:?}");
+
+            let matched = doc.outstanding_with(
+                &collected(json!({ "request_kind": "order" })),
+                EvaluationMode::Partial,
+            );
+            assert_eq!(matched.rules[0].outcome, ConditionOutcome::Matched);
+            assert_eq!(matched.missing, ["caller_name".to_string()].into());
+        }
+
+        #[test]
+        fn applicator_ref_fails_closed() {
+            let doc = schema(json!({
+                "$defs": { "Sub": { "required": ["x"] } },
+                "allOf": [{ "$ref": "#/$defs/Sub" }]
+            }));
+            let result = doc.outstanding(&collected(json!({})));
+
+            assert!(!result.is_complete(), "{result:?}");
+            assert!(result.unsupported_conditions.contains("/allOf/0/$ref"), "{result:?}");
         }
 
         #[test]
