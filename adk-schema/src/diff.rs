@@ -1,4 +1,5 @@
 use crate::document::SchemaDocument;
+use crate::keywords::SchemaKeyword;
 use crate::pointer::{child as child_pointer, last_token};
 use crate::role::SchemaRole;
 use serde_json::Value;
@@ -35,18 +36,6 @@ pub enum DifferenceKind {
     /// `$comment`, and the rest. No effect on which instances are accepted.
     AnnotationChanged,
 }
-
-/// Keywords that carry no validation force.
-const ANNOTATIONS: &[&str] = &[
-    "$comment",
-    "default",
-    "deprecated",
-    "description",
-    "examples",
-    "readOnly",
-    "title",
-    "writeOnly",
-];
 
 /// One structural difference between two schema documents.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,9 +125,9 @@ impl<R: SchemaRole> SchemaDocument<R> {
 ///
 /// `enum: []` is deliberately excluded: an empty `enum` accepts *nothing*, so
 /// it is the strongest constraint expressible, not a vacuous one.
-fn is_vacuous(keyword: &str, value: &Value) -> bool {
+fn is_vacuous(keyword: Option<SchemaKeyword>, value: &Value) -> bool {
     match value {
-        Value::Array(items) => items.is_empty() && keyword != "enum",
+        Value::Array(items) => items.is_empty() && keyword != Some(SchemaKeyword::Enum),
         Value::Object(members) => members.is_empty(),
         _ => false,
     }
@@ -173,21 +162,23 @@ fn walk(
         (Value::Object(left_map), Value::Object(right_map)) => {
             for (key, left_value) in left_map {
                 let child = child_pointer(pointer, key);
+                let parsed = SchemaKeyword::parse(key);
                 match right_map.get(key) {
                     Some(right_value) => {
                         // `["string"]` and `"string"` are one schema written two
                         // ways, so compare what the keyword means.
-                        let (left_value, right_value) = if keyword_position && key == "type" {
-                            (normalized_type(left_value), normalized_type(right_value))
-                        } else {
-                            (left_value, right_value)
-                        };
-                        walk(left_value, right_value, &child, names_schemas(key), out)
+                        let (left_value, right_value) =
+                            if keyword_position && parsed == Some(SchemaKeyword::Type) {
+                                (normalized_type(left_value), normalized_type(right_value))
+                            } else {
+                                (left_value, right_value)
+                            };
+                        walk(left_value, right_value, &child, names_schemas(parsed), out)
                     }
                     // A vacuous keyword is equivalent to its own absence.
-                    None if keyword_position && is_vacuous(key, left_value) => {}
+                    None if keyword_position && is_vacuous(parsed, left_value) => {}
                     None => out.push(Difference {
-                        kind: classify(key, keyword_position, DifferenceKind::ConstraintRelaxed),
+                        kind: classify(parsed, keyword_position, DifferenceKind::ConstraintRelaxed),
                         pointer: child,
                         keyword: key.clone(),
                     }),
@@ -196,11 +187,12 @@ fn walk(
             for (key, right_value) in
                 right_map.iter().filter(|(key, _)| !left_map.contains_key(*key))
             {
-                if keyword_position && is_vacuous(key, right_value) {
+                let parsed = SchemaKeyword::parse(key);
+                if keyword_position && is_vacuous(parsed, right_value) {
                     continue;
                 }
                 out.push(Difference {
-                    kind: classify(key, keyword_position, DifferenceKind::ConstraintTightened),
+                    kind: classify(parsed, keyword_position, DifferenceKind::ConstraintTightened),
                     pointer: child_pointer(pointer, key),
                     keyword: key.clone(),
                 });
@@ -208,17 +200,19 @@ fn walk(
         }
         (Value::Array(left_items), Value::Array(right_items)) => {
             let keyword = last_token(pointer);
+            let parsed = SchemaKeyword::parse(&keyword);
 
             // `required` and `enum` are sets written as arrays. Comparing them
             // positionally reports a reorder as a constraint change, which is
             // exactly the representational noise `affects_validation()` exists
             // to filter out.
-            if UNORDERED.contains(&keyword.as_str()) {
+            if parsed.is_some_and(SchemaKeyword::is_unordered_set) {
                 compare_unordered(
                     left_items,
                     right_items,
                     pointer,
                     &keyword,
+                    parsed,
                     keyword_position,
                     out,
                 );
@@ -228,7 +222,7 @@ fn walk(
             // Members of `allOf`/`anyOf`/`oneOf`/`prefixItems` are schemas, so
             // their keys are keywords — without this an annotation nested in a
             // branch is misreported as a dropped constraint.
-            let members_are_schemas = SCHEMA_ARRAYS.contains(&keyword.as_str());
+            let members_are_schemas = parsed.is_some_and(SchemaKeyword::is_schema_array);
 
             for (index, left_item) in left_items.iter().enumerate() {
                 let child = format!("{pointer}/{index}");
@@ -253,13 +247,14 @@ fn walk(
         }
         _ if left != right => {
             let keyword = last_token(pointer);
-            let changed = if keyword_position && keyword == "type" {
+            let parsed = SchemaKeyword::parse(&keyword);
+            let changed = if keyword_position && parsed == Some(SchemaKeyword::Type) {
                 DifferenceKind::TypeMismatch
             } else {
                 DifferenceKind::ConstraintChanged
             };
             out.push(Difference {
-                kind: classify(&keyword, keyword_position, changed),
+                kind: classify(parsed, keyword_position, changed),
                 pointer: pointer.to_string(),
                 keyword,
             });
@@ -267,14 +262,6 @@ fn walk(
         _ => {}
     }
 }
-
-/// Whether a keyword's value is a map of named subschemas rather than more
-/// keywords.
-/// Array-valued keywords whose members are schemas, not plain values.
-const SCHEMA_ARRAYS: &[&str] = &["allOf", "anyOf", "oneOf", "prefixItems"];
-
-/// Array-valued keywords that denote sets, where order carries no meaning.
-const UNORDERED: &[&str] = &["required", "enum", "type"];
 
 /// Compares two set-valued keywords by membership.
 ///
@@ -285,18 +272,20 @@ fn compare_unordered(
     right_items: &[Value],
     pointer: &str,
     keyword: &str,
+    parsed: Option<SchemaKeyword>,
     keyword_position: bool,
     out: &mut Vec<Difference>,
 ) {
     // `enum` and a `type` union both *list what is accepted*, so dropping a
     // member accepts less — tightened. `required` lists what is demanded, so
     // dropping one demands less — relaxed. The two run opposite ways.
-    let dropped_from_left = if matches!(keyword, "enum" | "type") {
+    let lists_accepted = matches!(parsed, Some(SchemaKeyword::Enum | SchemaKeyword::Type));
+    let dropped_from_left = if lists_accepted {
         DifferenceKind::ConstraintTightened
     } else {
         DifferenceKind::ConstraintRelaxed
     };
-    let added_on_right = if matches!(keyword, "enum" | "type") {
+    let added_on_right = if lists_accepted {
         DifferenceKind::ConstraintRelaxed
     } else {
         DifferenceKind::ConstraintTightened
@@ -304,7 +293,7 @@ fn compare_unordered(
 
     let mut report = |kind| {
         out.push(Difference {
-            kind: classify(keyword, keyword_position, kind),
+            kind: classify(parsed, keyword_position, kind),
             pointer: pointer.to_string(),
             keyword: keyword.to_string(),
         });
@@ -318,14 +307,21 @@ fn compare_unordered(
     }
 }
 
-fn names_schemas(keyword: &str) -> bool {
-    !matches!(keyword, "properties" | "$defs" | "patternProperties" | "dependentSchemas")
+/// Whether a keyword's value is a map of named subschemas rather than more
+/// keywords.
+fn names_schemas(keyword: Option<SchemaKeyword>) -> bool {
+    !keyword.is_some_and(SchemaKeyword::is_schema_map)
 }
 
 /// Annotations carry no validation force, but only where the token is actually
-/// a keyword.
-fn classify(keyword: &str, keyword_position: bool, otherwise: DifferenceKind) -> DifferenceKind {
-    if keyword_position && ANNOTATIONS.contains(&keyword) {
+/// a keyword. `$defs` is not an annotation here — see
+/// [`SchemaKeyword::is_annotation`].
+fn classify(
+    keyword: Option<SchemaKeyword>,
+    keyword_position: bool,
+    otherwise: DifferenceKind,
+) -> DifferenceKind {
+    if keyword_position && keyword.is_some_and(SchemaKeyword::is_annotation) {
         DifferenceKind::AnnotationChanged
     } else {
         otherwise
@@ -454,6 +450,24 @@ mod tests {
             assert!(
                 differences[0].affects_validation(),
                 "a property named `title` is a constraint, not an annotation: {differences:?}",
+            );
+        }
+
+        /// `$defs` is non-assertive for `outstanding` but is not one of the
+        /// eight annotation keywords, so dropping it here is a constraint
+        /// change, not an annotation change.
+        #[test]
+        fn a_dropped_defs_is_not_an_annotation() {
+            let left = schema(json!({ "$defs": { "Sub": { "type": "string" } } }));
+            let right = schema(json!({}));
+
+            let differences = left.diff(&right);
+
+            assert_eq!(differences.len(), 1, "{differences:?}");
+            assert_eq!(differences[0].keyword, "$defs");
+            assert!(
+                differences[0].affects_validation(),
+                "a dropped `$defs` was reported as an annotation: {differences:?}",
             );
         }
     }

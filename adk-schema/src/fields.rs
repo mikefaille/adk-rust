@@ -1,4 +1,5 @@
 use crate::document::SchemaDocument;
+use crate::keywords::{JsonSchemaType, KeywordLookup, SchemaKeyword, is_vendor_extension};
 use crate::pointer::child;
 use crate::role::SchemaRole;
 use serde_json::{Map, Value};
@@ -125,20 +126,99 @@ fn collect_from(
 ) {
     collect_properties(node, prefix, out, required_names);
 
-    for (index, branch) in
-        node.get("allOf").and_then(Value::as_array).into_iter().flatten().enumerate()
-    {
+    for (index, branch) in all_of_branches(node).enumerate() {
         if is_conditional_branch(branch) {
             continue;
         }
-        collect_from(branch, &format!("{prefix}/allOf/{index}"), out, required_names);
+        collect_from(
+            branch,
+            &format!("{prefix}/{}/{index}", SchemaKeyword::AllOf.as_str()),
+            out,
+            required_names,
+        );
     }
 }
 
 /// Whether an `allOf` branch states a conditional obligation rather than a
 /// plain intersection.
-fn is_conditional_branch(branch: &Value) -> bool {
-    ["if", "then", "else"].iter().any(|keyword| branch.get(*keyword).is_some())
+pub(crate) fn is_conditional_branch(branch: &Value) -> bool {
+    [SchemaKeyword::If, SchemaKeyword::Then, SchemaKeyword::Else]
+        .iter()
+        .any(|keyword| branch.get_keyword(*keyword).is_some())
+}
+
+/// Names listed in `node`'s `required`, in order; empty when `required`
+/// is absent or not an array of strings.
+pub(crate) fn required_keys(node: &Value) -> Vec<&str> {
+    node.get_keyword(SchemaKeyword::Required)
+        .and_then(Value::as_array)
+        .map(|keys| keys.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default()
+}
+
+/// String members of an array value, in order; empty for a non-array.
+pub(crate) fn array_strings(value: &Value) -> impl Iterator<Item = String> {
+    value.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string)
+}
+
+/// The `allOf` branches of `node`; empty when `allOf` is absent or not an
+/// array.
+pub(crate) fn all_of_branches(node: &Value) -> impl Iterator<Item = &Value> {
+    node.get_keyword(SchemaKeyword::AllOf)
+        .and_then(Value::as_array)
+        .map(|branches| branches.iter())
+        .into_iter()
+        .flatten()
+}
+
+/// The facets declared by one property definition, extracted once so the
+/// initial entry and later `allOf` refinements read the same values.
+struct DeclaredField {
+    types: Vec<String>,
+    enum_values: Option<Vec<Value>>,
+    const_value: Option<Value>,
+    description: Option<String>,
+    format: Option<String>,
+    min_length: Option<u64>,
+    max_length: Option<u64>,
+    minimum: Option<serde_json::Number>,
+    maximum: Option<serde_json::Number>,
+    extensions: Map<String, Value>,
+}
+
+fn declared_field(definition: &Value) -> DeclaredField {
+    DeclaredField {
+        types: declared_types(definition),
+        enum_values: declared_enum_values(definition),
+        const_value: definition.get_keyword(SchemaKeyword::Const).cloned(),
+        description: declared_string(definition, SchemaKeyword::Description),
+        format: declared_string(definition, SchemaKeyword::Format),
+        min_length: declared_length(definition, SchemaKeyword::MinLength),
+        max_length: declared_length(definition, SchemaKeyword::MaxLength),
+        minimum: declared_number(definition, SchemaKeyword::Minimum),
+        maximum: declared_number(definition, SchemaKeyword::Maximum),
+        extensions: vendor_extensions(definition),
+    }
+}
+
+impl DeclaredField {
+    fn into_entry(self, name: String, pointer: String, required: bool) -> FieldEntry {
+        FieldEntry {
+            name,
+            pointer,
+            required,
+            types: self.types,
+            enum_values: self.enum_values,
+            const_value: self.const_value,
+            description: self.description,
+            format: self.format,
+            min_length: self.min_length,
+            max_length: self.max_length,
+            minimum: self.minimum,
+            maximum: self.maximum,
+            extensions: self.extensions,
+        }
+    }
 }
 
 fn collect_properties(
@@ -149,44 +229,30 @@ fn collect_properties(
 ) {
     // Recorded for the second pass in `fields()`: a branch may state
     // `required` before (or without) redeclaring the property.
-    required_names.extend(
-        schema
-            .get("required")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::to_string),
-    );
+    required_names.extend(required_keys(schema).into_iter().map(str::to_string));
 
-    let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
+    let Some(properties) = schema.get_keyword(SchemaKeyword::Properties).and_then(Value::as_object)
+    else {
         return;
     };
 
-    let properties_pointer = child(prefix, "properties");
+    let properties_pointer = child(prefix, SchemaKeyword::Properties.as_str());
 
     for (name, definition) in properties {
         let is_required = required_names.contains(name);
         out.entry(name.clone())
             .and_modify(|existing| merge_definition(existing, definition))
-            .or_insert_with(|| CollectedField {
-                has_type_constraint: !declared_types(definition).is_empty(),
-                const_conflict: false,
-                entry: FieldEntry {
-                    pointer: child(&properties_pointer, name),
-                    name: name.clone(),
-                    types: declared_types(definition),
-                    required: is_required,
-                    enum_values: declared_enum_values(definition),
-                    const_value: definition.get("const").cloned(),
-                    description: declared_string(definition, "description"),
-                    format: declared_string(definition, "format"),
-                    min_length: declared_length(definition, "minLength"),
-                    max_length: declared_length(definition, "maxLength"),
-                    minimum: declared_number(definition, "minimum"),
-                    maximum: declared_number(definition, "maximum"),
-                    extensions: vendor_extensions(definition),
-                },
+            .or_insert_with(|| {
+                let declared = declared_field(definition);
+                CollectedField {
+                    has_type_constraint: !declared.types.is_empty(),
+                    const_conflict: false,
+                    entry: declared.into_entry(
+                        name.clone(),
+                        child(&properties_pointer, name),
+                        is_required,
+                    ),
+                }
             });
     }
 }
@@ -200,17 +266,17 @@ fn collect_properties(
 /// (`minLength` max, `maxLength` min), annotations overwrite, and
 /// vendor extensions merge per key.
 fn merge_definition(existing: &mut CollectedField, definition: &Value) {
+    let declared = declared_field(definition);
     let entry = &mut existing.entry;
-    let refined_types = declared_types(definition);
-    if !refined_types.is_empty() {
+    if !declared.types.is_empty() {
         if !existing.has_type_constraint {
-            entry.types = refined_types;
+            entry.types = declared.types;
             existing.has_type_constraint = true;
         } else {
-            intersect_types(&mut entry.types, &refined_types);
+            intersect_types(&mut entry.types, &declared.types);
         }
     }
-    if let Some(values) = declared_enum_values(definition) {
+    if let Some(values) = declared.enum_values {
         match &mut entry.enum_values {
             Some(existing_values) => {
                 existing_values.retain(|value| {
@@ -221,7 +287,7 @@ fn merge_definition(existing: &mut CollectedField, definition: &Value) {
         }
     }
     if !existing.const_conflict
-        && let Some(value) = definition.get("const")
+        && let Some(value) = &declared.const_value
     {
         match &entry.const_value {
             None => entry.const_value = Some(value.clone()),
@@ -236,51 +302,69 @@ fn merge_definition(existing: &mut CollectedField, definition: &Value) {
             Some(_) => {}
         }
     }
-    if let Some(minimum) = declared_number(definition, "minimum") {
+    if let Some(minimum) = declared.minimum {
         entry.minimum = Some(match &entry.minimum {
             Some(current) => tighter_bound(current, &minimum, true),
             None => minimum,
         });
     }
-    if let Some(maximum) = declared_number(definition, "maximum") {
+    if let Some(maximum) = declared.maximum {
         entry.maximum = Some(match &entry.maximum {
             Some(current) => tighter_bound(current, &maximum, false),
             None => maximum,
         });
     }
-    if let Some(description) = declared_string(definition, "description") {
+    if let Some(description) = declared.description {
         entry.description = Some(description);
     }
-    if let Some(format) = declared_string(definition, "format") {
+    if let Some(format) = declared.format {
         entry.format = Some(format);
     }
-    if let Some(min_length) = declared_length(definition, "minLength") {
+    if let Some(min_length) = declared.min_length {
         entry.min_length =
             Some(entry.min_length.map_or(min_length, |current| current.max(min_length)));
     }
-    if let Some(max_length) = declared_length(definition, "maxLength") {
+    if let Some(max_length) = declared.max_length {
         entry.max_length =
             Some(entry.max_length.map_or(max_length, |current| current.min(max_length)));
     }
-    entry.extensions.extend(vendor_extensions(definition));
+    entry.extensions.extend(declared.extensions);
 }
 
 /// Type-set intersection under Draft 2020-12 subset semantics:
 /// `"integer"` is a subset of `"number"`, so `["number"] ∩ ["integer"]`
-/// is `["integer"]` in either order.
+/// is `["integer"]` in either order. Unknown type names survive only on
+/// an exact match on both sides, so they stay verbatim in
+/// [`FieldEntry::types`].
 fn intersect_types(existing: &mut Vec<String>, refined: &[String]) {
-    let existing_has_number = existing.iter().any(|ty| ty == "number");
-    let refined_has_number = refined.iter().any(|ty| ty == "number");
-    let refined_has_integer = refined.iter().any(|ty| ty == "integer");
+    let existing_has_number =
+        existing.iter().any(|ty| JsonSchemaType::parse(ty) == Some(JsonSchemaType::Number));
+    let refined_has_integer =
+        refined.iter().any(|ty| JsonSchemaType::parse(ty) == Some(JsonSchemaType::Integer));
 
-    existing.retain(|ty| refined.contains(ty) || (ty == "integer" && refined_has_number));
-    if existing_has_number && refined_has_integer && !existing.iter().any(|ty| ty == "integer") {
-        existing.push("integer".to_string());
+    // Exact string matches keep unknown type names verbatim; parsed types
+    // additionally keep a narrower type (`"integer"`) against a wider one
+    // (`"number"`) via the shared subset relation.
+    existing.retain(|ty| {
+        let current = JsonSchemaType::parse(ty);
+        refined.iter().any(|candidate| {
+            ty == candidate
+                || matches!(
+                    (current, JsonSchemaType::parse(candidate)),
+                    (Some(current), Some(other)) if current.is_subset_of(other)
+                )
+        })
+    });
+    if existing_has_number
+        && refined_has_integer
+        && !existing.iter().any(|ty| ty == JsonSchemaType::Integer.as_str())
+    {
+        existing.push(JsonSchemaType::Integer.as_str().to_string());
     }
 }
 
-fn declared_number(definition: &Value, keyword: &str) -> Option<serde_json::Number> {
-    definition.get(keyword).and_then(Value::as_number).cloned()
+fn declared_number(definition: &Value, keyword: SchemaKeyword) -> Option<serde_json::Number> {
+    definition.get_keyword(keyword).and_then(Value::as_number).cloned()
 }
 
 /// The tighter of two numeric bounds (`minimum` keeps the larger,
@@ -302,8 +386,8 @@ fn tighter_bound(
     }
 }
 
-fn declared_length(definition: &Value, keyword: &str) -> Option<u64> {
-    definition.get(keyword).and_then(Value::as_u64)
+fn declared_length(definition: &Value, keyword: SchemaKeyword) -> Option<u64> {
+    definition.get_keyword(keyword).and_then(Value::as_u64)
 }
 
 /// Draft 2020-12 equality: `1` and `1.0` are equal, `-0.0 == 0`, and
@@ -354,21 +438,22 @@ fn json_numbers_eq(left: &serde_json::Number, right: &serde_json::Number) -> boo
 }
 
 fn declared_enum_values(definition: &Value) -> Option<Vec<Value>> {
-    definition.get("enum").and_then(Value::as_array).map(|values| values.to_vec())
+    definition
+        .get_keyword(SchemaKeyword::Enum)
+        .and_then(Value::as_array)
+        .map(|values| values.to_vec())
 }
 
-fn declared_string(definition: &Value, keyword: &str) -> Option<String> {
-    definition.get(keyword).and_then(Value::as_str).map(str::to_string)
+fn declared_string(definition: &Value, keyword: SchemaKeyword) -> Option<String> {
+    definition.get_keyword(keyword).and_then(Value::as_str).map(str::to_string)
 }
 
 /// `type` is a string or an array of strings; both are reported as written.
 fn declared_types(definition: &Value) -> Vec<String> {
-    match definition.get("type") {
+    match definition.get_keyword(SchemaKeyword::Type) {
         Some(Value::String(single)) => vec![single.clone()],
-        Some(Value::Array(many)) => {
-            many.iter().filter_map(Value::as_str).map(str::to_string).collect()
-        }
-        _ => Vec::new(),
+        Some(array) => array_strings(array).collect(),
+        None => Vec::new(),
     }
 }
 
@@ -378,7 +463,7 @@ fn vendor_extensions(definition: &Value) -> Map<String, Value> {
         .map(|object| {
             object
                 .iter()
-                .filter(|(key, _)| key.starts_with("x-"))
+                .filter(|(key, _)| is_vendor_extension(key))
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect()
         })
@@ -706,6 +791,30 @@ mod tests {
             }))
             .fields();
             assert_eq!(integer_first[0].types, ["integer"]);
+        }
+
+        /// Unknown type names are not in the `JsonSchemaType` taxonomy, so
+        /// the typed intersection must keep them only on an exact match
+        /// and otherwise leave them verbatim in `types`.
+        #[test]
+        fn unknown_type_names_intersect_only_on_exact_match() {
+            let matching = schema(json!({
+                "allOf": [
+                    { "properties": { "a": { "type": "custom" } } },
+                    { "properties": { "a": { "type": "custom" } } }
+                ]
+            }))
+            .fields();
+            assert_eq!(matching[0].types, ["custom"]);
+
+            let disjoint = schema(json!({
+                "allOf": [
+                    { "properties": { "a": { "type": "custom" } } },
+                    { "properties": { "a": { "type": "string" } } }
+                ]
+            }))
+            .fields();
+            assert_eq!(disjoint[0].types, Vec::<String>::new());
         }
 
         #[test]

@@ -1,5 +1,6 @@
 use crate::document::SchemaMetrics;
 use crate::error::{LimitKind, ReferenceRejection, Result, SchemaError};
+use crate::keywords::{KeywordLookup, SchemaKeyword};
 use crate::pointer::child as child_pointer;
 use crate::policy::IngestionPolicy;
 use crate::references::{PointerError, parse_local_ref, resolve_local_pointer};
@@ -86,6 +87,19 @@ struct SchemaFrame<'a> {
     pointer: String,
 }
 
+fn push_schema_frame<'a>(stack: &mut Vec<SchemaFrame<'a>>, schema: &'a Value, pointer: String) {
+    stack.push(SchemaFrame { schema, pointer });
+}
+
+/// How a keyword's value bears subschemas: a map of them, an array of
+/// them, or a single one.
+#[derive(Clone, Copy)]
+enum SubschemaKind {
+    Map,
+    Array,
+    Single,
+}
+
 pub(crate) fn scan_schema_locations_iteratively(
     root: &Value,
     policy: &IngestionPolicy,
@@ -106,108 +120,111 @@ pub(crate) fn scan_schema_locations_iteratively(
                 for (key, val) in map {
                     let next_pointer = child_pointer(&frame.pointer, key);
 
-                    if key == "$id" && !frame.pointer.is_empty() {
-                        return Err(SchemaError::UnsupportedReference {
-                            pointer: next_pointer,
-                            reference: key.clone(),
-                            reason: ReferenceRejection::NestedId,
-                        });
-                    }
-                    if key == "$schema" && !frame.pointer.is_empty() {
-                        return Err(SchemaError::UnsupportedReference {
-                            pointer: next_pointer,
-                            reference: key.clone(),
-                            reason: ReferenceRejection::NestedSchema,
-                        });
-                    }
-                    if key == "$anchor" || key == "$dynamicAnchor" {
-                        return Err(SchemaError::UnsupportedReference {
-                            pointer: next_pointer,
-                            reference: key.clone(),
-                            reason: ReferenceRejection::UnsupportedAnchor,
-                        });
-                    }
-                    if key == "$dynamicRef" {
-                        return Err(SchemaError::UnsupportedReference {
-                            pointer: next_pointer,
-                            reference: key.clone(),
-                            reason: ReferenceRejection::UnsupportedDynamicRef,
-                        });
-                    }
-                    if key == "$ref" {
-                        reference_count += 1;
-                        if reference_count > policy.max_references {
-                            return Err(SchemaError::LimitExceeded {
-                                kind: LimitKind::ReferenceCount,
-                                limit: policy.max_references,
-                                observed: reference_count,
+                    match SchemaKeyword::parse(key) {
+                        Some(SchemaKeyword::Id) if !frame.pointer.is_empty() => {
+                            return Err(SchemaError::UnsupportedReference {
                                 pointer: next_pointer,
+                                reference: key.clone(),
+                                reason: ReferenceRejection::NestedId,
                             });
                         }
-                        let ref_str = val.as_str().ok_or_else(|| SchemaError::Parse {
-                            message: "$ref value must be a string".to_string(),
-                        })?;
-                        let target_path = parse_local_ref(ref_str).map_err(|reason| {
-                            SchemaError::UnsupportedReference {
-                                pointer: next_pointer.clone(),
-                                reference: ref_str.to_string(),
-                                reason,
+                        Some(SchemaKeyword::Schema) if !frame.pointer.is_empty() => {
+                            return Err(SchemaError::UnsupportedReference {
+                                pointer: next_pointer,
+                                reference: key.clone(),
+                                reason: ReferenceRejection::NestedSchema,
+                            });
+                        }
+                        Some(SchemaKeyword::Anchor | SchemaKeyword::DynamicAnchor) => {
+                            return Err(SchemaError::UnsupportedReference {
+                                pointer: next_pointer,
+                                reference: key.clone(),
+                                reason: ReferenceRejection::UnsupportedAnchor,
+                            });
+                        }
+                        Some(SchemaKeyword::DynamicRef) => {
+                            return Err(SchemaError::UnsupportedReference {
+                                pointer: next_pointer,
+                                reference: key.clone(),
+                                reason: ReferenceRejection::UnsupportedDynamicRef,
+                            });
+                        }
+                        Some(SchemaKeyword::Ref) => {
+                            reference_count += 1;
+                            if reference_count > policy.max_references {
+                                return Err(SchemaError::LimitExceeded {
+                                    kind: LimitKind::ReferenceCount,
+                                    limit: policy.max_references,
+                                    observed: reference_count,
+                                    pointer: next_pointer,
+                                });
                             }
-                        })?;
-                        references.push(ReferenceEdge {
-                            schema_source: frame.pointer.clone(),
-                            keyword_pointer: next_pointer,
-                            target: target_path,
-                            raw: ref_str.to_string(),
-                        });
-                    }
-                }
-
-                // Maps of schemas
-                for kw in &["$defs", "properties", "patternProperties", "dependentSchemas"] {
-                    if let Some(Value::Object(submap)) = map.get(*kw) {
-                        let keyword_pointer = child_pointer(&frame.pointer, kw);
-                        for (subkey, subval) in submap {
-                            stack.push(SchemaFrame {
-                                schema: subval,
-                                pointer: child_pointer(&keyword_pointer, subkey),
+                            let ref_str = val.as_str().ok_or_else(|| SchemaError::Parse {
+                                message: format!(
+                                    "{} value must be a string",
+                                    SchemaKeyword::Ref.as_str()
+                                ),
+                            })?;
+                            let target_path = parse_local_ref(ref_str).map_err(|reason| {
+                                SchemaError::UnsupportedReference {
+                                    pointer: next_pointer.clone(),
+                                    reference: ref_str.to_string(),
+                                    reason,
+                                }
+                            })?;
+                            references.push(ReferenceEdge {
+                                schema_source: frame.pointer.clone(),
+                                keyword_pointer: next_pointer,
+                                target: target_path,
+                                raw: ref_str.to_string(),
                             });
                         }
+                        _ => {}
                     }
                 }
 
-                // Arrays of schemas
-                for kw in &["prefixItems", "allOf", "anyOf", "oneOf"] {
-                    if let Some(Value::Array(arr)) = map.get(*kw) {
-                        let keyword_pointer = child_pointer(&frame.pointer, kw);
-                        for (i, subval) in arr.iter().enumerate() {
-                            stack.push(SchemaFrame {
-                                schema: subval,
-                                pointer: format!("{keyword_pointer}/{i}"),
-                            });
-                        }
-                    }
-                }
-
-                // Single schemas
-                for kw in &[
-                    "items",
-                    "contains",
-                    "additionalProperties",
-                    "unevaluatedItems",
-                    "unevaluatedProperties",
-                    "propertyNames",
-                    "not",
-                    "if",
-                    "then",
-                    "else",
-                    "contentSchema",
+                // Subschema-bearing keywords, by category. Push order is
+                // category-major (maps, then arrays, then singles) exactly
+                // as three separate loops would produce.
+                for (keywords, kind) in [
+                    (SchemaKeyword::SCHEMA_MAPS, SubschemaKind::Map),
+                    (SchemaKeyword::SCHEMA_ARRAYS, SubschemaKind::Array),
+                    (SchemaKeyword::SINGLE_SCHEMAS, SubschemaKind::Single),
                 ] {
-                    if let Some(subval) = map.get(*kw) {
-                        stack.push(SchemaFrame {
-                            schema: subval,
-                            pointer: child_pointer(&frame.pointer, kw),
-                        });
+                    for kw in keywords {
+                        // Computed only on a hit below: most schema nodes
+                        // carry none of these keywords, and the pointer
+                        // string allocates.
+                        match (kind, map.get_keyword(*kw)) {
+                            (SubschemaKind::Map, Some(Value::Object(submap))) => {
+                                let keyword_pointer = child_pointer(&frame.pointer, kw.as_str());
+                                for (subkey, subval) in submap {
+                                    push_schema_frame(
+                                        &mut stack,
+                                        subval,
+                                        child_pointer(&keyword_pointer, subkey),
+                                    );
+                                }
+                            }
+                            (SubschemaKind::Array, Some(Value::Array(arr))) => {
+                                let keyword_pointer = child_pointer(&frame.pointer, kw.as_str());
+                                for (i, subval) in arr.iter().enumerate() {
+                                    push_schema_frame(
+                                        &mut stack,
+                                        subval,
+                                        format!("{keyword_pointer}/{i}"),
+                                    );
+                                }
+                            }
+                            (SubschemaKind::Single, Some(subval)) => {
+                                push_schema_frame(
+                                    &mut stack,
+                                    subval,
+                                    child_pointer(&frame.pointer, kw.as_str()),
+                                );
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }
