@@ -313,6 +313,9 @@ mod tests {
     use super::{JsonSchemaType, KeywordLookup, SchemaKeyword, is_vendor_extension};
     use serde_json::json;
 
+    // Manually maintained variant lists for the round-trip tests. The
+    // exhaustive `parse`/`as_str` matches above are compile-forced when a
+    // variant is added; keep these lists in sync with them.
     const ALL_KEYWORDS: &[SchemaKeyword] = &[
         SchemaKeyword::Schema,
         SchemaKeyword::Id,

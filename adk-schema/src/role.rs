@@ -50,13 +50,14 @@ pub type OutputSchema = crate::document::SchemaDocument<Output>;
 /// keyword besides `properties`/`required` (merging would drop it) stay
 /// in `allOf`, as do branches whose property definitions conflict with
 /// the top-level ones.
-fn can_merge_statically(item: &Value, base: &Map<String, Value>) -> bool {
+fn can_merge_statically(
+    item: &Value,
+    item_obj: &Map<String, Value>,
+    base: &Map<String, Value>,
+) -> bool {
     if is_conditional_branch(item) {
         return false;
     }
-    let Some(item_obj) = item.as_object() else {
-        return false;
-    };
     if item_obj.keys().any(|k| {
         !matches!(
             SchemaKeyword::parse(k),
@@ -100,7 +101,7 @@ impl InputSchema {
         for item in all_of_val {
             // Merge the branch losslessly, or preserve it in `allOf`.
             match item.as_object() {
-                Some(item_obj) if can_merge_statically(&item, obj) => {
+                Some(item_obj) if can_merge_statically(&item, item_obj, obj) => {
                     if let Some(item_props) =
                         item_obj.get_keyword(SchemaKeyword::Properties).and_then(|p| p.as_object())
                     {
