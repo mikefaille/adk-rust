@@ -1,6 +1,9 @@
 use crate::document::SchemaDirection;
 use crate::error::Result;
+use crate::fields::is_conditional_branch;
+use crate::keywords::{KeywordLookup, SchemaKeyword};
 use crate::policy::IngestionPolicy;
+use serde_json::{Map, Value};
 
 mod sealed {
     pub trait Sealed {}
@@ -40,6 +43,41 @@ pub type InputSchema = crate::document::SchemaDocument<Input>;
 /// Type alias for output schemas.
 pub type OutputSchema = crate::document::SchemaDocument<Output>;
 
+/// Whether an `allOf` branch can merge losslessly into the top-level
+/// object `base`.
+///
+/// Conditional branches, non-object branches, and branches carrying any
+/// keyword besides `properties`/`required` (merging would drop it) stay
+/// in `allOf`, as do branches whose property definitions conflict with
+/// the top-level ones.
+fn can_merge_statically(
+    item: &Value,
+    item_obj: &Map<String, Value>,
+    base: &Map<String, Value>,
+) -> bool {
+    if is_conditional_branch(item) {
+        return false;
+    }
+    if item_obj.keys().any(|k| {
+        !matches!(
+            SchemaKeyword::parse(k),
+            Some(SchemaKeyword::Properties | SchemaKeyword::Required)
+        )
+    }) {
+        return false;
+    }
+    if let Some(item_props) =
+        item_obj.get_keyword(SchemaKeyword::Properties).and_then(|p| p.as_object())
+        && let Some(base_props) =
+            base.get_keyword(SchemaKeyword::Properties).and_then(|p| p.as_object())
+    {
+        return !item_props
+            .iter()
+            .any(|(k, v)| base_props.get(k).is_some_and(|existing| existing != v));
+    }
+    true
+}
+
 impl InputSchema {
     /// Merges static `allOf` subschemas (those containing static `properties` and `required` arrays
     /// without conditional `if`/`then` rules) into the top-level object schema.
@@ -52,88 +90,59 @@ impl InputSchema {
             return Ok(self.clone());
         };
 
-        let Some(all_of_val) = obj.get("allOf").and_then(|v| v.as_array()).cloned() else {
+        let Some(all_of_val) =
+            obj.get_keyword(SchemaKeyword::AllOf).and_then(|v| v.as_array()).cloned()
+        else {
             return Ok(self.clone());
         };
 
         let mut remaining_all_of = Vec::new();
 
         for item in all_of_val {
-            let is_conditional = item.get("if").is_some()
-                || item.get("then").is_some()
-                || item.get("else").is_some();
-            if is_conditional {
-                remaining_all_of.push(item);
-                continue;
-            }
-
-            let Some(item_obj) = item.as_object() else {
-                remaining_all_of.push(item);
-                continue;
-            };
-
-            // A branch is statically mergeable into top-level properties/required ONLY if
-            // its keys consist exclusively of "properties" and/or "required".
-            // If the branch contains "type", "description", "title", "additionalProperties", etc.,
-            // merging would drop those fields, so the branch must be preserved in remaining_all_of.
-            let contains_unmergeable_keys =
-                item_obj.keys().any(|k| !matches!(k.as_str(), "properties" | "required"));
-
-            if contains_unmergeable_keys {
-                remaining_all_of.push(item);
-                continue;
-            }
-
-            // Reject merging if property definitions conflict with existing top-level definitions
-            let mut can_merge_properties = true;
-            if let Some(item_props) = item_obj.get("properties").and_then(|p| p.as_object())
-                && let Some(base_props) = obj.get("properties").and_then(|p| p.as_object())
-            {
-                for (k, v) in item_props {
-                    if let Some(existing_v) = base_props.get(k)
-                        && existing_v != v
+            // Merge the branch losslessly, or preserve it in `allOf`.
+            match item.as_object() {
+                Some(item_obj) if can_merge_statically(&item, item_obj, obj) => {
+                    if let Some(item_props) =
+                        item_obj.get_keyword(SchemaKeyword::Properties).and_then(|p| p.as_object())
                     {
-                        can_merge_properties = false;
-                        break;
+                        let base_props = obj
+                            .entry(SchemaKeyword::Properties.as_str())
+                            .or_insert_with(|| serde_json::json!({}))
+                            .as_object_mut();
+                        if let Some(base_map) = base_props {
+                            for (k, v) in item_props {
+                                base_map.entry(k.clone()).or_insert_with(|| v.clone());
+                            }
+                        }
                     }
-                }
-            }
 
-            if !can_merge_properties {
-                remaining_all_of.push(item);
-                continue;
-            }
-
-            // Perform lossless merge
-            if let Some(item_props) = item_obj.get("properties").and_then(|p| p.as_object()) {
-                let base_props = obj
-                    .entry("properties")
-                    .or_insert_with(|| serde_json::json!({}))
-                    .as_object_mut();
-                if let Some(base_map) = base_props {
-                    for (k, v) in item_props {
-                        base_map.entry(k.clone()).or_insert_with(|| v.clone());
-                    }
-                }
-            }
-
-            if let Some(item_req) = item_obj.get("required").and_then(|r| r.as_array()) {
-                let base_req =
-                    obj.entry("required").or_insert_with(|| serde_json::json!([])).as_array_mut();
-                if let Some(base_arr) = base_req {
-                    for r_val in item_req {
-                        if !base_arr.contains(r_val) {
-                            base_arr.push(r_val.clone());
+                    if let Some(item_req) =
+                        item_obj.get_keyword(SchemaKeyword::Required).and_then(|r| r.as_array())
+                    {
+                        let base_req = obj
+                            .entry(SchemaKeyword::Required.as_str())
+                            .or_insert_with(|| serde_json::json!([]))
+                            .as_array_mut();
+                        if let Some(base_arr) = base_req {
+                            for r_val in item_req {
+                                if !base_arr.contains(r_val) {
+                                    base_arr.push(r_val.clone());
+                                }
+                            }
                         }
                     }
                 }
+                _ => remaining_all_of.push(item),
             }
         }
 
         if remaining_all_of.is_empty() {
-            obj.remove("allOf");
+            obj.remove(SchemaKeyword::AllOf.as_str());
         } else {
-            obj.insert("allOf".to_string(), serde_json::Value::Array(remaining_all_of));
+            obj.insert(
+                SchemaKeyword::AllOf.as_str().to_string(),
+                serde_json::Value::Array(remaining_all_of),
+            );
         }
 
         Self::from_value(val, policy)
@@ -199,5 +208,35 @@ mod tests {
             2,
             "branches containing type or description must be preserved in allOf"
         );
+    }
+
+    /// A conditional branch states an obligation that depends on a value,
+    /// so flattening must leave it in `allOf` even when a sibling branch
+    /// merges statically.
+    #[test]
+    fn test_flatten_static_all_of_preserves_conditional_branches() {
+        let policy = IngestionPolicy::default();
+        let raw = serde_json::json!({
+            "type": "object",
+            "properties": { "name": { "type": "string" } },
+            "allOf": [
+                {
+                    "if": { "properties": { "kind": { "const": "order" } } },
+                    "then": { "required": ["caller_name"] }
+                },
+                { "properties": { "age": { "type": "integer" } } }
+            ]
+        });
+
+        let schema = InputSchema::from_value(raw, &policy).expect("valid schema");
+        let flattened = schema.flatten_static_all_of(&policy).expect("flatten succeeds");
+        let val = flattened.as_value();
+
+        let remaining = val.get("allOf").and_then(|a| a.as_array()).expect("allOf preserved");
+        assert_eq!(remaining.len(), 1, "conditional branch must remain: {val}");
+        assert!(remaining[0].get("if").is_some(), "conditional branch altered: {val}");
+        let properties = val.get("properties").and_then(|p| p.as_object()).expect("properties");
+        assert!(properties.contains_key("age"), "mergeable sibling was not merged: {val}");
+        assert!(properties.contains_key("name"), "base property lost: {val}");
     }
 }

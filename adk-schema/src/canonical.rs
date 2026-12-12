@@ -1,5 +1,6 @@
 use crate::document::JsonSchemaDialect;
 use crate::error::{LimitKind, Result, SchemaError};
+use crate::keywords::{KeywordLookup, SchemaKeyword};
 use serde_json::Value;
 use std::io::{Error as IoError, ErrorKind, Result as IoResult, Write};
 
@@ -49,10 +50,10 @@ pub(crate) fn serialize_bounded(value: &Value, limit: usize) -> Result<Vec<u8>> 
 pub(crate) fn canonicalize(value: Value, expected: JsonSchemaDialect) -> Result<Value> {
     let mut val = value;
     if let Some(obj) = val.as_object_mut()
-        && let Some(schema_val) = obj.get("$schema")
+        && let Some(schema_val) = obj.get_keyword(SchemaKeyword::Schema)
     {
         let schema_str = schema_val.as_str().ok_or_else(|| SchemaError::Parse {
-            message: "$schema must be a string".to_string(),
+            message: format!("{} must be a string", SchemaKeyword::Schema.as_str()),
         })?;
         let expected_uri = match expected {
             JsonSchemaDialect::Draft202012 => "https://json-schema.org/draft/2020-12/schema",
@@ -63,7 +64,7 @@ pub(crate) fn canonicalize(value: Value, expected: JsonSchemaDialect) -> Result<
                 expected,
             });
         }
-        obj.remove("$schema");
+        obj.remove(SchemaKeyword::Schema.as_str());
     }
     Ok(sort_value(val))
 }

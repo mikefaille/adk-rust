@@ -26,6 +26,7 @@ mod document;
 mod error;
 mod fields;
 mod ingest;
+mod keywords;
 mod outstanding;
 mod pointer;
 mod policy;
