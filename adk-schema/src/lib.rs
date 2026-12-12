@@ -44,7 +44,10 @@ pub use digest::SchemaDigest;
 pub use document::{JsonSchemaDialect, SchemaDirection, SchemaDocument, SchemaMetrics};
 pub use error::{LimitKind, ReferenceRejection, Result, SchemaError, ValidationIssue};
 pub use fields::FieldEntry;
-pub use outstanding::Outstanding;
+pub use outstanding::{
+    ConditionOutcome, ConditionalRuleEvaluation, EvaluationMode, ObligationReport,
+    ObligationSummary, Outstanding,
+};
 pub use policy::{IngestionPolicy, ReferencePolicy, ValidationOptions};
 pub use role::{Input, InputSchema, Output, OutputSchema, SchemaRole};
 

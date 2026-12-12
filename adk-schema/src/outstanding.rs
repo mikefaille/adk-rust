@@ -1,4 +1,5 @@
 use crate::document::SchemaDocument;
+use crate::pointer::child;
 use crate::role::SchemaRole;
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
@@ -19,30 +20,582 @@ pub struct Outstanding {
     /// A conditional whose condition is unknown is not waived. Naming the key
     /// that decides it is what lets a caller ask the question that resolves it.
     pub undecided: BTreeSet<String>,
+    /// RFC 6901 pointers to `if` clauses that could not be evaluated due to
+    /// unsupported keywords (for example an object-level `minProperties`
+    /// predicate naming no property key).
+    pub unsupported_conditions: BTreeSet<String>,
 }
 
 impl Outstanding {
     /// Whether the instance satisfies every requirement the schema can decide.
     pub fn is_complete(&self) -> bool {
-        self.missing.is_empty() && self.undecided.is_empty()
+        self.missing.is_empty()
+            && self.undecided.is_empty()
+            && self.unsupported_conditions.is_empty()
     }
 }
 
-/// How a conditional's `if` clause stands against a partial instance.
+/// How absent keys are interpreted when evaluating conditional clauses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum EvaluationMode {
+    /// Open-world partial collection: an absent key named by a positive `if`
+    /// predicate (`required` or `properties`) yields
+    /// [`ConditionOutcome::Undecided`] so the caller knows which deciding
+    /// field to collect next.
+    ///
+    /// Inside `not`, absent keys are evaluated under closed-world Draft
+    /// 2020-12 semantics so an optional exclusion key does not deadlock
+    /// completeness when legitimately omitted.
+    #[default]
+    Partial,
+    /// Closed-world Draft 2020-12 semantics for a complete/submitted
+    /// instance: an absent key fails `required` and vacuously satisfies
+    /// `properties` without `required`. [`ConditionOutcome::Undecided`]
+    /// occurs only when an unsupported keyword prevents evaluation.
+    Complete,
+}
+
+/// Three-valued evaluation outcome of a single conditional `if` clause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ConditionOutcome {
+    /// The `if` clause holds; `then` obligations apply.
+    Matched,
+    /// The `if` clause is falsified; `else` obligations apply.
+    Unmatched,
+    /// The `if` clause cannot be decided (absent gate key in `Partial`
+    /// mode, or an unsupported JSON Schema keyword).
+    Undecided,
+}
+
+/// Evaluation trace for one reachable `if`/`then`/`else` node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ConditionalRuleEvaluation {
+    /// RFC 6901 JSON pointer to the schema node carrying `if`.
+    pub pointer: String,
+    /// Outcome of evaluating the node's `if` clause.
+    pub outcome: ConditionOutcome,
+    /// Required keys directly declared on the `then` branch.
+    pub then_required: BTreeSet<String>,
+    /// Required keys directly declared on the `else` branch.
+    pub else_required: BTreeSet<String>,
+    /// Required keys contributed by the active branch (`then` if matched,
+    /// `else` if unmatched, empty if undecided), including nested
+    /// applicators inside that branch.
+    pub applied_required: BTreeSet<String>,
+    /// Keys absent from the collected instance that prevented deciding
+    /// `if` (`Partial` mode).
+    pub absent_gates: BTreeSet<String>,
+    /// Keys present in the collected instance (or referenced by `if`)
+    /// whose predicate could not be evaluated by the built-in evaluator.
+    pub unsupported_gates: BTreeSet<String>,
+}
+
+/// Static schema-level inventory of unconditional vs. conditional
+/// requirements, computed without an instance.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ObligationSummary {
+    /// Keys required unconditionally (root `required` plus unconditional
+    /// `allOf` branches).
+    pub base_required: BTreeSet<String>,
+    /// Union of all keys required in any conditional branch (`then`,
+    /// `else`, `dependentRequired`, `dependentSchemas`).
+    pub conditional_required: BTreeSet<String>,
+    /// Keys that appear in `conditional_required` but not in
+    /// `base_required`.
+    pub conditional_only_required: BTreeSet<String>,
+    /// Total number of `if` nodes reachable in the schema.
+    pub conditional_rule_count: usize,
+}
+
+/// Full obligation evaluation report for a schema against a collected
+/// instance. Stores only schema keys and JSON pointers -- never values
+/// from the collected instance.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ObligationReport {
+    /// Unconditionally required keys.
+    pub base_required: BTreeSet<String>,
+    /// All required keys currently active for the collected instance
+    /// (base plus triggered dependents plus active `then`/`else`).
+    pub active_required: BTreeSet<String>,
+    /// Active required keys present in the collected instance.
+    pub satisfied: BTreeSet<String>,
+    /// Active required keys absent from the collected instance.
+    pub missing: BTreeSet<String>,
+    /// Keys whose value would decide an undecided conditional, plus keys
+    /// sitting under an unsupported predicate.
+    pub undecided: BTreeSet<String>,
+    /// RFC 6901 pointers to `if` clauses that contained an unsupported
+    /// keyword.
+    pub unsupported_conditions: BTreeSet<String>,
+    /// Per-rule evaluation details in deterministic traversal order.
+    pub rules: Vec<ConditionalRuleEvaluation>,
+}
+
+impl ObligationReport {
+    /// Whether every active requirement is satisfied and no condition
+    /// is undecided or unsupported.
+    pub fn is_complete(&self) -> bool {
+        self.missing.is_empty()
+            && self.undecided.is_empty()
+            && self.unsupported_conditions.is_empty()
+    }
+
+    /// Whether at least one `if` rule was encountered during evaluation.
+    pub fn has_conditional_rules(&self) -> bool {
+        !self.rules.is_empty()
+    }
+
+    /// Whether at least one `if` rule evaluated to
+    /// [`ConditionOutcome::Matched`].
+    pub fn any_conditional_matched(&self) -> bool {
+        self.rules.iter().any(|rule| rule.outcome == ConditionOutcome::Matched)
+    }
+
+    /// Projects this report into the compact [`Outstanding`] view.
+    pub fn into_outstanding(self) -> Outstanding {
+        Outstanding {
+            missing: self.missing,
+            undecided: self.undecided,
+            unsupported_conditions: self.unsupported_conditions,
+        }
+    }
+}
+
+/// Internal three-valued condition result.
+///
+/// `has_unsupported_keyword` distinguishes an undecided condition caused
+/// solely by absent keys (which clears once those keys are collected)
+/// from one caused by an unsupported keyword (which must survive the
+/// already-collected filter and populate `unsupported_conditions`).
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Condition {
     Matched,
     Unmatched,
     Undecided {
-        /// Keys not yet supplied. Collecting them settles the condition, so
-        /// they stop being outstanding once present.
         absent: BTreeSet<String>,
-        /// Keys that *are* present but sit under a predicate this code cannot
-        /// evaluate. Collecting them settles nothing, so they must survive the
-        /// "already collected" filter — otherwise the obligation behind an
-        /// unsupported condition silently disappears the moment its deciding
-        /// field arrives.
         unsupported: BTreeSet<String>,
+        has_unsupported_keyword: bool,
     },
+}
+
+impl Condition {
+    fn undecided(
+        absent: BTreeSet<String>,
+        unsupported: BTreeSet<String>,
+        has_unsupported_keyword: bool,
+    ) -> Self {
+        Self::Undecided { absent, unsupported, has_unsupported_keyword }
+    }
+
+    fn unsupported_keyword() -> Self {
+        Self::undecided(BTreeSet::new(), BTreeSet::new(), true)
+    }
+}
+
+/// Kleene conjunction: a single `Unmatched` falsifies the whole;
+/// otherwise any `Undecided` stays undecided with unioned gate sets.
+fn combine_all(conditions: impl IntoIterator<Item = Condition>) -> Condition {
+    let mut absent = BTreeSet::new();
+    let mut unsupported = BTreeSet::new();
+    let mut has_unsupported_keyword = false;
+    let mut saw_undecided = false;
+    for condition in conditions {
+        match condition {
+            Condition::Matched => {}
+            Condition::Unmatched => return Condition::Unmatched,
+            Condition::Undecided {
+                absent: child_absent,
+                unsupported: child_unsupported,
+                has_unsupported_keyword: child_unsupported_keyword,
+            } => {
+                saw_undecided = true;
+                absent.extend(child_absent);
+                unsupported.extend(child_unsupported);
+                has_unsupported_keyword |= child_unsupported_keyword;
+            }
+        }
+    }
+    if saw_undecided {
+        Condition::Undecided { absent, unsupported, has_unsupported_keyword }
+    } else {
+        Condition::Matched
+    }
+}
+
+/// Kleene disjunction: a single `Matched` satisfies the whole;
+/// otherwise any `Undecided` stays undecided.
+fn combine_any(conditions: impl IntoIterator<Item = Condition>) -> Condition {
+    let mut absent = BTreeSet::new();
+    let mut unsupported = BTreeSet::new();
+    let mut has_unsupported_keyword = false;
+    let mut saw_undecided = false;
+    for condition in conditions {
+        match condition {
+            Condition::Matched => return Condition::Matched,
+            Condition::Unmatched => {}
+            Condition::Undecided {
+                absent: child_absent,
+                unsupported: child_unsupported,
+                has_unsupported_keyword: child_unsupported_keyword,
+            } => {
+                saw_undecided = true;
+                absent.extend(child_absent);
+                unsupported.extend(child_unsupported);
+                has_unsupported_keyword |= child_unsupported_keyword;
+            }
+        }
+    }
+    if saw_undecided {
+        Condition::Undecided { absent, unsupported, has_unsupported_keyword }
+    } else {
+        Condition::Unmatched
+    }
+}
+
+/// Kleene exclusive disjunction: exactly one `Matched` with no
+/// `Undecided` satisfies; two or more matched falsifies immediately.
+fn combine_one(conditions: impl IntoIterator<Item = Condition>) -> Condition {
+    let mut matched_count = 0usize;
+    let mut absent = BTreeSet::new();
+    let mut unsupported = BTreeSet::new();
+    let mut has_unsupported_keyword = false;
+    let mut saw_undecided = false;
+    for condition in conditions {
+        match condition {
+            Condition::Matched => {
+                matched_count += 1;
+                if matched_count >= 2 {
+                    return Condition::Unmatched;
+                }
+            }
+            Condition::Unmatched => {}
+            Condition::Undecided {
+                absent: child_absent,
+                unsupported: child_unsupported,
+                has_unsupported_keyword: child_unsupported_keyword,
+            } => {
+                saw_undecided = true;
+                absent.extend(child_absent);
+                unsupported.extend(child_unsupported);
+                has_unsupported_keyword |= child_unsupported_keyword;
+            }
+        }
+    }
+    if saw_undecided {
+        Condition::Undecided { absent, unsupported, has_unsupported_keyword }
+    } else if matched_count == 1 {
+        Condition::Matched
+    } else {
+        Condition::Unmatched
+    }
+}
+
+/// Kleene negation: matched and unmatched swap; undecided is unchanged
+/// (an unsupported predicate stays undecided under negation).
+fn invert(condition: Condition) -> Condition {
+    match condition {
+        Condition::Matched => Condition::Unmatched,
+        Condition::Unmatched => Condition::Matched,
+        undecided @ Condition::Undecided { .. } => undecided,
+    }
+}
+
+/// Annotation keywords that never constrain an instance.
+fn is_annotation(keyword: &str) -> bool {
+    matches!(
+        keyword,
+        "$comment"
+            | "title"
+            | "description"
+            | "default"
+            | "deprecated"
+            | "readOnly"
+            | "writeOnly"
+            | "examples"
+    ) || keyword.starts_with("x-")
+}
+
+fn required_keys(schema: &Value) -> Vec<&str> {
+    schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|keys| keys.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default()
+}
+
+fn required_set(schema: Option<&Value>) -> BTreeSet<String> {
+    schema.map(required_keys).unwrap_or_default().into_iter().map(str::to_string).collect()
+}
+
+/// Whether a subschema array is well-formed for combinator evaluation.
+fn combinator_branches(value: Option<&Value>) -> Result<Vec<&Value>, Condition> {
+    match value {
+        Some(Value::Array(branches)) => Ok(branches.iter().collect()),
+        _ => Err(Condition::unsupported_keyword()),
+    }
+}
+
+/// Evaluates one conditional clause against the collected instance
+/// under Kleene three-valued logic.
+fn evaluate_clause(
+    clause: &Value,
+    collected: &Map<String, Value>,
+    mode: EvaluationMode,
+) -> Condition {
+    match clause {
+        Value::Bool(true) => Condition::Matched,
+        Value::Bool(false) => Condition::Unmatched,
+        Value::Object(object) => {
+            let mut outcomes: Vec<Condition> = Vec::new();
+            for (keyword, operand) in object {
+                if is_annotation(keyword) {
+                    outcomes.push(Condition::Matched);
+                    continue;
+                }
+                match keyword.as_str() {
+                    "required" => {
+                        let Some(keys) = operand.as_array() else {
+                            outcomes.push(Condition::unsupported_keyword());
+                            continue;
+                        };
+                        for key in keys.iter().filter_map(Value::as_str) {
+                            if collected.contains_key(key) {
+                                outcomes.push(Condition::Matched);
+                            } else if mode == EvaluationMode::Complete {
+                                outcomes.push(Condition::Unmatched);
+                            } else {
+                                outcomes.push(Condition::Undecided {
+                                    absent: BTreeSet::from([key.to_string()]),
+                                    unsupported: BTreeSet::new(),
+                                    has_unsupported_keyword: false,
+                                });
+                            }
+                        }
+                        if keys.iter().any(|key| !key.is_string()) {
+                            outcomes.push(Condition::unsupported_keyword());
+                        }
+                    }
+                    "properties" => {
+                        let Some(properties) = operand.as_object() else {
+                            outcomes.push(Condition::unsupported_keyword());
+                            continue;
+                        };
+                        for (key, subschema) in properties {
+                            match collected.get(key) {
+                                Some(actual) => {
+                                    outcomes.push(evaluate_value_constraint(subschema, actual, key))
+                                }
+                                None if mode == EvaluationMode::Complete => {
+                                    outcomes.push(Condition::Matched);
+                                }
+                                None => outcomes.push(Condition::Undecided {
+                                    absent: BTreeSet::from([key.clone()]),
+                                    unsupported: BTreeSet::new(),
+                                    has_unsupported_keyword: false,
+                                }),
+                            }
+                        }
+                    }
+                    "allOf" => match combinator_branches(Some(operand)) {
+                        Ok(branches) => outcomes.push(combine_all(
+                            branches
+                                .into_iter()
+                                .map(|branch| evaluate_clause(branch, collected, mode)),
+                        )),
+                        Err(unsupported) => outcomes.push(unsupported),
+                    },
+                    "anyOf" => match combinator_branches(Some(operand)) {
+                        Ok(branches) => outcomes.push(combine_any(
+                            branches
+                                .into_iter()
+                                .map(|branch| evaluate_clause(branch, collected, mode)),
+                        )),
+                        Err(unsupported) => outcomes.push(unsupported),
+                    },
+                    "oneOf" => match combinator_branches(Some(operand)) {
+                        Ok(branches) => outcomes.push(combine_one(
+                            branches
+                                .into_iter()
+                                .map(|branch| evaluate_clause(branch, collected, mode)),
+                        )),
+                        Err(unsupported) => outcomes.push(unsupported),
+                    },
+                    "not" => outcomes.push(invert(evaluate_clause(
+                        operand,
+                        collected,
+                        EvaluationMode::Complete,
+                    ))),
+                    _ => outcomes.push(Condition::unsupported_keyword()),
+                }
+            }
+            combine_all(outcomes)
+        }
+        _ => Condition::unsupported_keyword(),
+    }
+}
+
+/// Evaluates one property value constraint against a present value.
+fn evaluate_value_constraint(subschema: &Value, actual: &Value, key: &str) -> Condition {
+    match subschema {
+        Value::Bool(true) => Condition::Matched,
+        Value::Bool(false) => Condition::Unmatched,
+        Value::Object(object) => {
+            let unsupported_key = || Condition::Undecided {
+                absent: BTreeSet::new(),
+                unsupported: BTreeSet::from([key.to_string()]),
+                has_unsupported_keyword: true,
+            };
+            let mut outcomes: Vec<Condition> = Vec::new();
+            for (keyword, operand) in object {
+                if is_annotation(keyword) {
+                    outcomes.push(Condition::Matched);
+                    continue;
+                }
+                match keyword.as_str() {
+                    "const" => outcomes.push(if json_schema_eq(actual, operand) {
+                        Condition::Matched
+                    } else {
+                        Condition::Unmatched
+                    }),
+                    "enum" => match operand.as_array() {
+                        Some(options) => outcomes.push(
+                            if options.iter().any(|option| json_schema_eq(actual, option)) {
+                                Condition::Matched
+                            } else {
+                                Condition::Unmatched
+                            },
+                        ),
+                        None => outcomes.push(unsupported_key()),
+                    },
+                    "type" => {
+                        let declared: Option<Vec<&str>> = match operand {
+                            Value::String(single) => Some(vec![single.as_str()]),
+                            Value::Array(many) => {
+                                Some(many.iter().filter_map(Value::as_str).collect())
+                            }
+                            _ => None,
+                        };
+                        match declared {
+                            Some(types)
+                                if types.iter().all(|ty| operand_is_type_string(operand, ty)) =>
+                            {
+                                outcomes.push(
+                                    if types.iter().any(|ty| json_type_matches(actual, ty)) {
+                                        Condition::Matched
+                                    } else {
+                                        Condition::Unmatched
+                                    },
+                                );
+                            }
+                            _ => outcomes.push(unsupported_key()),
+                        }
+                    }
+                    "allOf" => match combinator_branches(Some(operand)) {
+                        Ok(branches) => outcomes.push(combine_all(
+                            branches
+                                .into_iter()
+                                .map(|branch| evaluate_value_constraint(branch, actual, key)),
+                        )),
+                        Err(_) => outcomes.push(unsupported_key()),
+                    },
+                    "anyOf" => match combinator_branches(Some(operand)) {
+                        Ok(branches) => outcomes.push(combine_any(
+                            branches
+                                .into_iter()
+                                .map(|branch| evaluate_value_constraint(branch, actual, key)),
+                        )),
+                        Err(_) => outcomes.push(unsupported_key()),
+                    },
+                    "oneOf" => match combinator_branches(Some(operand)) {
+                        Ok(branches) => outcomes.push(combine_one(
+                            branches
+                                .into_iter()
+                                .map(|branch| evaluate_value_constraint(branch, actual, key)),
+                        )),
+                        Err(_) => outcomes.push(unsupported_key()),
+                    },
+                    "not" => outcomes.push(invert(evaluate_value_constraint(operand, actual, key))),
+                    _ => outcomes.push(unsupported_key()),
+                }
+            }
+            combine_all(outcomes)
+        }
+        _ => Condition::Undecided {
+            absent: BTreeSet::new(),
+            unsupported: BTreeSet::from([key.to_string()]),
+            has_unsupported_keyword: true,
+        },
+    }
+}
+
+fn operand_is_type_string(operand: &Value, _ty: &str) -> bool {
+    match operand {
+        Value::String(_) => true,
+        Value::Array(many) => many.iter().all(Value::is_string),
+        _ => false,
+    }
+}
+
+/// Draft 2020-12 equality: `1` and `1.0` are equal, `-0.0 == 0`, and
+/// containers compare element-wise under the same numeric rule.
+fn json_schema_eq(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Number(a), Value::Number(b)) => json_numbers_eq(a, b),
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| json_schema_eq(x, y))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter().all(|(key, value)| {
+                    b.get(key).is_some_and(|other| json_schema_eq(value, other))
+                })
+        }
+        _ => left == right,
+    }
+}
+
+fn json_numbers_eq(left: &serde_json::Number, right: &serde_json::Number) -> bool {
+    if let (Some(a), Some(b)) = (left.as_i64(), right.as_i64()) {
+        return a == b;
+    }
+    if let (Some(a), Some(b)) = (left.as_u64(), right.as_u64()) {
+        return a == b;
+    }
+    match (left.as_f64(), right.as_f64()) {
+        (Some(a), Some(b)) => a == b,
+        _ => left == right,
+    }
+}
+
+fn json_type_matches(actual: &Value, ty: &str) -> bool {
+    match ty {
+        "null" => actual.is_null(),
+        "boolean" => actual.is_boolean(),
+        "string" => actual.is_string(),
+        "array" => actual.is_array(),
+        "object" => actual.is_object(),
+        "number" => actual.is_number(),
+        "integer" => {
+            actual.as_i64().is_some()
+                || actual.as_u64().is_some()
+                || actual.as_f64().is_some_and(|f| f.is_finite() && f.fract() == 0.0)
+        }
+        _ => false,
+    }
+}
+
+/// Accumulator for the obligation walk.
+#[derive(Default)]
+struct ObligationWalk {
+    active_required: BTreeSet<String>,
+    undecided: BTreeSet<String>,
+    unsupported_conditions: BTreeSet<String>,
+    rules: Vec<ConditionalRuleEvaluation>,
 }
 
 impl<R: SchemaRole> SchemaDocument<R> {
@@ -57,15 +610,12 @@ impl<R: SchemaRole> SchemaDocument<R> {
     /// Draft 2020-12 applicators that can carry a `required`, traversed
     /// recursively so nesting does not hide an obligation: `required`,
     /// `dependentRequired`, `dependentSchemas`, `allOf`, and `if`/`then`/`else`
-    /// — the last both at the top level and inside any branch.
-    ///
-    /// # What it does not
-    ///
-    /// `anyOf` and `oneOf` state a choice, so no single branch's `required` is
-    /// owed; neither contributes. An `if` predicate outside `const`, `enum`,
-    /// and `required` is reported [`undecided`](Outstanding::undecided) rather
-    /// than guessed — including when its deciding value is already in hand,
-    /// since presence does not make an unmodelled predicate evaluable.
+    /// — the last both at the top level and inside any branch. Conditional
+    /// clauses evaluate under Kleene three-valued logic over `required`,
+    /// `properties` value constraints, `allOf`/`anyOf`/`oneOf`, and `not`
+    /// (evaluated closed-world so an absent waiver key does not deadlock
+    /// completeness). Anything else is reported undecided rather than
+    /// guessed.
     ///
     /// The bias throughout is to over-report rather than waive: a field asked
     /// for twice is a wording cost, a field never asked for is a broken
@@ -91,152 +641,281 @@ impl<R: SchemaRole> SchemaDocument<R> {
     /// # Ok::<(), SchemaError>(())
     /// ```
     pub fn outstanding(&self, collected: &Map<String, Value>) -> Outstanding {
-        let mut found = Obligations::default();
-        collect(self.as_value(), collected, &mut found);
-
-        // A gate that has since been collected is decided, however many other
-        // rules still name it. Unsupported predicates are exempt: their key
-        // being present does not make them evaluable.
-        found.absent_gates.retain(|key| !collected.contains_key(key));
-
-        let mut undecided = found.absent_gates;
-        undecided.extend(found.unsupported_gates);
-        Outstanding { missing: found.missing, undecided }
+        self.evaluate_obligations(collected, EvaluationMode::Partial).into_outstanding()
     }
-}
 
-/// Obligations accumulated while walking a schema.
-#[derive(Default)]
-struct Obligations {
-    missing: BTreeSet<String>,
-    absent_gates: BTreeSet<String>,
-    unsupported_gates: BTreeSet<String>,
-}
+    /// Evaluates every obligation of this schema against `collected`
+    /// under `mode`, returning the full report including per-rule
+    /// traces. Stores only schema keys and pointers -- never values
+    /// from `collected`.
+    pub fn evaluate_obligations(
+        &self,
+        collected: &Map<String, Value>,
+        mode: EvaluationMode,
+    ) -> ObligationReport {
+        let base_required = base_required_closure(self.as_value());
+        let mut walk = ObligationWalk::default();
+        collect_active(self.as_value(), "", collected, mode, &mut walk);
 
-impl Obligations {
-    fn owe(&mut self, keys: Vec<&str>, collected: &Map<String, Value>) {
-        for key in keys {
-            if !collected.contains_key(key) {
-                self.missing.insert(key.to_string());
-            }
+        let satisfied: BTreeSet<String> = walk
+            .active_required
+            .intersection(&collected.keys().cloned().collect())
+            .cloned()
+            .collect();
+        let missing: BTreeSet<String> = walk
+            .active_required
+            .difference(&collected.keys().cloned().collect())
+            .cloned()
+            .collect();
+
+        ObligationReport {
+            base_required,
+            active_required: walk.active_required,
+            satisfied,
+            missing,
+            undecided: walk.undecided,
+            unsupported_conditions: walk.unsupported_conditions,
+            rules: walk.rules,
+        }
+    }
+
+    /// Static inventory of unconditional vs. conditional requirements,
+    /// computed without an instance.
+    pub fn obligation_summary(&self) -> ObligationSummary {
+        let base_required = base_required_closure(self.as_value());
+        let mut conditional = BTreeSet::new();
+        let mut conditional_rule_count = 0usize;
+        scan_conditional(self.as_value(), &mut conditional, &mut conditional_rule_count);
+        let conditional_only_required: BTreeSet<String> =
+            conditional.difference(&base_required).cloned().collect();
+        ObligationSummary {
+            base_required,
+            conditional_required: conditional,
+            conditional_only_required,
+            conditional_rule_count,
         }
     }
 }
 
-/// Collects what `node` still demands, recursing through every applicator that
-/// can carry a `required`.
-///
-/// Recursive rather than a flat scan of `allOf`, because obligations nest: an
-/// `allOf` branch may hold another `allOf`, a `then` may hold its own
-/// conditional, and `if`/`then` is a top-level applicator in its own right and
-/// does not need an `allOf` wrapper. Handling only the outer layer loses the
-/// inner ones silently, which is the one failure mode this whole API exists to
-/// prevent.
-///
-/// Termination: ingestion rejects `$ref`, so a document is a finite tree.
-fn collect(node: &Value, collected: &Map<String, Value>, found: &mut Obligations) {
-    found.owe(required_keys(node), collected);
+/// Root `required` plus required naming from unconditional `allOf`
+/// branches, recursively. A branch carrying `if`/`then`/`else` is
+/// conditional and contributes nothing here.
+fn base_required_closure(node: &Value) -> BTreeSet<String> {
+    let mut required = required_set(Some(node));
+    for branch in node.get("allOf").and_then(Value::as_array).into_iter().flatten() {
+        if crate::fields::is_conditional_branch(branch) {
+            continue;
+        }
+        required.extend(base_required_closure(branch));
+    }
+    required
+}
+
+/// Walks `node`, activating every obligation it carries for
+/// `collected`: direct `required`, triggered dependents, unconditional
+/// `allOf`, and the active branch of each `if` encountered.
+fn collect_active(
+    node: &Value,
+    pointer: &str,
+    collected: &Map<String, Value>,
+    mode: EvaluationMode,
+    walk: &mut ObligationWalk,
+) {
+    walk.active_required.extend(required_set(Some(node)));
 
     if let Some(dependent) = node.get("dependentRequired").and_then(Value::as_object) {
         for (trigger, required) in dependent {
             if !collected.contains_key(trigger) {
                 continue;
             }
-            let keys =
-                required.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-            found.owe(keys, collected);
+            if let Some(keys) = required.as_array() {
+                walk.active_required
+                    .extend(keys.iter().filter_map(Value::as_str).map(str::to_string));
+            }
         }
     }
 
-    // A triggered `dependentSchemas` entry applies its whole subschema.
     if let Some(dependent) = node.get("dependentSchemas").and_then(Value::as_object) {
         for (trigger, subschema) in dependent {
             if collected.contains_key(trigger) {
-                collect(subschema, collected, found);
+                let pointer = child(&child(pointer, "dependentSchemas"), trigger);
+                collect_active(subschema, &pointer, collected, mode, walk);
             }
         }
     }
 
-    if node.get("if").is_some() {
-        match evaluate_condition(node.get("if"), collected) {
+    if let Some(if_clause) = node.get("if") {
+        let condition = evaluate_clause(if_clause, collected, mode);
+        let (outcome, absent_gates, unsupported_gates, has_unsupported_keyword) = match &condition {
             Condition::Matched => {
-                if let Some(then) = node.get("then") {
-                    collect(then, collected, found);
-                }
+                (ConditionOutcome::Matched, BTreeSet::new(), BTreeSet::new(), false)
             }
-            // A decided-false condition still carries the `else` obligation.
             Condition::Unmatched => {
+                (ConditionOutcome::Unmatched, BTreeSet::new(), BTreeSet::new(), false)
+            }
+            Condition::Undecided { absent, unsupported, has_unsupported_keyword } => (
+                ConditionOutcome::Undecided,
+                absent.clone(),
+                unsupported.clone(),
+                *has_unsupported_keyword,
+            ),
+        };
+        let applied_required = match outcome {
+            ConditionOutcome::Matched => branch_required(node.get("then"), collected, mode),
+            ConditionOutcome::Unmatched => branch_required(node.get("else"), collected, mode),
+            ConditionOutcome::Undecided => BTreeSet::new(),
+        };
+        walk.rules.push(ConditionalRuleEvaluation {
+            pointer: pointer.to_string(),
+            outcome,
+            then_required: required_set(node.get("then")),
+            else_required: required_set(node.get("else")),
+            applied_required,
+            absent_gates: absent_gates.clone(),
+            unsupported_gates: unsupported_gates.clone(),
+        });
+        match outcome {
+            ConditionOutcome::Matched => {
+                if let Some(then) = node.get("then") {
+                    collect_active(then, &child(pointer, "then"), collected, mode, walk);
+                }
+            }
+            ConditionOutcome::Unmatched => {
                 if let Some(otherwise) = node.get("else") {
-                    collect(otherwise, collected, found);
+                    collect_active(otherwise, &child(pointer, "else"), collected, mode, walk);
                 }
             }
-            Condition::Undecided { absent, unsupported } => {
-                found.absent_gates.extend(absent);
-                found.unsupported_gates.extend(unsupported);
+            ConditionOutcome::Undecided => {
+                walk.undecided.extend(absent_gates);
+                walk.undecided.extend(unsupported_gates);
+                if has_unsupported_keyword {
+                    walk.unsupported_conditions.insert(pointer.to_string());
+                }
             }
         }
     }
 
-    // Every `allOf` branch applies unconditionally, whatever it contains.
-    for branch in node.get("allOf").and_then(Value::as_array).into_iter().flatten() {
-        collect(branch, collected, found);
+    for (index, branch) in
+        node.get("allOf").and_then(Value::as_array).into_iter().flatten().enumerate()
+    {
+        collect_active(branch, &format!("{}/allOf/{index}", pointer), collected, mode, walk);
     }
 }
 
-fn required_keys(schema: &Value) -> Vec<&str> {
-    schema
-        .get("required")
-        .and_then(Value::as_array)
-        .map(|keys| keys.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default()
-}
-
-/// Evaluates an `if` clause against a partial instance.
-///
-/// Understands the `required`, `const`, and `enum` shapes that discriminate an
-/// outcome. Anything else is reported as undecided rather than unmatched: an
-/// unrecognised condition must not silently discharge the obligations behind it.
-fn evaluate_condition(clause: Option<&Value>, collected: &Map<String, Value>) -> Condition {
-    let Some(clause) = clause else {
-        return Condition::Unmatched;
+/// Required keys activated by a conditional branch under `collected`,
+/// including nested applicators. Pure helper mirroring `collect_active`
+/// without recording rules.
+fn branch_required(
+    branch: Option<&Value>,
+    collected: &Map<String, Value>,
+    mode: EvaluationMode,
+) -> BTreeSet<String> {
+    let Some(branch) = branch else {
+        return BTreeSet::new();
     };
+    let mut required = required_set(Some(branch));
 
-    let mut absent = BTreeSet::new();
-    let mut unsupported = BTreeSet::new();
-
-    for key in required_keys(clause) {
-        if !collected.contains_key(key) {
-            absent.insert(key.to_string());
-        }
-    }
-
-    if let Some(properties) = clause.get("properties").and_then(Value::as_object) {
-        for (key, constraint) in properties {
-            let Some(actual) = collected.get(key) else {
-                absent.insert(key.clone());
-                continue;
-            };
-            if let Some(expected) = constraint.get("const") {
-                if actual != expected {
-                    return Condition::Unmatched;
-                }
-            } else if let Some(options) = constraint.get("enum").and_then(Value::as_array) {
-                if !options.contains(actual) {
-                    return Condition::Unmatched;
-                }
-            } else {
-                // The value is in hand but the predicate is one this code does
-                // not model. Undecided, and no amount of collecting fixes it.
-                unsupported.insert(key.clone());
+    if let Some(dependent) = branch.get("dependentRequired").and_then(Value::as_object) {
+        for (trigger, keys) in dependent {
+            if collected.contains_key(trigger)
+                && let Some(keys) = keys.as_array()
+            {
+                required.extend(keys.iter().filter_map(Value::as_str).map(str::to_string));
             }
         }
     }
-
-    if absent.is_empty() && unsupported.is_empty() {
-        Condition::Matched
-    } else {
-        Condition::Undecided { absent, unsupported }
+    if let Some(dependent) = branch.get("dependentSchemas").and_then(Value::as_object) {
+        for (trigger, subschema) in dependent {
+            if collected.contains_key(trigger) {
+                required.extend(branch_required(Some(subschema), collected, mode));
+            }
+        }
     }
+    if let Some(if_clause) = branch.get("if") {
+        match evaluate_clause(if_clause, collected, mode) {
+            Condition::Matched => {
+                required.extend(branch_required(branch.get("then"), collected, mode))
+            }
+            Condition::Unmatched => {
+                required.extend(branch_required(branch.get("else"), collected, mode))
+            }
+            Condition::Undecided { .. } => {}
+        }
+    }
+    for nested in branch.get("allOf").and_then(Value::as_array).into_iter().flatten() {
+        required.extend(branch_required(Some(nested), collected, mode));
+    }
+    required
+}
+
+/// Static scan for the obligation summary: counts `if` nodes and unions
+/// every key required under a conditional context.
+fn scan_conditional(node: &Value, conditional: &mut BTreeSet<String>, rule_count: &mut usize) {
+    if node.get("if").is_some() {
+        *rule_count += 1;
+        for keyword in ["then", "else"] {
+            if let Some(branch) = node.get(keyword) {
+                conditional.extend(collect_required_recursive(branch));
+            }
+        }
+    }
+    if let Some(dependent) = node.get("dependentRequired").and_then(Value::as_object) {
+        for required in dependent.values() {
+            if let Some(keys) = required.as_array() {
+                conditional.extend(keys.iter().filter_map(Value::as_str).map(str::to_string));
+            }
+        }
+    }
+    for keyword in ["allOf", "anyOf", "oneOf"] {
+        for branch in node.get(keyword).and_then(Value::as_array).into_iter().flatten() {
+            scan_conditional(branch, conditional, rule_count);
+        }
+    }
+    if let Some(branch) = node.get("not") {
+        scan_conditional(branch, conditional, rule_count);
+    }
+    for keyword in ["then", "else"] {
+        if let Some(branch) = node.get(keyword) {
+            scan_conditional(branch, conditional, rule_count);
+        }
+    }
+    if let Some(dependent) = node.get("dependentSchemas").and_then(Value::as_object) {
+        for subschema in dependent.values() {
+            conditional.extend(collect_required_recursive(subschema));
+            scan_conditional(subschema, conditional, rule_count);
+        }
+    }
+}
+
+/// Every `required` key reachable under `node` through applicators.
+fn collect_required_recursive(node: &Value) -> BTreeSet<String> {
+    let mut required = required_set(Some(node));
+    if let Some(dependent) = node.get("dependentRequired").and_then(Value::as_object) {
+        for keys in dependent.values() {
+            if let Some(keys) = keys.as_array() {
+                required.extend(keys.iter().filter_map(Value::as_str).map(str::to_string));
+            }
+        }
+    }
+    for keyword in ["allOf", "anyOf", "oneOf"] {
+        for branch in node.get(keyword).and_then(Value::as_array).into_iter().flatten() {
+            required.extend(collect_required_recursive(branch));
+        }
+    }
+    if let Some(branch) = node.get("not") {
+        required.extend(collect_required_recursive(branch));
+    }
+    for keyword in ["then", "else"] {
+        if let Some(branch) = node.get(keyword) {
+            required.extend(collect_required_recursive(branch));
+        }
+    }
+    if let Some(dependent) = node.get("dependentSchemas").and_then(Value::as_object) {
+        for subschema in dependent.values() {
+            required.extend(collect_required_recursive(subschema));
+        }
+    }
+    required
 }
 
 #[cfg(test)]
@@ -508,6 +1187,204 @@ mod tests {
             .outstanding(&collected(json!({})));
 
             assert_eq!(result.undecided, ["total".to_string()].into());
+        }
+    }
+    /// Tri-state combinator evaluation: `not`/`anyOf`/`oneOf`
+    /// under Kleene logic, unsupported-keyword fail-closed behavior, and
+    /// the full obligation report.
+    mod combinators {
+        use super::*;
+        use crate::EvaluationMode;
+        use serde_json::json;
+
+        fn waiver_schema() -> InputSchema {
+            schema(json!({
+                "if": {
+                    "properties": { "request_kind": { "const": "order" } },
+                    "required": ["request_kind"],
+                    "not": {
+                        "anyOf": [
+                            { "properties": { "handoff": { "const": true } }, "required": ["handoff"] }
+                        ]
+                    }
+                },
+                "then": { "required": ["caller_name"] }
+            }))
+        }
+
+        fn report(doc: &InputSchema, value: serde_json::Value) -> crate::ObligationReport {
+            doc.evaluate_obligations(&collected(value), EvaluationMode::Partial)
+        }
+
+        #[test]
+        fn waiver_absent_key_applies_then_obligations() {
+            let doc = waiver_schema();
+            let report = report(&doc, json!({ "request_kind": "order" }));
+
+            assert_eq!(report.missing, ["caller_name".to_string()].into());
+            assert!(report.undecided.is_empty(), "{report:?}");
+            assert_eq!(report.rules.len(), 1);
+            assert_eq!(report.rules[0].outcome, crate::ConditionOutcome::Matched);
+            assert_eq!(report.rules[0].applied_required, ["caller_name".to_string()].into());
+            assert!(!report.is_complete());
+        }
+
+        #[test]
+        fn waiver_satisfied_by_collected_then_key() {
+            let doc = waiver_schema();
+            let report = report(&doc, json!({ "request_kind": "order", "caller_name": "Ada" }));
+
+            assert!(report.is_complete(), "{report:?}");
+        }
+
+        #[test]
+        fn waiver_present_key_waives_then_obligations() {
+            let doc = waiver_schema();
+            let report = report(&doc, json!({ "request_kind": "order", "handoff": true }));
+
+            assert_eq!(report.rules[0].outcome, crate::ConditionOutcome::Unmatched);
+            assert!(report.is_complete(), "{report:?}");
+        }
+
+        #[test]
+        fn not_around_unsupported_predicate_stays_undecided() {
+            let doc = schema(json!({
+                "if": {
+                    "properties": { "request_kind": { "const": "order" } },
+                    "required": ["request_kind"],
+                    "not": {
+                        "properties": { "total": { "minimum": 100 } },
+                        "required": ["total"]
+                    }
+                },
+                "then": { "required": ["caller_name"] }
+            }));
+            let report = report(&doc, json!({ "request_kind": "order", "total": 150 }));
+
+            assert_eq!(report.rules[0].outcome, crate::ConditionOutcome::Undecided);
+            assert!(report.undecided.contains("total"), "{report:?}");
+            assert!(
+                report.unsupported_conditions.contains(""),
+                "root if pointer recorded: {report:?}"
+            );
+            assert!(!report.is_complete());
+        }
+
+        #[test]
+        fn object_level_unsupported_keyword_blocks_completeness() {
+            let doc = schema(json!({
+                "if": { "minProperties": 1 },
+                "then": { "required": ["x"] }
+            }));
+            let report = report(&doc, json!({}));
+
+            assert!(!report.is_complete(), "{report:?}");
+            assert_eq!(report.unsupported_conditions, [String::new()].into());
+        }
+
+        #[test]
+        fn any_of_matched_branch_wins_over_undecided_sibling() {
+            let doc = schema(json!({
+                "if": { "anyOf": [
+                    { "properties": { "a": { "const": 1 } }, "required": ["a"] },
+                    { "properties": { "b": { "const": 2 } }, "required": ["b"] }
+                ] },
+                "then": { "required": ["c"] }
+            }));
+            let report = report(&doc, json!({ "a": 1 }));
+
+            assert_eq!(report.rules[0].outcome, crate::ConditionOutcome::Matched);
+            assert_eq!(report.missing, ["c".to_string()].into());
+        }
+
+        #[test]
+        fn one_of_two_matches_is_unmatched_and_applies_else() {
+            let doc = schema(json!({
+                "if": { "oneOf": [
+                    { "properties": { "a": { "const": 1 } }, "required": ["a"] },
+                    { "properties": { "b": { "const": 2 } }, "required": ["b"] }
+                ] },
+                "then": { "required": ["c"] },
+                "else": { "required": ["d"] }
+            }));
+            let report = report(&doc, json!({ "a": 1, "b": 2 }));
+
+            assert_eq!(report.rules[0].outcome, crate::ConditionOutcome::Unmatched);
+            assert_eq!(report.missing, ["d".to_string()].into());
+        }
+
+        #[test]
+        fn one_of_matched_plus_undecided_stays_undecided() {
+            let doc = schema(json!({
+                "if": { "oneOf": [
+                    { "properties": { "a": { "const": 1 } }, "required": ["a"] },
+                    { "properties": { "b": { "const": 2 } }, "required": ["b"] }
+                ] },
+                "then": { "required": ["c"] }
+            }));
+            let report = report(&doc, json!({ "a": 1 }));
+
+            assert_eq!(report.rules[0].outcome, crate::ConditionOutcome::Undecided);
+            assert!(report.undecided.contains("b"), "{report:?}");
+            assert!(!report.is_complete());
+        }
+
+        #[test]
+        fn boolean_false_if_applies_else() {
+            let doc = schema(json!({
+                "if": false,
+                "then": { "required": ["x"] },
+                "else": { "required": ["y"] }
+            }));
+            let report = report(&doc, json!({}));
+
+            assert_eq!(report.rules[0].outcome, crate::ConditionOutcome::Unmatched);
+            assert_eq!(report.missing, ["y".to_string()].into());
+        }
+
+        #[test]
+        fn sibling_keywords_in_value_constraint_do_not_stop_at_const() {
+            let doc = schema(json!({
+                "if": { "properties": { "kind": { "const": "order", "minLength": 99 } } },
+                "then": { "required": ["x"] }
+            }));
+            let report = report(&doc, json!({ "kind": "order" }));
+
+            assert_eq!(report.rules[0].outcome, crate::ConditionOutcome::Undecided);
+            assert!(report.rules[0].unsupported_gates.contains("kind"), "{report:?}");
+            assert!(!report.is_complete());
+        }
+
+        #[test]
+        fn complete_mode_absent_gate_fails_required() {
+            let doc = waiver_schema();
+            let report = doc.evaluate_obligations(
+                &collected(json!({ "request_kind": "information" })),
+                EvaluationMode::Complete,
+            );
+
+            assert_eq!(report.rules[0].outcome, crate::ConditionOutcome::Unmatched);
+            assert!(report.rules[0].absent_gates.is_empty(), "{report:?}");
+        }
+
+        #[test]
+        fn obligation_summary_separates_base_and_conditional() {
+            let doc = schema(json!({
+                "required": ["issue"],
+                "dependentRequired": { "card": ["billing"] },
+                "allOf": [{
+                    "if": { "required": ["kind"] },
+                    "then": { "required": ["caller_name"] },
+                    "else": { "required": ["callback_number"] }
+                }]
+            }));
+            let summary = doc.obligation_summary();
+
+            assert_eq!(summary.base_required, ["issue".to_string()].into());
+            assert!(summary.conditional_only_required.contains("caller_name"), "{summary:?}");
+            assert!(summary.conditional_only_required.contains("callback_number"), "{summary:?}");
+            assert!(summary.conditional_only_required.contains("billing"), "{summary:?}");
+            assert_eq!(summary.conditional_rule_count, 1);
         }
     }
 }
