@@ -1,4 +1,5 @@
 use crate::document::SchemaDocument;
+use crate::fields::json_schema_eq;
 use crate::pointer::child;
 use crate::role::SchemaRole;
 use serde_json::{Map, Value};
@@ -24,6 +25,11 @@ pub struct Outstanding {
     /// unsupported keywords (for example an object-level `minProperties`
     /// predicate naming no property key).
     pub unsupported_conditions: BTreeSet<String>,
+    /// All required keys currently active for the collected instance
+    /// (base plus triggered dependents plus active `then`/`else`).
+    pub active_required: BTreeSet<String>,
+    /// Per-rule outcomes in deterministic traversal order.
+    pub rules: Vec<RuleOutcome>,
 }
 
 impl Outstanding {
@@ -69,101 +75,14 @@ pub enum ConditionOutcome {
     Undecided,
 }
 
-/// Evaluation trace for one reachable `if`/`then`/`else` node.
+/// Evaluation outcome for one reachable `if`/`then`/`else` node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct ConditionalRuleEvaluation {
+pub struct RuleOutcome {
     /// RFC 6901 JSON pointer to the schema node carrying `if`.
     pub pointer: String,
     /// Outcome of evaluating the node's `if` clause.
     pub outcome: ConditionOutcome,
-    /// Required keys directly declared on the `then` branch.
-    pub then_required: BTreeSet<String>,
-    /// Required keys directly declared on the `else` branch.
-    pub else_required: BTreeSet<String>,
-    /// Required keys contributed by the active branch (`then` if matched,
-    /// `else` if unmatched, empty if undecided), including nested
-    /// applicators inside that branch.
-    pub applied_required: BTreeSet<String>,
-    /// Keys absent from the collected instance that prevented deciding
-    /// `if` (`Partial` mode).
-    pub absent_gates: BTreeSet<String>,
-    /// Keys present in the collected instance (or referenced by `if`)
-    /// whose predicate could not be evaluated by the built-in evaluator.
-    pub unsupported_gates: BTreeSet<String>,
-}
-
-/// Static schema-level inventory of unconditional vs. conditional
-/// requirements, computed without an instance.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct ObligationSummary {
-    /// Keys required unconditionally (root `required` plus unconditional
-    /// `allOf` branches).
-    pub base_required: BTreeSet<String>,
-    /// Union of all keys required in any conditional branch (`then`,
-    /// `else`, `dependentRequired`, `dependentSchemas`).
-    pub conditional_required: BTreeSet<String>,
-    /// Keys that appear in `conditional_required` but not in
-    /// `base_required`.
-    pub conditional_only_required: BTreeSet<String>,
-    /// Total number of `if` nodes reachable in the schema.
-    pub conditional_rule_count: usize,
-}
-
-/// Full obligation evaluation report for a schema against a collected
-/// instance. Stores only schema keys and JSON pointers -- never values
-/// from the collected instance.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct ObligationReport {
-    /// Unconditionally required keys.
-    pub base_required: BTreeSet<String>,
-    /// All required keys currently active for the collected instance
-    /// (base plus triggered dependents plus active `then`/`else`).
-    pub active_required: BTreeSet<String>,
-    /// Active required keys present in the collected instance.
-    pub satisfied: BTreeSet<String>,
-    /// Active required keys absent from the collected instance.
-    pub missing: BTreeSet<String>,
-    /// Keys whose value would decide an undecided conditional, plus keys
-    /// sitting under an unsupported predicate.
-    pub undecided: BTreeSet<String>,
-    /// RFC 6901 pointers to `if` clauses that contained an unsupported
-    /// keyword.
-    pub unsupported_conditions: BTreeSet<String>,
-    /// Per-rule evaluation details in deterministic traversal order.
-    pub rules: Vec<ConditionalRuleEvaluation>,
-}
-
-impl ObligationReport {
-    /// Whether every active requirement is satisfied and no condition
-    /// is undecided or unsupported.
-    pub fn is_complete(&self) -> bool {
-        self.missing.is_empty()
-            && self.undecided.is_empty()
-            && self.unsupported_conditions.is_empty()
-    }
-
-    /// Whether at least one `if` rule was encountered during evaluation.
-    pub fn has_conditional_rules(&self) -> bool {
-        !self.rules.is_empty()
-    }
-
-    /// Whether at least one `if` rule evaluated to
-    /// [`ConditionOutcome::Matched`].
-    pub fn any_conditional_matched(&self) -> bool {
-        self.rules.iter().any(|rule| rule.outcome == ConditionOutcome::Matched)
-    }
-
-    /// Projects this report into the compact [`Outstanding`] view.
-    pub fn into_outstanding(self) -> Outstanding {
-        Outstanding {
-            missing: self.missing,
-            undecided: self.undecided,
-            unsupported_conditions: self.unsupported_conditions,
-        }
-    }
 }
 
 /// Internal three-valued condition result.
@@ -475,15 +394,13 @@ fn evaluate_value_constraint(subschema: &Value, actual: &Value, key: &str) -> Co
                     "type" => {
                         let declared: Option<Vec<&str>> = match operand {
                             Value::String(single) => Some(vec![single.as_str()]),
-                            Value::Array(many) => {
+                            Value::Array(many) if many.iter().all(Value::is_string) => {
                                 Some(many.iter().filter_map(Value::as_str).collect())
                             }
                             _ => None,
                         };
                         match declared {
-                            Some(types)
-                                if types.iter().all(|ty| operand_is_type_string(operand, ty)) =>
-                            {
+                            Some(types) if types.iter().all(|ty| is_known_type(ty)) => {
                                 outcomes.push(
                                     if types.iter().any(|ty| json_type_matches(actual, ty)) {
                                         Condition::Matched
@@ -533,43 +450,8 @@ fn evaluate_value_constraint(subschema: &Value, actual: &Value, key: &str) -> Co
     }
 }
 
-fn operand_is_type_string(operand: &Value, _ty: &str) -> bool {
-    match operand {
-        Value::String(_) => true,
-        Value::Array(many) => many.iter().all(Value::is_string),
-        _ => false,
-    }
-}
-
-/// Draft 2020-12 equality: `1` and `1.0` are equal, `-0.0 == 0`, and
-/// containers compare element-wise under the same numeric rule.
-fn json_schema_eq(left: &Value, right: &Value) -> bool {
-    match (left, right) {
-        (Value::Number(a), Value::Number(b)) => json_numbers_eq(a, b),
-        (Value::Array(a), Value::Array(b)) => {
-            a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| json_schema_eq(x, y))
-        }
-        (Value::Object(a), Value::Object(b)) => {
-            a.len() == b.len()
-                && a.iter().all(|(key, value)| {
-                    b.get(key).is_some_and(|other| json_schema_eq(value, other))
-                })
-        }
-        _ => left == right,
-    }
-}
-
-fn json_numbers_eq(left: &serde_json::Number, right: &serde_json::Number) -> bool {
-    if let (Some(a), Some(b)) = (left.as_i64(), right.as_i64()) {
-        return a == b;
-    }
-    if let (Some(a), Some(b)) = (left.as_u64(), right.as_u64()) {
-        return a == b;
-    }
-    match (left.as_f64(), right.as_f64()) {
-        (Some(a), Some(b)) => a == b,
-        _ => left == right,
-    }
+fn is_known_type(ty: &str) -> bool {
+    matches!(ty, "null" | "boolean" | "string" | "array" | "object" | "number" | "integer")
 }
 
 fn json_type_matches(actual: &Value, ty: &str) -> bool {
@@ -595,7 +477,7 @@ struct ObligationWalk {
     active_required: BTreeSet<String>,
     undecided: BTreeSet<String>,
     unsupported_conditions: BTreeSet<String>,
-    rules: Vec<ConditionalRuleEvaluation>,
+    rules: Vec<RuleOutcome>,
 }
 
 impl<R: SchemaRole> SchemaDocument<R> {
@@ -641,59 +523,44 @@ impl<R: SchemaRole> SchemaDocument<R> {
     /// # Ok::<(), SchemaError>(())
     /// ```
     pub fn outstanding(&self, collected: &Map<String, Value>) -> Outstanding {
-        self.evaluate_obligations(collected, EvaluationMode::Partial).into_outstanding()
+        self.outstanding_with(collected, EvaluationMode::Partial)
     }
 
     /// Evaluates every obligation of this schema against `collected`
-    /// under `mode`, returning the full report including per-rule
-    /// traces. Stores only schema keys and pointers -- never values
-    /// from `collected`.
-    pub fn evaluate_obligations(
+    /// under `mode`. Stores only schema keys and pointers -- never
+    /// values from `collected`.
+    pub fn outstanding_with(
         &self,
         collected: &Map<String, Value>,
         mode: EvaluationMode,
-    ) -> ObligationReport {
-        let base_required = base_required_closure(self.as_value());
+    ) -> Outstanding {
         let mut walk = ObligationWalk::default();
         collect_active(self.as_value(), "", collected, mode, &mut walk);
 
-        let satisfied: BTreeSet<String> = walk
-            .active_required
-            .intersection(&collected.keys().cloned().collect())
-            .cloned()
-            .collect();
         let missing: BTreeSet<String> = walk
             .active_required
             .difference(&collected.keys().cloned().collect())
             .cloned()
             .collect();
 
-        ObligationReport {
-            base_required,
-            active_required: walk.active_required,
-            satisfied,
+        Outstanding {
             missing,
             undecided: walk.undecided,
             unsupported_conditions: walk.unsupported_conditions,
+            active_required: walk.active_required,
             rules: walk.rules,
         }
     }
 
-    /// Static inventory of unconditional vs. conditional requirements,
-    /// computed without an instance.
-    pub fn obligation_summary(&self) -> ObligationSummary {
+    /// Keys required only under a condition (conditional branches and
+    /// triggered dependents), excluding unconditional requirements.
+    /// Static: computed without an instance. Keys under `not` are
+    /// never counted -- negation forbids or waives, it never requires.
+    pub fn conditional_only_required(&self) -> BTreeSet<String> {
         let base_required = base_required_closure(self.as_value());
         let mut conditional = BTreeSet::new();
-        let mut conditional_rule_count = 0usize;
-        scan_conditional(self.as_value(), &mut conditional, &mut conditional_rule_count);
-        let conditional_only_required: BTreeSet<String> =
-            conditional.difference(&base_required).cloned().collect();
-        ObligationSummary {
-            base_required,
-            conditional_required: conditional,
-            conditional_only_required,
-            conditional_rule_count,
-        }
+        scan_conditional(self.as_value(), &mut conditional);
+        conditional.difference(&base_required).cloned().collect()
     }
 }
 
@@ -713,15 +580,18 @@ fn base_required_closure(node: &Value) -> BTreeSet<String> {
 
 /// Walks `node`, activating every obligation it carries for
 /// `collected`: direct `required`, triggered dependents, unconditional
-/// `allOf`, and the active branch of each `if` encountered.
+/// `allOf`, and the active branch of each `if` encountered. Returns
+/// the required keys this subtree contributed (the parent rule's
+/// applied set), so no second walk of the branch is needed.
 fn collect_active(
     node: &Value,
     pointer: &str,
     collected: &Map<String, Value>,
     mode: EvaluationMode,
     walk: &mut ObligationWalk,
-) {
-    walk.active_required.extend(required_set(Some(node)));
+) -> BTreeSet<String> {
+    let mut contributed = required_set(Some(node));
+    walk.active_required.extend(contributed.clone());
 
     if let Some(dependent) = node.get("dependentRequired").and_then(Value::as_object) {
         for (trigger, required) in dependent {
@@ -729,8 +599,10 @@ fn collect_active(
                 continue;
             }
             if let Some(keys) = required.as_array() {
-                walk.active_required
-                    .extend(keys.iter().filter_map(Value::as_str).map(str::to_string));
+                let keys: BTreeSet<String> =
+                    keys.iter().filter_map(Value::as_str).map(str::to_string).collect();
+                walk.active_required.extend(keys.clone());
+                contributed.extend(keys);
             }
         }
     }
@@ -739,7 +611,7 @@ fn collect_active(
         for (trigger, subschema) in dependent {
             if collected.contains_key(trigger) {
                 let pointer = child(&child(pointer, "dependentSchemas"), trigger);
-                collect_active(subschema, &pointer, collected, mode, walk);
+                contributed.extend(collect_active(subschema, &pointer, collected, mode, walk));
             }
         }
     }
@@ -760,36 +632,35 @@ fn collect_active(
                 *has_unsupported_keyword,
             ),
         };
-        let applied_required = match outcome {
-            ConditionOutcome::Matched => branch_required(node.get("then"), collected, mode),
-            ConditionOutcome::Unmatched => branch_required(node.get("else"), collected, mode),
-            ConditionOutcome::Undecided => BTreeSet::new(),
-        };
-        walk.rules.push(ConditionalRuleEvaluation {
-            pointer: pointer.to_string(),
-            outcome,
-            then_required: required_set(node.get("then")),
-            else_required: required_set(node.get("else")),
-            applied_required,
-            absent_gates: absent_gates.clone(),
-            unsupported_gates: unsupported_gates.clone(),
-        });
+        walk.rules.push(RuleOutcome { pointer: pointer.to_string(), outcome });
         match outcome {
             ConditionOutcome::Matched => {
                 if let Some(then) = node.get("then") {
-                    collect_active(then, &child(pointer, "then"), collected, mode, walk);
+                    contributed.extend(collect_active(
+                        then,
+                        &child(pointer, "then"),
+                        collected,
+                        mode,
+                        walk,
+                    ));
                 }
             }
             ConditionOutcome::Unmatched => {
                 if let Some(otherwise) = node.get("else") {
-                    collect_active(otherwise, &child(pointer, "else"), collected, mode, walk);
+                    contributed.extend(collect_active(
+                        otherwise,
+                        &child(pointer, "else"),
+                        collected,
+                        mode,
+                        walk,
+                    ));
                 }
             }
             ConditionOutcome::Undecided => {
                 walk.undecided.extend(absent_gates);
                 walk.undecided.extend(unsupported_gates);
                 if has_unsupported_keyword {
-                    walk.unsupported_conditions.insert(pointer.to_string());
+                    walk.unsupported_conditions.insert(child(pointer, "if"));
                 }
             }
         }
@@ -798,61 +669,22 @@ fn collect_active(
     for (index, branch) in
         node.get("allOf").and_then(Value::as_array).into_iter().flatten().enumerate()
     {
-        collect_active(branch, &format!("{}/allOf/{index}", pointer), collected, mode, walk);
+        contributed.extend(collect_active(
+            branch,
+            &format!("{}/allOf/{index}", pointer),
+            collected,
+            mode,
+            walk,
+        ));
     }
+    contributed
 }
 
-/// Required keys activated by a conditional branch under `collected`,
-/// including nested applicators. Pure helper mirroring `collect_active`
-/// without recording rules.
-fn branch_required(
-    branch: Option<&Value>,
-    collected: &Map<String, Value>,
-    mode: EvaluationMode,
-) -> BTreeSet<String> {
-    let Some(branch) = branch else {
-        return BTreeSet::new();
-    };
-    let mut required = required_set(Some(branch));
-
-    if let Some(dependent) = branch.get("dependentRequired").and_then(Value::as_object) {
-        for (trigger, keys) in dependent {
-            if collected.contains_key(trigger)
-                && let Some(keys) = keys.as_array()
-            {
-                required.extend(keys.iter().filter_map(Value::as_str).map(str::to_string));
-            }
-        }
-    }
-    if let Some(dependent) = branch.get("dependentSchemas").and_then(Value::as_object) {
-        for (trigger, subschema) in dependent {
-            if collected.contains_key(trigger) {
-                required.extend(branch_required(Some(subschema), collected, mode));
-            }
-        }
-    }
-    if let Some(if_clause) = branch.get("if") {
-        match evaluate_clause(if_clause, collected, mode) {
-            Condition::Matched => {
-                required.extend(branch_required(branch.get("then"), collected, mode))
-            }
-            Condition::Unmatched => {
-                required.extend(branch_required(branch.get("else"), collected, mode))
-            }
-            Condition::Undecided { .. } => {}
-        }
-    }
-    for nested in branch.get("allOf").and_then(Value::as_array).into_iter().flatten() {
-        required.extend(branch_required(Some(nested), collected, mode));
-    }
-    required
-}
-
-/// Static scan for the obligation summary: counts `if` nodes and unions
-/// every key required under a conditional context.
-fn scan_conditional(node: &Value, conditional: &mut BTreeSet<String>, rule_count: &mut usize) {
+/// Static scan unioning every key required under a conditional
+/// context. `not` subtrees are never descended into: negation forbids
+/// or waives, it never requires.
+fn scan_conditional(node: &Value, conditional: &mut BTreeSet<String>) {
     if node.get("if").is_some() {
-        *rule_count += 1;
         for keyword in ["then", "else"] {
             if let Some(branch) = node.get(keyword) {
                 conditional.extend(collect_required_recursive(branch));
@@ -868,26 +700,26 @@ fn scan_conditional(node: &Value, conditional: &mut BTreeSet<String>, rule_count
     }
     for keyword in ["allOf", "anyOf", "oneOf"] {
         for branch in node.get(keyword).and_then(Value::as_array).into_iter().flatten() {
-            scan_conditional(branch, conditional, rule_count);
+            scan_conditional(branch, conditional);
         }
-    }
-    if let Some(branch) = node.get("not") {
-        scan_conditional(branch, conditional, rule_count);
     }
     for keyword in ["then", "else"] {
         if let Some(branch) = node.get(keyword) {
-            scan_conditional(branch, conditional, rule_count);
+            scan_conditional(branch, conditional);
         }
     }
     if let Some(dependent) = node.get("dependentSchemas").and_then(Value::as_object) {
         for subschema in dependent.values() {
             conditional.extend(collect_required_recursive(subschema));
-            scan_conditional(subschema, conditional, rule_count);
+            scan_conditional(subschema, conditional);
         }
     }
 }
 
-/// Every `required` key reachable under `node` through applicators.
+/// Every `required` key reachable under `node` through applicators
+/// that unconditionally carry obligations (`allOf`, `then`/`else`,
+/// dependents). Choice (`anyOf`/`oneOf`) and negation (`not`) subtrees
+/// contribute nothing: neither requires its branch keys outright.
 fn collect_required_recursive(node: &Value) -> BTreeSet<String> {
     let mut required = required_set(Some(node));
     if let Some(dependent) = node.get("dependentRequired").and_then(Value::as_object) {
@@ -897,12 +729,7 @@ fn collect_required_recursive(node: &Value) -> BTreeSet<String> {
             }
         }
     }
-    for keyword in ["allOf", "anyOf", "oneOf"] {
-        for branch in node.get(keyword).and_then(Value::as_array).into_iter().flatten() {
-            required.extend(collect_required_recursive(branch));
-        }
-    }
-    if let Some(branch) = node.get("not") {
+    for branch in node.get("allOf").and_then(Value::as_array).into_iter().flatten() {
         required.extend(collect_required_recursive(branch));
     }
     for keyword in ["then", "else"] {
@@ -1189,12 +1016,12 @@ mod tests {
             assert_eq!(result.undecided, ["total".to_string()].into());
         }
     }
-    /// Tri-state combinator evaluation: `not`/`anyOf`/`oneOf`
-    /// under Kleene logic, unsupported-keyword fail-closed behavior, and
-    /// the full obligation report.
+    /// Tri-state combinator evaluation: `not`/`anyOf`/`oneOf` under
+    /// Kleene logic, unsupported-keyword fail-closed behavior, and
+    /// mode-dependent absent-gate handling.
     mod combinators {
         use super::*;
-        use crate::EvaluationMode;
+        use crate::{ConditionOutcome, EvaluationMode, RuleOutcome};
         use serde_json::json;
 
         fn waiver_schema() -> InputSchema {
@@ -1212,38 +1039,40 @@ mod tests {
             }))
         }
 
-        fn report(doc: &InputSchema, value: serde_json::Value) -> crate::ObligationReport {
-            doc.evaluate_obligations(&collected(value), EvaluationMode::Partial)
+        fn outcome_of(doc: &InputSchema, value: serde_json::Value) -> crate::Outstanding {
+            doc.outstanding_with(&collected(value), EvaluationMode::Partial)
         }
 
         #[test]
         fn waiver_absent_key_applies_then_obligations() {
             let doc = waiver_schema();
-            let report = report(&doc, json!({ "request_kind": "order" }));
+            let result = outcome_of(&doc, json!({ "request_kind": "order" }));
 
-            assert_eq!(report.missing, ["caller_name".to_string()].into());
-            assert!(report.undecided.is_empty(), "{report:?}");
-            assert_eq!(report.rules.len(), 1);
-            assert_eq!(report.rules[0].outcome, crate::ConditionOutcome::Matched);
-            assert_eq!(report.rules[0].applied_required, ["caller_name".to_string()].into());
-            assert!(!report.is_complete());
+            assert_eq!(result.missing, ["caller_name".to_string()].into());
+            assert!(result.undecided.is_empty(), "{result:?}");
+            assert_eq!(
+                result.rules,
+                [RuleOutcome { pointer: String::new(), outcome: ConditionOutcome::Matched }]
+            );
+            assert_eq!(result.active_required, ["caller_name".to_string()].into());
+            assert!(!result.is_complete());
         }
 
         #[test]
         fn waiver_satisfied_by_collected_then_key() {
             let doc = waiver_schema();
-            let report = report(&doc, json!({ "request_kind": "order", "caller_name": "Ada" }));
+            let result = outcome_of(&doc, json!({ "request_kind": "order", "caller_name": "Ada" }));
 
-            assert!(report.is_complete(), "{report:?}");
+            assert!(result.is_complete(), "{result:?}");
         }
 
         #[test]
         fn waiver_present_key_waives_then_obligations() {
             let doc = waiver_schema();
-            let report = report(&doc, json!({ "request_kind": "order", "handoff": true }));
+            let result = outcome_of(&doc, json!({ "request_kind": "order", "handoff": true }));
 
-            assert_eq!(report.rules[0].outcome, crate::ConditionOutcome::Unmatched);
-            assert!(report.is_complete(), "{report:?}");
+            assert_eq!(result.rules[0].outcome, ConditionOutcome::Unmatched);
+            assert!(result.is_complete(), "{result:?}");
         }
 
         #[test]
@@ -1259,15 +1088,12 @@ mod tests {
                 },
                 "then": { "required": ["caller_name"] }
             }));
-            let report = report(&doc, json!({ "request_kind": "order", "total": 150 }));
+            let result = outcome_of(&doc, json!({ "request_kind": "order", "total": 150 }));
 
-            assert_eq!(report.rules[0].outcome, crate::ConditionOutcome::Undecided);
-            assert!(report.undecided.contains("total"), "{report:?}");
-            assert!(
-                report.unsupported_conditions.contains(""),
-                "root if pointer recorded: {report:?}"
-            );
-            assert!(!report.is_complete());
+            assert_eq!(result.rules[0].outcome, ConditionOutcome::Undecided);
+            assert!(result.undecided.contains("total"), "{result:?}");
+            assert_eq!(result.unsupported_conditions, ["/if".to_string()].into());
+            assert!(!result.is_complete());
         }
 
         #[test]
@@ -1276,10 +1102,10 @@ mod tests {
                 "if": { "minProperties": 1 },
                 "then": { "required": ["x"] }
             }));
-            let report = report(&doc, json!({}));
+            let result = outcome_of(&doc, json!({}));
 
-            assert!(!report.is_complete(), "{report:?}");
-            assert_eq!(report.unsupported_conditions, [String::new()].into());
+            assert!(!result.is_complete(), "{result:?}");
+            assert_eq!(result.unsupported_conditions, ["/if".to_string()].into());
         }
 
         #[test]
@@ -1291,10 +1117,10 @@ mod tests {
                 ] },
                 "then": { "required": ["c"] }
             }));
-            let report = report(&doc, json!({ "a": 1 }));
+            let result = outcome_of(&doc, json!({ "a": 1 }));
 
-            assert_eq!(report.rules[0].outcome, crate::ConditionOutcome::Matched);
-            assert_eq!(report.missing, ["c".to_string()].into());
+            assert_eq!(result.rules[0].outcome, ConditionOutcome::Matched);
+            assert_eq!(result.missing, ["c".to_string()].into());
         }
 
         #[test]
@@ -1307,10 +1133,10 @@ mod tests {
                 "then": { "required": ["c"] },
                 "else": { "required": ["d"] }
             }));
-            let report = report(&doc, json!({ "a": 1, "b": 2 }));
+            let result = outcome_of(&doc, json!({ "a": 1, "b": 2 }));
 
-            assert_eq!(report.rules[0].outcome, crate::ConditionOutcome::Unmatched);
-            assert_eq!(report.missing, ["d".to_string()].into());
+            assert_eq!(result.rules[0].outcome, ConditionOutcome::Unmatched);
+            assert_eq!(result.missing, ["d".to_string()].into());
         }
 
         #[test]
@@ -1322,11 +1148,11 @@ mod tests {
                 ] },
                 "then": { "required": ["c"] }
             }));
-            let report = report(&doc, json!({ "a": 1 }));
+            let result = outcome_of(&doc, json!({ "a": 1 }));
 
-            assert_eq!(report.rules[0].outcome, crate::ConditionOutcome::Undecided);
-            assert!(report.undecided.contains("b"), "{report:?}");
-            assert!(!report.is_complete());
+            assert_eq!(result.rules[0].outcome, ConditionOutcome::Undecided);
+            assert!(result.undecided.contains("b"), "{result:?}");
+            assert!(!result.is_complete());
         }
 
         #[test]
@@ -1336,10 +1162,10 @@ mod tests {
                 "then": { "required": ["x"] },
                 "else": { "required": ["y"] }
             }));
-            let report = report(&doc, json!({}));
+            let result = outcome_of(&doc, json!({}));
 
-            assert_eq!(report.rules[0].outcome, crate::ConditionOutcome::Unmatched);
-            assert_eq!(report.missing, ["y".to_string()].into());
+            assert_eq!(result.rules[0].outcome, ConditionOutcome::Unmatched);
+            assert_eq!(result.missing, ["y".to_string()].into());
         }
 
         #[test]
@@ -1348,43 +1174,63 @@ mod tests {
                 "if": { "properties": { "kind": { "const": "order", "minLength": 99 } } },
                 "then": { "required": ["x"] }
             }));
-            let report = report(&doc, json!({ "kind": "order" }));
+            let result = outcome_of(&doc, json!({ "kind": "order" }));
 
-            assert_eq!(report.rules[0].outcome, crate::ConditionOutcome::Undecided);
-            assert!(report.rules[0].unsupported_gates.contains("kind"), "{report:?}");
-            assert!(!report.is_complete());
+            assert_eq!(result.rules[0].outcome, ConditionOutcome::Undecided);
+            assert!(result.undecided.contains("kind"), "{result:?}");
+            assert!(!result.is_complete());
         }
 
         #[test]
-        fn complete_mode_absent_gate_fails_required() {
+        fn absent_gate_undecided_in_partial_matched_vacuous_in_complete() {
+            // Gate key absent entirely: Partial cannot decide; Complete
+            // fails the `required` arm closed-world, so the waiver
+            // schema's `if` is Unmatched (no else branch): complete.
             let doc = waiver_schema();
-            let report = doc.evaluate_obligations(
-                &collected(json!({ "request_kind": "information" })),
-                EvaluationMode::Complete,
-            );
+            let partial = doc.outstanding_with(&collected(json!({})), EvaluationMode::Partial);
+            assert_eq!(partial.rules[0].outcome, ConditionOutcome::Undecided);
+            assert!(partial.undecided.contains("request_kind"), "{partial:?}");
 
-            assert_eq!(report.rules[0].outcome, crate::ConditionOutcome::Unmatched);
-            assert!(report.rules[0].absent_gates.is_empty(), "{report:?}");
+            let complete = doc.outstanding_with(&collected(json!({})), EvaluationMode::Complete);
+            assert_eq!(complete.rules[0].outcome, ConditionOutcome::Unmatched);
+            assert!(complete.undecided.is_empty(), "{complete:?}");
+
+            // Properties without `required`: absent property is vacuous
+            // in Complete (Matched, then applies) but undecided in Partial.
+            let props_only = schema(json!({
+                "if": { "properties": { "kind": { "const": "order" } } },
+                "then": { "required": ["x"] }
+            }));
+            let partial =
+                props_only.outstanding_with(&collected(json!({})), EvaluationMode::Partial);
+            assert_eq!(partial.rules[0].outcome, ConditionOutcome::Undecided);
+            let complete =
+                props_only.outstanding_with(&collected(json!({})), EvaluationMode::Complete);
+            assert_eq!(complete.rules[0].outcome, ConditionOutcome::Matched);
+            assert_eq!(complete.missing, ["x".to_string()].into());
         }
 
         #[test]
-        fn obligation_summary_separates_base_and_conditional() {
+        fn conditional_only_required_excludes_unconditional_and_negated() {
             let doc = schema(json!({
                 "required": ["issue"],
                 "dependentRequired": { "card": ["billing"] },
                 "allOf": [{
                     "if": { "required": ["kind"] },
-                    "then": { "required": ["caller_name"] },
+                    "then": {
+                        "required": ["caller_name"],
+                        "not": { "required": ["secret"] }
+                    },
                     "else": { "required": ["callback_number"] }
                 }]
             }));
-            let summary = doc.obligation_summary();
+            let only = doc.conditional_only_required();
 
-            assert_eq!(summary.base_required, ["issue".to_string()].into());
-            assert!(summary.conditional_only_required.contains("caller_name"), "{summary:?}");
-            assert!(summary.conditional_only_required.contains("callback_number"), "{summary:?}");
-            assert!(summary.conditional_only_required.contains("billing"), "{summary:?}");
-            assert_eq!(summary.conditional_rule_count, 1);
+            assert!(only.contains("caller_name"), "{only:?}");
+            assert!(only.contains("callback_number"), "{only:?}");
+            assert!(only.contains("billing"), "{only:?}");
+            assert!(!only.contains("issue"), "base required leaked: {only:?}");
+            assert!(!only.contains("secret"), "negated key collected as required: {only:?}");
         }
     }
 }

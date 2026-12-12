@@ -32,29 +32,12 @@ pub struct FieldEntry {
     /// `format` annotation (for example `"date-time"` or `"email"`), if
     /// declared.
     pub format: Option<String>,
-    /// `pattern` regex constraint, if declared.
-    pub pattern: Option<String>,
+    /// `minLength` string-length floor, if declared.
+    pub min_length: Option<u64>,
+    /// `maxLength` string-length ceiling, if declared.
+    pub max_length: Option<u64>,
     /// Vendor `x-` keywords, uninterpreted.
     pub extensions: Map<String, Value>,
-}
-
-impl FieldEntry {
-    /// Whether `"null"` appears in [`Self::types`].
-    pub fn is_nullable(&self) -> bool {
-        self.types.iter().any(|ty| ty == "null")
-    }
-
-    /// Declared types excluding `"null"`.
-    pub fn non_null_types(&self) -> impl Iterator<Item = &str> {
-        self.types.iter().map(String::as_str).filter(|ty| *ty != "null")
-    }
-
-    /// Returns all `enum` entries as `&str` when `enum_values` is
-    /// present and every entry is a JSON string.
-    pub fn string_enum_values(&self) -> Option<Vec<&str>> {
-        let values = self.enum_values.as_ref()?;
-        values.iter().map(Value::as_str).collect()
-    }
 }
 
 impl<R: SchemaRole> SchemaDocument<R> {
@@ -111,24 +94,6 @@ impl<R: SchemaRole> SchemaDocument<R> {
             }
         }
         collected.into_values().collect()
-    }
-
-    /// Looks up one declared property by unescaped name.
-    pub fn field(&self, name: &str) -> Option<FieldEntry> {
-        self.fields().into_iter().find(|entry| entry.name == name)
-    }
-
-    /// Deterministic set of all unconditionally declared property names.
-    pub fn field_names(&self) -> BTreeSet<String> {
-        self.fields().into_iter().map(|entry| entry.name).collect()
-    }
-
-    /// Returns a new JSON object containing only keys declared in
-    /// [`Self::fields`], preserving values and discarding undeclared keys.
-    pub fn retain_declared_properties(&self, mut input: Map<String, Value>) -> Map<String, Value> {
-        let declared = self.field_names();
-        input.retain(|key, _| declared.contains(key));
-        input
     }
 }
 
@@ -200,25 +165,40 @@ fn collect_properties(
                 const_value: definition.get("const").cloned(),
                 description: declared_string(definition, "description"),
                 format: declared_string(definition, "format"),
-                pattern: declared_string(definition, "pattern"),
+                min_length: declared_length(definition, "minLength"),
+                max_length: declared_length(definition, "maxLength"),
                 extensions: vendor_extensions(definition),
             });
     }
 }
 
-/// Merges a later `allOf` refinement of an already-declared property:
-/// types union in declaration order, scalar metadata overwrites when
-/// present, vendor extensions merge per key.
+/// Merges a later `allOf` refinement of an already-declared property
+/// under intersection semantics: declared types and enum values
+/// intersect (never union -- `allOf` narrows), `const` fills only
+/// when unset, length bounds tighten (`minLength` max, `maxLength`
+/// min), annotations overwrite, and vendor extensions merge per key.
 fn merge_definition(existing: &mut FieldEntry, definition: &Value) {
-    for ty in declared_types(definition) {
-        if !existing.types.contains(&ty) {
-            existing.types.push(ty);
+    let refined_types = declared_types(definition);
+    if !refined_types.is_empty() {
+        if existing.types.is_empty() {
+            existing.types = refined_types;
+        } else {
+            existing.types.retain(|ty| refined_types.contains(ty));
         }
     }
     if let Some(values) = declared_enum_values(definition) {
-        existing.enum_values = Some(values);
+        match &mut existing.enum_values {
+            Some(existing_values) => {
+                existing_values.retain(|value| {
+                    values.iter().any(|candidate| json_schema_eq(value, candidate))
+                });
+            }
+            None => existing.enum_values = Some(values),
+        }
     }
-    if let Some(value) = definition.get("const") {
+    if existing.const_value.is_none()
+        && let Some(value) = definition.get("const")
+    {
         existing.const_value = Some(value.clone());
     }
     if let Some(description) = declared_string(definition, "description") {
@@ -227,10 +207,50 @@ fn merge_definition(existing: &mut FieldEntry, definition: &Value) {
     if let Some(format) = declared_string(definition, "format") {
         existing.format = Some(format);
     }
-    if let Some(pattern) = declared_string(definition, "pattern") {
-        existing.pattern = Some(pattern);
+    if let Some(min_length) = declared_length(definition, "minLength") {
+        existing.min_length =
+            Some(existing.min_length.map_or(min_length, |current| current.max(min_length)));
+    }
+    if let Some(max_length) = declared_length(definition, "maxLength") {
+        existing.max_length =
+            Some(existing.max_length.map_or(max_length, |current| current.min(max_length)));
     }
     existing.extensions.extend(vendor_extensions(definition));
+}
+
+fn declared_length(definition: &Value, keyword: &str) -> Option<u64> {
+    definition.get(keyword).and_then(Value::as_u64)
+}
+
+/// Draft 2020-12 equality: `1` and `1.0` are equal, `-0.0 == 0`, and
+/// containers compare element-wise under the same numeric rule.
+pub(crate) fn json_schema_eq(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Number(a), Value::Number(b)) => json_numbers_eq(a, b),
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| json_schema_eq(x, y))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter().all(|(key, value)| {
+                    b.get(key).is_some_and(|other| json_schema_eq(value, other))
+                })
+        }
+        _ => left == right,
+    }
+}
+
+fn json_numbers_eq(left: &serde_json::Number, right: &serde_json::Number) -> bool {
+    if let (Some(a), Some(b)) = (left.as_i64(), right.as_i64()) {
+        return a == b;
+    }
+    if let (Some(a), Some(b)) = (left.as_u64(), right.as_u64()) {
+        return a == b;
+    }
+    match (left.as_f64(), right.as_f64()) {
+        (Some(a), Some(b)) => a == b,
+        _ => left == right,
+    }
 }
 
 fn declared_enum_values(definition: &Value) -> Option<Vec<Value>> {
@@ -452,7 +472,7 @@ mod tests {
         }
     }
     /// Regressions: order-independent `required`, `allOf`
-    /// refinement merging, and the projection helpers.
+    /// intersection semantics, and length-bound metadata.
     mod refinements {
         use super::*;
 
@@ -489,36 +509,35 @@ mod tests {
         }
 
         #[test]
-        fn field_lookup_names_and_retain_declared() {
-            let doc = schema(json!({
-                "properties": { "a": {}, "b": {} },
-                "required": ["a"]
-            }));
-
-            let a = doc.field("a").expect("declared field resolves");
-            assert!(a.required);
-            assert!(doc.field("nope").is_none());
-            assert_eq!(doc.field_names(), ["a".to_string(), "b".to_string()].into_iter().collect());
-
-            let mut input =
-                serde_json::json!({ "a": 1, "undeclared": 2 }).as_object().unwrap().clone();
-            let retained = doc.retain_declared_properties(input.clone());
-            assert!(retained.contains_key("a") && !retained.contains_key("undeclared"));
-            input.clear();
-        }
-
-        #[test]
-        fn nullable_and_string_enum_accessors() {
+        fn allof_type_and_enum_refinements_intersect() {
             let fields = schema(json!({
-                "properties": {
-                    "n": { "type": ["string", "null"], "enum": ["x", "y"] }
-                }
+                "allOf": [
+                    { "properties": { "a": { "type": ["string", "null"], "enum": ["x", "y"] } } },
+                    { "properties": { "a": { "type": "string", "enum": ["y", "z"] } } }
+                ]
             }))
             .fields();
 
-            assert!(fields[0].is_nullable());
-            assert_eq!(fields[0].non_null_types().collect::<Vec<_>>(), ["string"]);
-            assert_eq!(fields[0].string_enum_values(), Some(vec!["x", "y"]));
+            assert_eq!(fields[0].types, ["string"], "intersection must drop null");
+            assert_eq!(
+                fields[0].enum_values,
+                Some(vec![serde_json::json!("y")]),
+                "enum intersection keeps only shared values"
+            );
+        }
+
+        #[test]
+        fn length_bounds_merge_and_tighten() {
+            let fields = schema(json!({
+                "allOf": [
+                    { "properties": { "a": { "type": "string", "minLength": 2, "maxLength": 10 } } },
+                    { "properties": { "a": { "minLength": 5, "maxLength": 8 } } }
+                ]
+            }))
+            .fields();
+
+            assert_eq!(fields[0].min_length, Some(5));
+            assert_eq!(fields[0].max_length, Some(8));
         }
     }
 }
