@@ -86,18 +86,18 @@ impl<R: SchemaRole> SchemaDocument<R> {
     /// # Ok::<(), SchemaError>(())
     /// ```
     pub fn fields(&self) -> Vec<FieldEntry> {
-        let mut collected: BTreeMap<String, FieldEntry> = BTreeMap::new();
+        let mut collected: BTreeMap<String, CollectedField> = BTreeMap::new();
         let mut required_names: BTreeSet<String> = BTreeSet::new();
         collect_from(self.as_value(), "", &mut collected, &mut required_names);
         // Second pass: `required` may be stated before the property is
         // declared (an `allOf` branch constraining a sibling's field
         // would otherwise drop silently).
-        for entry in collected.values_mut() {
-            if required_names.contains(&entry.name) {
-                entry.required = true;
+        for collected_field in collected.values_mut() {
+            if required_names.contains(&collected_field.entry.name) {
+                collected_field.entry.required = true;
             }
         }
-        collected.into_values().collect()
+        collected.into_values().map(|field| field.entry).collect()
     }
 }
 
@@ -108,10 +108,19 @@ impl<R: SchemaRole> SchemaDocument<R> {
 /// single-level scan reports a property declared two layers down as absent. The
 /// conditional test is applied at every depth, not just the first, so burying a
 /// conditional branch does not smuggle its fields into the flat view.
+/// Accumulation state for one property across `allOf` branches:
+/// distinguishes "no type declared yet" from an empty type
+/// intersection, and a settled `const` from a conflicted one.
+struct CollectedField {
+    entry: FieldEntry,
+    has_type_constraint: bool,
+    const_conflict: bool,
+}
+
 fn collect_from(
     node: &Value,
     prefix: &str,
-    out: &mut BTreeMap<String, FieldEntry>,
+    out: &mut BTreeMap<String, CollectedField>,
     required_names: &mut BTreeSet<String>,
 ) {
     collect_properties(node, prefix, out, required_names);
@@ -128,14 +137,14 @@ fn collect_from(
 
 /// Whether an `allOf` branch states a conditional obligation rather than a
 /// plain intersection.
-pub(crate) fn is_conditional_branch(branch: &Value) -> bool {
+fn is_conditional_branch(branch: &Value) -> bool {
     ["if", "then", "else"].iter().any(|keyword| branch.get(*keyword).is_some())
 }
 
 fn collect_properties(
     schema: &Value,
     prefix: &str,
-    out: &mut BTreeMap<String, FieldEntry>,
+    out: &mut BTreeMap<String, CollectedField>,
     required_names: &mut BTreeSet<String>,
 ) {
     // Recorded for the second pass in `fields()`: a branch may state
@@ -160,88 +169,114 @@ fn collect_properties(
         let is_required = required_names.contains(name);
         out.entry(name.clone())
             .and_modify(|existing| merge_definition(existing, definition))
-            .or_insert_with(|| FieldEntry {
-                pointer: child(&properties_pointer, name),
-                name: name.clone(),
-                types: declared_types(definition),
-                required: is_required,
-                enum_values: declared_enum_values(definition),
-                const_value: definition.get("const").cloned(),
-                description: declared_string(definition, "description"),
-                format: declared_string(definition, "format"),
-                min_length: declared_length(definition, "minLength"),
-                max_length: declared_length(definition, "maxLength"),
-                minimum: declared_number(definition, "minimum"),
-                maximum: declared_number(definition, "maximum"),
-                extensions: vendor_extensions(definition),
+            .or_insert_with(|| CollectedField {
+                has_type_constraint: !declared_types(definition).is_empty(),
+                const_conflict: false,
+                entry: FieldEntry {
+                    pointer: child(&properties_pointer, name),
+                    name: name.clone(),
+                    types: declared_types(definition),
+                    required: is_required,
+                    enum_values: declared_enum_values(definition),
+                    const_value: definition.get("const").cloned(),
+                    description: declared_string(definition, "description"),
+                    format: declared_string(definition, "format"),
+                    min_length: declared_length(definition, "minLength"),
+                    max_length: declared_length(definition, "maxLength"),
+                    minimum: declared_number(definition, "minimum"),
+                    maximum: declared_number(definition, "maximum"),
+                    extensions: vendor_extensions(definition),
+                },
             });
     }
 }
 
 /// Merges a later `allOf` refinement of an already-declared property
 /// under intersection semantics: declared types and enum values
-/// intersect (never union -- `allOf` narrows), `const` fills only
-/// when unset, length bounds tighten (`minLength` max, `maxLength`
-/// min), annotations overwrite, and vendor extensions merge per key.
-fn merge_definition(existing: &mut FieldEntry, definition: &Value) {
+/// intersect (never union -- `allOf` narrows; `"integer"` is a subset
+/// of `"number"`), conflicting `const` declarations collapse the
+/// value set to empty, numeric bounds tighten (`minimum` keeps the
+/// larger, `maximum` the smaller), length bounds tighten
+/// (`minLength` max, `maxLength` min), annotations overwrite, and
+/// vendor extensions merge per key.
+fn merge_definition(existing: &mut CollectedField, definition: &Value) {
+    let entry = &mut existing.entry;
     let refined_types = declared_types(definition);
     if !refined_types.is_empty() {
-        if existing.types.is_empty() {
-            existing.types = refined_types;
+        if !existing.has_type_constraint {
+            entry.types = refined_types;
+            existing.has_type_constraint = true;
         } else {
-            existing.types.retain(|ty| refined_types.contains(ty));
+            intersect_types(&mut entry.types, &refined_types);
         }
     }
     if let Some(values) = declared_enum_values(definition) {
-        match &mut existing.enum_values {
+        match &mut entry.enum_values {
             Some(existing_values) => {
                 existing_values.retain(|value| {
                     values.iter().any(|candidate| json_schema_eq(value, candidate))
                 });
             }
-            None => existing.enum_values = Some(values),
+            None => entry.enum_values = Some(values),
         }
     }
-    if let Some(value) = definition.get("const") {
-        match &existing.const_value {
-            None => existing.const_value = Some(value.clone()),
+    if !existing.const_conflict
+        && let Some(value) = definition.get("const")
+    {
+        match &entry.const_value {
+            None => entry.const_value = Some(value.clone()),
             // Conflicting `const`s across unconditional branches make
             // the intersection unsatisfiable: represent that as an
             // empty value set rather than silently keeping one side.
             Some(current) if !json_schema_eq(current, value) => {
-                existing.const_value = None;
-                existing.enum_values = Some(Vec::new());
+                existing.const_conflict = true;
+                entry.const_value = None;
+                entry.enum_values = Some(Vec::new());
             }
             Some(_) => {}
         }
     }
     if let Some(minimum) = declared_number(definition, "minimum") {
-        existing.minimum = Some(match &existing.minimum {
+        entry.minimum = Some(match &entry.minimum {
             Some(current) => tighter_bound(current, &minimum, true),
             None => minimum,
         });
     }
     if let Some(maximum) = declared_number(definition, "maximum") {
-        existing.maximum = Some(match &existing.maximum {
+        entry.maximum = Some(match &entry.maximum {
             Some(current) => tighter_bound(current, &maximum, false),
             None => maximum,
         });
     }
     if let Some(description) = declared_string(definition, "description") {
-        existing.description = Some(description);
+        entry.description = Some(description);
     }
     if let Some(format) = declared_string(definition, "format") {
-        existing.format = Some(format);
+        entry.format = Some(format);
     }
     if let Some(min_length) = declared_length(definition, "minLength") {
-        existing.min_length =
-            Some(existing.min_length.map_or(min_length, |current| current.max(min_length)));
+        entry.min_length =
+            Some(entry.min_length.map_or(min_length, |current| current.max(min_length)));
     }
     if let Some(max_length) = declared_length(definition, "maxLength") {
-        existing.max_length =
-            Some(existing.max_length.map_or(max_length, |current| current.min(max_length)));
+        entry.max_length =
+            Some(entry.max_length.map_or(max_length, |current| current.min(max_length)));
     }
-    existing.extensions.extend(vendor_extensions(definition));
+    entry.extensions.extend(vendor_extensions(definition));
+}
+
+/// Type-set intersection under Draft 2020-12 subset semantics:
+/// `"integer"` is a subset of `"number"`, so `["number"] ∩ ["integer"]`
+/// is `["integer"]` in either order.
+fn intersect_types(existing: &mut Vec<String>, refined: &[String]) {
+    let existing_has_number = existing.iter().any(|ty| ty == "number");
+    let refined_has_number = refined.iter().any(|ty| ty == "number");
+    let refined_has_integer = refined.iter().any(|ty| ty == "integer");
+
+    existing.retain(|ty| refined.contains(ty) || (ty == "integer" && refined_has_number));
+    if existing_has_number && refined_has_integer && !existing.iter().any(|ty| ty == "integer") {
+        existing.push("integer".to_string());
+    }
 }
 
 fn declared_number(definition: &Value, keyword: &str) -> Option<serde_json::Number> {
@@ -289,16 +324,32 @@ pub(crate) fn json_schema_eq(left: &Value, right: &Value) -> bool {
     }
 }
 
+fn number_as_i128(number: &serde_json::Number) -> Option<i128> {
+    number.as_i64().map(i128::from).or_else(|| number.as_u64().map(i128::from))
+}
+
+fn int_eq_f64(int: i128, float: f64) -> bool {
+    if !float.is_finite() || float.fract() != 0.0 {
+        return false;
+    }
+    // Every finite integral f64 in [-2^63, 2^64) converts losslessly to i128.
+    const MIN_I64_F64: f64 = -9_223_372_036_854_775_808.0; // -2^63 (exact)
+    const TWO_POW_64: f64 = 18_446_744_073_709_551_616.0; // 2^64 (exact)
+    if !(MIN_I64_F64..TWO_POW_64).contains(&float) {
+        return false;
+    }
+    int == float as i128
+}
+
 fn json_numbers_eq(left: &serde_json::Number, right: &serde_json::Number) -> bool {
-    if let (Some(a), Some(b)) = (left.as_i64(), right.as_i64()) {
-        return a == b;
-    }
-    if let (Some(a), Some(b)) = (left.as_u64(), right.as_u64()) {
-        return a == b;
-    }
-    match (left.as_f64(), right.as_f64()) {
+    match (number_as_i128(left), number_as_i128(right)) {
         (Some(a), Some(b)) => a == b,
-        _ => left == right,
+        (Some(a), None) => right.as_f64().is_some_and(|f| int_eq_f64(a, f)),
+        (None, Some(b)) => left.as_f64().is_some_and(|f| int_eq_f64(b, f)),
+        (None, None) => match (left.as_f64(), right.as_f64()) {
+            (Some(a), Some(b)) => a == b,
+            _ => left == right,
+        },
     }
 }
 
@@ -600,6 +651,92 @@ mod tests {
             .fields();
 
             assert_eq!(fields[0].const_value, None);
+            assert_eq!(fields[0].enum_values, Some(Vec::new()));
+        }
+
+        #[test]
+        fn three_branch_disjoint_types_stay_empty() {
+            let fields = schema(json!({
+                "allOf": [
+                    { "properties": { "a": { "type": "string" } } },
+                    { "properties": { "a": { "type": "integer" } } },
+                    { "properties": { "a": { "type": "boolean" } } }
+                ]
+            }))
+            .fields();
+
+            assert_eq!(
+                fields[0].types,
+                Vec::<String>::new(),
+                "empty intersection must not resurrect on a third branch"
+            );
+        }
+
+        #[test]
+        fn three_branch_conflicting_consts_stay_conflicted() {
+            let fields = schema(json!({
+                "allOf": [
+                    { "properties": { "a": { "const": "x" } } },
+                    { "properties": { "a": { "const": "y" } } },
+                    { "properties": { "a": { "const": "z" } } }
+                ]
+            }))
+            .fields();
+
+            assert_eq!(fields[0].const_value, None);
+            assert_eq!(fields[0].enum_values, Some(Vec::new()));
+        }
+
+        #[test]
+        fn number_integer_intersection_both_orders() {
+            let number_first = schema(json!({
+                "allOf": [
+                    { "properties": { "a": { "type": "number" } } },
+                    { "properties": { "a": { "type": "integer" } } }
+                ]
+            }))
+            .fields();
+            assert_eq!(number_first[0].types, ["integer"]);
+
+            let integer_first = schema(json!({
+                "allOf": [
+                    { "properties": { "a": { "type": "integer" } } },
+                    { "properties": { "a": { "type": "number" } } }
+                ]
+            }))
+            .fields();
+            assert_eq!(integer_first[0].types, ["integer"]);
+        }
+
+        #[test]
+        fn numeric_equality_is_exact_across_int_and_float() {
+            // 1 == 1.0 stays equal (enum intersection keeps it)...
+            let fields = schema(json!({
+                "allOf": [
+                    { "properties": { "a": { "enum": [1] } } },
+                    { "properties": { "a": { "enum": [1.0] } } }
+                ]
+            }))
+            .fields();
+            assert_eq!(fields[0].enum_values, Some(vec![serde_json::json!(1)]));
+
+            // ...but integers beyond 2^53 do not collapse into floats.
+            let fields = schema(json!({
+                "allOf": [
+                    { "properties": { "a": { "enum": [9007199254740993_i64] } } },
+                    { "properties": { "a": { "enum": [9007199254740992.0] } } }
+                ]
+            }))
+            .fields();
+            assert_eq!(fields[0].enum_values, Some(Vec::new()));
+
+            let fields = schema(json!({
+                "allOf": [
+                    { "properties": { "a": { "enum": [18446744073709551615_u64] } } },
+                    { "properties": { "a": { "enum": [18446744073709551616.0] } } }
+                ]
+            }))
+            .fields();
             assert_eq!(fields[0].enum_values, Some(Vec::new()));
         }
 
