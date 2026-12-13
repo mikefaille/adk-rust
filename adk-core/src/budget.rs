@@ -640,7 +640,7 @@ impl BudgetTracker {
         if count == 0 {
             return;
         }
-        let _ = self.tool_calls.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
+        let _ = self.tool_calls.try_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
             Some(used.saturating_sub(count))
         });
         if let Some(parent) = &self.parent {
@@ -789,7 +789,7 @@ impl BudgetTracker {
             Counter::TotalTokens | Counter::Cost => None,
         };
         let atomic = self.counter(counter);
-        let reserved = atomic.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
+        let reserved = atomic.try_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
             let next = used.saturating_add(count);
             match max {
                 Some(max) if next > max => None,
@@ -821,7 +821,7 @@ impl BudgetTracker {
             return;
         }
         let atomic = self.counter(counter);
-        let _ = atomic.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
+        let _ = atomic.try_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
             Some(used.saturating_add(amount))
         });
         if let Some(parent) = &self.parent {

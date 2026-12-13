@@ -46,6 +46,12 @@ pub enum RealtimeError {
     #[error("Session already closed")]
     SessionClosed,
 
+    /// Context mutation requires turn quiescence (no in-flight tool
+    /// call or speech). A precondition refusal, not a transport failure:
+    /// nothing was sent and no state changed.
+    #[error("context mutation requires turn quiescence (no in-flight tool call or speech)")]
+    NotQuiescent,
+
     /// Invalid configuration.
     #[error("Invalid configuration: {0}")]
     ConfigError(String),
@@ -158,6 +164,7 @@ impl RealtimeError {
             Self::AuthError(_) => "auth",
             Self::NotConnected => "not_connected",
             Self::SessionClosed => "session_closed",
+            Self::NotQuiescent => "not_quiescent",
             Self::ConfigError(_) => "config",
             Self::AudioFormatError(_) => "audio_format",
             Self::ToolError(_) => "tool",
@@ -416,5 +423,14 @@ mod tests {
             }
             _ => panic!("Expected LiveKitNativeError variant"),
         }
+    }
+
+    #[test]
+    fn not_quiescent_error_classification() {
+        let err = RealtimeError::NotQuiescent;
+        assert_eq!(err.kind(), "not_quiescent");
+        assert!(err.delivery_certainty().is_none());
+        assert!(!err.is_connection_reset());
+        assert!(err.to_string().contains("quiescence"), "{err}");
     }
 }

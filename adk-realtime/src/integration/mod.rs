@@ -580,6 +580,12 @@ impl IntegratedRealtimeRunner {
         self.inner.runner.update_session(config).await
     }
 
+    /// Advisory check for whether the underlying realtime session is
+    /// connected, writable, and quiescent for a context update.
+    pub async fn is_quiescent(&self) -> bool {
+        self.inner.runner.is_quiescent().await
+    }
+
     /// Close the realtime session.
     ///
     /// Delegates to the underlying [`RealtimeRunner`].

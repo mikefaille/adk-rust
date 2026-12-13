@@ -90,6 +90,15 @@ pub trait RealtimeSession: Send + Sync {
     /// Check if the session is currently connected.
     fn is_connected(&self) -> bool;
 
+    /// Advisory check for whether the session is currently quiescent for a
+    /// native context mutation (no in-flight tool call or caller speech).
+    ///
+    /// Always advisory: state may change concurrently before `mutate_context`
+    /// runs, so callers must still handle [`crate::RealtimeError::NotQuiescent`].
+    fn is_quiescent(&self) -> bool {
+        true
+    }
+
     /// Retrieve the recovery capability of the session if supported.
     ///
     /// By default, a session does not support recovery and returns `None`.

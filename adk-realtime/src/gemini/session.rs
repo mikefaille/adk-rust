@@ -2106,6 +2106,32 @@ impl GeminiRealtimeSession {
                 });
             }
 
+            // Polarity-aware causal ordering: `IN_PROGRESS` rides
+            // *before* the turn-boundary signals it qualifies (the
+            // turn is still nominally live on this frame), while
+            // `IDLE`/`UNKNOWN` ride *after* `generationComplete` and
+            // before usage (the turn has closed). Parse first so the
+            // status is classified before any boundary is emitted.
+            let parsed_status: Option<InteractionStatus> =
+                content.get("interactionStatus").and_then(Value::as_str).map(|raw| match raw {
+                    "IDLE" => InteractionStatus::Idle,
+                    "IN_PROGRESS" => InteractionStatus::InProgress,
+                    _ => {
+                        tracing::debug!(
+                            interaction_status = raw,
+                            "unknown interactionStatus; surfacing as Unknown"
+                        );
+                        InteractionStatus::Unknown
+                    }
+                });
+
+            if parsed_status == Some(InteractionStatus::InProgress) {
+                events.push(ServerEvent::InteractionStatus {
+                    event_id: uuid::Uuid::new_v4().to_string(),
+                    status: InteractionStatus::InProgress,
+                });
+            }
+
             if let Some(turn_complete) = content.get("turnComplete")
                 && turn_complete.as_bool().unwrap_or(false)
             {
@@ -2137,18 +2163,9 @@ impl GeminiRealtimeSession {
                 });
             }
 
-            if let Some(raw) = content.get("interactionStatus").and_then(Value::as_str) {
-                let status = match raw {
-                    "IDLE" => InteractionStatus::Idle,
-                    "IN_PROGRESS" => InteractionStatus::InProgress,
-                    _ => {
-                        tracing::debug!(
-                            interaction_status = raw,
-                            "unknown interactionStatus; surfacing as Unknown"
-                        );
-                        InteractionStatus::Unknown
-                    }
-                };
+            if let Some(status @ (InteractionStatus::Idle | InteractionStatus::Unknown)) =
+                parsed_status
+            {
                 events.push(ServerEvent::InteractionStatus {
                     event_id: uuid::Uuid::new_v4().to_string(),
                     status,
@@ -2499,6 +2516,10 @@ impl RealtimeSession for GeminiRealtimeSession {
 
     fn is_connected(&self) -> bool {
         self.connected.load(Ordering::SeqCst)
+    }
+
+    fn is_quiescent(&self) -> bool {
+        self.is_turn_idle()
     }
 
     fn disconnect_reason(&self) -> Option<crate::session::DisconnectReason> {
@@ -2864,9 +2885,7 @@ impl RealtimeSession for GeminiRealtimeSession {
             return Ok(ContextMutationOutcome::RequiresResumption(Box::new(config)));
         }
         if !self.is_turn_idle() {
-            return Err(RealtimeError::provider(
-                "context mutation requires turn quiescence (no in-flight tool call or speech)",
-            ));
+            return Err(RealtimeError::NotQuiescent);
         }
 
         let active = self.active_config.lock().clone();
@@ -4735,14 +4754,14 @@ mod tests {
 
         match events.as_slice() {
             [
+                ServerEvent::InteractionStatus { status, .. },
                 ServerEvent::ResponseDone { .. },
                 ServerEvent::ModelWaitingForInput { .. },
                 ServerEvent::GenerationComplete { .. },
-                ServerEvent::InteractionStatus { status, .. },
             ] => {
                 assert_eq!(*status, InteractionStatus::InProgress);
             }
-            other => panic!("expected all four turn signals in order, got {other:?}"),
+            other => panic!("expected InteractionStatus(InProgress) first, got {other:?}"),
         }
 
         // The wire tags consumers match on, pinned: a rename here breaks
@@ -4761,10 +4780,10 @@ mod tests {
         assert_eq!(
             tags,
             [
+                "session.interaction_status",
                 "response.done",
                 "response.waiting_for_input",
-                "response.generation_complete",
-                "session.interaction_status"
+                "response.generation_complete"
             ]
         );
     }
@@ -6264,10 +6283,107 @@ mod gemini_38_compatibility_tests {
             .mutate_context(RealtimeConfig::default().with_instruction("Stage 2"))
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("quiescence"), "{err}");
+        assert!(matches!(err, RealtimeError::NotQuiescent), "{err:?}");
         assert!(
             outbound.try_recv().is_err(),
             "no frame may be sent while a tool call is in flight"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_mutate_context_not_quiescent_for_each_cause() {
+        for cause in ["call", "speech", "activity"] {
+            let active = RealtimeConfig::default().with_instruction("Stage 1");
+            let (session, mut outbound) = context_update_session(active).await;
+            match cause {
+                "call" => {
+                    session
+                        .call_names
+                        .lock()
+                        .insert("call-1".to_string(), "submit_result".to_string());
+                }
+                "speech" => session.speech_active.store(true, Ordering::SeqCst),
+                _ => session.activity_open.store(true, Ordering::SeqCst),
+            }
+            assert!(!session.is_turn_idle(), "{cause} must block quiescence");
+            assert!(!RealtimeSession::is_quiescent(&session), "{cause}");
+            let before = session.active_config.lock().clone();
+            let err = session
+                .mutate_context(RealtimeConfig::default().with_instruction("Stage 2"))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, RealtimeError::NotQuiescent), "{cause}: {err:?}");
+            assert_eq!(
+                session.active_config.lock().clone(),
+                before,
+                "{cause}: active_config must not mutate on refusal"
+            );
+            assert!(outbound.try_recv().is_err(), "{cause}: zero outbound frames");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_is_quiescent_advisory_true_when_clear_and_in_progress() {
+        let active = RealtimeConfig::default().with_instruction("Stage 1");
+        let (session, _outbound) = context_update_session(active).await;
+        assert!(RealtimeSession::is_quiescent(&session));
+        // interactionStatus IN_PROGRESS must never gate quiescence: an
+        // immediate post-tool-response contextUpdate stays admissible.
+        session
+            .translate_gemini_event(r#"{"serverContent":{"interactionStatus":"IN_PROGRESS"}}"#)
+            .expect("IN_PROGRESS frame translates");
+        assert!(session.is_turn_idle());
+        assert!(
+            RealtimeSession::is_quiescent(&session),
+            "IN_PROGRESS alone must not block quiescence"
+        );
+    }
+
+    #[test]
+    fn idle_status_rides_after_generation_complete_before_usage() {
+        let raw = json!({
+            "serverContent": {
+                "turnComplete": true,
+                "generationComplete": true,
+                "interactionStatus": "IDLE"
+            },
+            "usageMetadata": { "promptTokenCount": 120, "responseTokenCount": 77, "totalTokenCount": 197 }
+        })
+        .to_string();
+        let events = GeminiRealtimeSession::translate_event_static(&raw).unwrap();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    ServerEvent::ResponseDone { .. },
+                    ServerEvent::GenerationComplete { .. },
+                    ServerEvent::InteractionStatus { status: InteractionStatus::Idle, .. },
+                    ServerEvent::Usage { .. },
+                ]
+            ),
+            "expected [ResponseDone, GenerationComplete, InteractionStatus(Idle), Usage], got {events:?}"
+        );
+    }
+
+    #[test]
+    fn unknown_status_rides_after_generation_complete() {
+        let raw = json!({
+            "serverContent": {
+                "generationComplete": true,
+                "interactionStatus": "UNRECOGNIZED_STATUS"
+            }
+        })
+        .to_string();
+        let events = GeminiRealtimeSession::translate_event_static(&raw).unwrap();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    ServerEvent::GenerationComplete { .. },
+                    ServerEvent::InteractionStatus { status: InteractionStatus::Unknown, .. },
+                ]
+            ),
+            "expected [GenerationComplete, InteractionStatus(Unknown)], got {events:?}"
         );
     }
 
