@@ -524,6 +524,7 @@ pub fn error_category(err: &RealtimeError) -> &'static str {
         RealtimeError::AuthError(_) => "auth",
         RealtimeError::NotConnected => "not-connected",
         RealtimeError::SessionClosed => "session-closed",
+        RealtimeError::NotQuiescent => "not-quiescent",
         RealtimeError::ConfigError(_) => "config",
         RealtimeError::AudioFormatError(_) => "audio-format",
         RealtimeError::ToolError(_) => "tool",
@@ -681,6 +682,24 @@ impl RecoverySupervisor {
             }
             _ => false,
         }
+    }
+
+    /// Advisory check: true iff the supervisor is `Serving`, the active
+    /// generation is writable and connected, and the underlying session
+    /// reports turn quiescence.
+    pub(crate) async fn is_quiescent(&self) -> bool {
+        let session = {
+            let core = self.core.read().await;
+            match &core.state {
+                ManagedState::Serving { active, .. }
+                    if active.is_writable() && active.session.is_connected() =>
+                {
+                    Arc::clone(&active.session)
+                }
+                _ => return false,
+            }
+        };
+        session.is_quiescent()
     }
 
     /// Retrieve the currently authoritative session generation for reading events.
@@ -1751,6 +1770,11 @@ mod tests {
     use async_trait::async_trait;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
+
+    #[test]
+    fn not_quiescent_error_category() {
+        assert_eq!(error_category(&RealtimeError::NotQuiescent), "not-quiescent");
+    }
 
     struct MockSession {
         id: String,

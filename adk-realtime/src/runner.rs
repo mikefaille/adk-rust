@@ -752,6 +752,12 @@ impl RealtimeRunner {
         self.supervisor.is_connected().await
     }
 
+    /// Advisory check for whether the active session is connected, writable,
+    /// and currently quiescent for a native context mutation.
+    pub async fn is_quiescent(&self) -> bool {
+        self.supervisor.is_quiescent().await
+    }
+
     /// Get the session ID if connected.
     pub async fn session_id(&self) -> Option<String> {
         self.supervisor
@@ -2313,6 +2319,7 @@ mod runner_tests {
         create_response: AtomicUsize,
         last_output: parking_lot::Mutex<Option<serde_json::Value>>,
         fail_mutation: std::sync::atomic::AtomicBool,
+        not_quiescent: std::sync::atomic::AtomicBool,
         requires_resumption: std::sync::atomic::AtomicBool,
     }
 
@@ -2327,6 +2334,9 @@ mod runner_tests {
         }
         fn is_connected(&self) -> bool {
             true
+        }
+        fn is_quiescent(&self) -> bool {
+            !self.counts.not_quiescent.load(Ordering::SeqCst)
         }
         async fn send_audio(&self, audio: &AudioChunk) -> Result<()> {
             self.counts.raw_audio.fetch_add(1, Ordering::SeqCst);
@@ -2375,6 +2385,9 @@ mod runner_tests {
             Ok(())
         }
         async fn mutate_context(&self, config: RealtimeConfig) -> Result<ContextMutationOutcome> {
+            if self.counts.not_quiescent.load(Ordering::SeqCst) {
+                return Err(RealtimeError::NotQuiescent);
+            }
             if self.counts.fail_mutation.load(Ordering::SeqCst) {
                 return Err(RealtimeError::provider("mutation send failed"));
             }
@@ -2539,6 +2552,40 @@ mod runner_tests {
             matches!(&*state, RunnerState::PendingResumption { config, .. } if config.instruction.as_deref() == Some("Stage 2")),
             "mutation must queue as pending resumption, got {state:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn update_session_propagates_not_quiescent_without_recovery_or_revision() {
+        // Disconnected runner: advisory quiescence is false.
+        let bare =
+            RealtimeRunner::builder().model(Arc::new(MockModel) as BoxedModel).build().unwrap();
+        assert!(!bare.is_quiescent().await, "no session => not quiescent");
+
+        let counts = Arc::new(Counts::default());
+        let runner = runner_with_session(counts.clone()).await;
+        assert!(runner.is_quiescent().await, "serving + writable + quiescent session");
+        let before = runner.supervisor.get_config().await;
+        let gen_before = runner.supervisor.get_active_generation().await.unwrap().id;
+
+        counts.not_quiescent.store(true, Ordering::SeqCst);
+        assert!(!runner.is_quiescent().await, "session reports non-quiescent");
+
+        let err = runner
+            .update_session(SessionUpdateConfig(
+                RealtimeConfig::default().with_instruction("Stage 2"),
+            ))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RealtimeError::NotQuiescent),
+            "must propagate typed NotQuiescent directly, got {err:?}"
+        );
+        assert_eq!(runner.supervisor.status().await, TransportStatus::Healthy);
+        let after = runner.supervisor.get_config().await;
+        assert_eq!(after.revision, before.revision, "config revision untouched");
+        assert_eq!(after.config.instruction, before.config.instruction);
+        let gen_after = runner.supervisor.get_active_generation().await.unwrap().id;
+        assert_eq!(gen_after, gen_before, "no recovery generation bump");
     }
 
     #[tokio::test]
@@ -4346,6 +4393,9 @@ mod runner_tests {
             fn is_connected(&self) -> bool {
                 self.inner.is_connected()
             }
+            fn is_quiescent(&self) -> bool {
+                self.inner.is_quiescent()
+            }
             fn recovery(&self) -> Option<&dyn crate::recovery::RealtimeRecovery> {
                 Some(&self.rec)
             }
@@ -4497,6 +4547,9 @@ mod runner_tests {
         }
         fn is_connected(&self) -> bool {
             self.inner.is_connected()
+        }
+        fn is_quiescent(&self) -> bool {
+            self.inner.is_quiescent()
         }
         fn recovery(&self) -> Option<&dyn crate::recovery::RealtimeRecovery> {
             Some(&self.rec)
