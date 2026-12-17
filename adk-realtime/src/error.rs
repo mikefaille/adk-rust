@@ -154,9 +154,21 @@ impl From<crate::livekit::LiveKitError> for RealtimeError {
 }
 
 impl RealtimeError {
-    /// The error's variant as a fixed name, which carries none of its message and so may be
-    /// logged whatever the payload rule.
-    pub(crate) fn kind(&self) -> &'static str {
+    /// Returns the error's variant as a fixed snake_case name.
+    ///
+    /// Carries none of the error's message or provider payload, so callers can
+    /// safely emit it in structured logs and metrics under payload-redaction
+    /// rules (CWE-532).
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_realtime::RealtimeError;
+    ///
+    /// let err = RealtimeError::provider("raw upstream body");
+    /// assert_eq!(err.kind(), "provider");
+    /// ```
+    pub fn kind(&self) -> &'static str {
         match self {
             Self::ConnectionError(_) => "connection",
             Self::MessageError(_) => "message",
@@ -432,5 +444,58 @@ mod tests {
         assert!(err.delivery_certainty().is_none());
         assert!(!err.is_connection_reset());
         assert!(err.to_string().contains("quiescence"), "{err}");
+    }
+
+    #[test]
+    fn kind_returns_fixed_variant_names_without_payload() {
+        let secret = "secret-payload";
+        let serde_err = serde_json::from_str::<serde_json::Value>("{").unwrap_err();
+        let io_err = std::io::Error::other(secret);
+        let cases: Vec<(RealtimeError, &str)> = vec![
+            (RealtimeError::ConnectionError(secret.into()), "connection"),
+            (RealtimeError::MessageError(secret.into()), "message"),
+            (RealtimeError::Protocol(secret.into()), "protocol"),
+            (RealtimeError::AuthError(secret.into()), "auth"),
+            (RealtimeError::NotConnected, "not_connected"),
+            (RealtimeError::SessionClosed, "session_closed"),
+            (RealtimeError::NotQuiescent, "not_quiescent"),
+            (RealtimeError::ConfigError(secret.into()), "config"),
+            (RealtimeError::AudioFormatError(secret.into()), "audio_format"),
+            (RealtimeError::ToolError(secret.into()), "tool"),
+            (
+                RealtimeError::OutputBlocked { guardrail: secret.into(), reason: secret.into() },
+                "output_blocked",
+            ),
+            (RealtimeError::SpendRefused(secret.into()), "spend_refused"),
+            (RealtimeError::ServerError { code: secret.into(), message: secret.into() }, "server"),
+            (RealtimeError::Timeout(secret.into()), "timeout"),
+            (RealtimeError::from(serde_err), "serialization"),
+            (RealtimeError::ProviderError(secret.into()), "provider"),
+            (RealtimeError::from(io_err), "io"),
+            (RealtimeError::OpusCodecError(secret.into()), "opus_codec"),
+            (RealtimeError::WebRTCError(secret.into()), "webrtc"),
+            (RealtimeError::LiveKitError(secret.into()), "livekit"),
+            (
+                RealtimeError::write_failed(
+                    Arc::new(RealtimeError::ProviderError(secret.into())),
+                    DeliveryCertainty::Indeterminate,
+                ),
+                "write_failed",
+            ),
+        ];
+
+        for (err, expected) in cases {
+            let kind = err.kind();
+            assert_eq!(kind, expected);
+            assert!(!kind.contains(secret));
+        }
+
+        #[cfg(feature = "livekit")]
+        {
+            let native: RealtimeError =
+                crate::livekit::LiveKitError::ConfigError(secret.into()).into();
+            assert_eq!(native.kind(), "livekit_native");
+            assert!(!native.kind().contains(secret));
+        }
     }
 }
