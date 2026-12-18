@@ -46,8 +46,8 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use adk_core::{SchemaAdapter, SchemaCache};
@@ -109,6 +109,11 @@ const DISPOSITION_ACTIVE: u8 = 0;
 const DISPOSITION_COMPLETED: u8 = 1;
 const DISPOSITION_DETACHED: u8 = 2;
 const DISPOSITION_CANCELLED: u8 = 3;
+/// Transport detached transiently during single-client recovery handoff:
+/// `close()` skips `interaction.cancel` (protecting the shared `interaction.id`),
+/// while `RealtimeRecovery::classify()` remains eligible for retries if the
+/// replacement `attach` attempt fails transiently.
+const DISPOSITION_HANDOFF: u8 = 4;
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type WsSink = SplitSink<WsStream, Message>;
@@ -312,6 +317,11 @@ impl CallNamesMap {
 
     fn len(&self) -> usize {
         self.map.len()
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
     }
 }
 
@@ -680,7 +690,7 @@ impl GeminiInteractionsSession {
             .close_disposition
             .compare_exchange(
                 DISPOSITION_ACTIVE,
-                DISPOSITION_DETACHED,
+                DISPOSITION_HANDOFF,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
@@ -689,6 +699,38 @@ impl GeminiInteractionsSession {
             self.send_control_best_effort("interaction.disconnect").await;
         }
         self.shutdown_writer().await;
+    }
+
+    /// Parses one raw text frame received during [`RealtimeSession::complete_silently`]
+    /// drain, buffering any usage payload and returning `true` once the server
+    /// confirms terminal completion or cancellation.
+    fn handle_complete_drain_frame(&self, text: &str) -> bool {
+        let Ok(value) = serde_json::from_str::<Value>(text) else {
+            return false;
+        };
+        let etype = value.get("event_type").and_then(Value::as_str).unwrap_or_default();
+        if matches!(
+            etype,
+            "interaction.completed"
+                | "interaction.cancelled"
+                | "interaction.canceled"
+                | "interaction.status_update"
+                | "usage_update"
+        ) {
+            let is_cumulative = etype != "usage_update";
+            let usage_src = if etype == "usage_update" {
+                value.get("usage").unwrap_or(&value)
+            } else {
+                value.get("usage").unwrap_or(&Value::Null)
+            };
+            if let Some(usage) = parse_interactions_usage(usage_src, is_cumulative) {
+                self.event_queue.lock().push_back(ServerEvent::Usage {
+                    event_id: uuid::Uuid::new_v4().to_string(),
+                    usage,
+                });
+            }
+        }
+        matches!(etype, "interaction.completed" | "interaction.cancelled" | "interaction.canceled")
     }
 
     async fn receive_raw(&self) -> Option<Result<ServerEvent>> {
@@ -891,6 +933,9 @@ impl GeminiInteractionsSession {
             }
 
             "output.interrupted" => {
+                // Drop any abandoned pre-interruption tool calls so a subsequent turn's
+                // `output.audio.stop` cannot prematurely clear `model_turn_active`.
+                self.call_names.lock().clear();
                 {
                     let mut state = self.stream_state.lock();
                     state.response_open = false;
@@ -1167,6 +1212,17 @@ impl GeminiInteractionsSession {
             }
 
             "interaction.completed" | "interaction.cancelled" | "interaction.canceled" => {
+                let terminal_disposition = if event_type == "interaction.completed" {
+                    DISPOSITION_COMPLETED
+                } else {
+                    DISPOSITION_CANCELLED
+                };
+                let _ = self.close_disposition.compare_exchange(
+                    DISPOSITION_ACTIVE,
+                    terminal_disposition,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
                 let mut events = Vec::new();
                 if let Some(usage_val) = value.get("usage")
                     && let Some(usage) = parse_interactions_usage(usage_val, true)
@@ -1217,7 +1273,8 @@ impl GeminiInteractionsSession {
 #[async_trait]
 impl RealtimeRecovery for GeminiInteractionsSession {
     fn classify(&self, cause: &RecoveryCause) -> RecoveryDisposition {
-        if self.close_disposition.load(Ordering::Acquire) != DISPOSITION_ACTIVE
+        let disposition = self.close_disposition.load(Ordering::Acquire);
+        if !matches!(disposition, DISPOSITION_ACTIVE | DISPOSITION_HANDOFF)
             || self.expired.load(Ordering::Acquire)
         {
             return RecoveryDisposition::Fatal;
@@ -1336,8 +1393,24 @@ impl RealtimeSession for GeminiInteractionsSession {
 
     async fn send_audio(&self, audio: &AudioChunk) -> Result<()> {
         let b64 = match (audio.format.encoding, audio.format.sample_rate, audio.format.channels) {
-            (AudioEncoding::Pcm16, 16000 | 8000, 1) => {
+            (AudioEncoding::Pcm16, 16000, 1) => {
                 base64::engine::general_purpose::STANDARD.encode(&audio.data)
+            }
+            (AudioEncoding::Pcm16, 8000, 1) => {
+                if !audio.data.len().is_multiple_of(2) {
+                    return Err(RealtimeError::audio(format!(
+                        "8kHz PCM16 chunk must have even byte length, got {}",
+                        audio.data.len()
+                    )));
+                }
+                // `audio_config.input_stream` is pinned to `audio/pcm;rate=16000`, so
+                // upsample 8 kHz mono PCM16 to 16 kHz by duplicating each 16-bit sample.
+                let mut pcm16_16k = Vec::with_capacity(audio.data.len() * 2);
+                for sample in audio.data.chunks_exact(2) {
+                    pcm16_16k.extend_from_slice(sample);
+                    pcm16_16k.extend_from_slice(sample);
+                }
+                base64::engine::general_purpose::STANDARD.encode(&pcm16_16k)
             }
             (AudioEncoding::G711Ulaw, 8000, 1) => {
                 let samples_8k = crate::audio::g711::decode_ulaw_frame(&audio.data);
@@ -1516,77 +1589,15 @@ impl RealtimeSession for GeminiInteractionsSession {
             }
             match tokio::time::timeout(left, rx.next()).await {
                 Ok(Some(Ok(Message::Text(text)))) => {
-                    if let Ok(value) = serde_json::from_str::<Value>(&text) {
-                        let etype =
-                            value.get("event_type").and_then(Value::as_str).unwrap_or_default();
-                        if matches!(
-                            etype,
-                            "interaction.completed"
-                                | "interaction.cancelled"
-                                | "interaction.canceled"
-                                | "interaction.status_update"
-                                | "usage_update"
-                        ) {
-                            let is_cumulative = etype != "usage_update";
-                            let usage_src = if etype == "usage_update" {
-                                value.get("usage").unwrap_or(&value)
-                            } else {
-                                value.get("usage").unwrap_or(&Value::Null)
-                            };
-                            if let Some(usage) = parse_interactions_usage(usage_src, is_cumulative)
-                            {
-                                self.event_queue.lock().push_back(ServerEvent::Usage {
-                                    event_id: uuid::Uuid::new_v4().to_string(),
-                                    usage,
-                                });
-                            }
-                        }
-                        if matches!(
-                            etype,
-                            "interaction.completed"
-                                | "interaction.cancelled"
-                                | "interaction.canceled"
-                        ) {
-                            break;
-                        }
+                    if self.handle_complete_drain_frame(&text) {
+                        break;
                     }
                 }
                 Ok(Some(Ok(Message::Binary(bytes)))) => {
                     if let Ok(text) = String::from_utf8(bytes.to_vec())
-                        && let Ok(value) = serde_json::from_str::<Value>(&text)
+                        && self.handle_complete_drain_frame(&text)
                     {
-                        let etype =
-                            value.get("event_type").and_then(Value::as_str).unwrap_or_default();
-                        if matches!(
-                            etype,
-                            "interaction.completed"
-                                | "interaction.cancelled"
-                                | "interaction.canceled"
-                                | "interaction.status_update"
-                                | "usage_update"
-                        ) {
-                            let is_cumulative = etype != "usage_update";
-                            let usage_src = if etype == "usage_update" {
-                                value.get("usage").unwrap_or(&value)
-                            } else {
-                                value.get("usage").unwrap_or(&Value::Null)
-                            };
-                            if let Some(usage) = parse_interactions_usage(usage_src, is_cumulative)
-                            {
-                                self.event_queue.lock().push_back(ServerEvent::Usage {
-                                    event_id: uuid::Uuid::new_v4().to_string(),
-                                    usage,
-                                });
-                            }
-                        }
-                        if matches!(
-                            etype,
-                            "interaction.completed"
-                                | "interaction.cancelled"
-                                | "interaction.canceled"
-                        ) {
-                            break;
-                        }
+                        break;
                     }
                 }
                 Ok(Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_)))) => {}
@@ -1952,6 +1963,24 @@ pub(crate) fn build_create_request(model: &str, config: &RealtimeConfig) -> Resu
     Ok(Value::Object(body))
 }
 
+fn interactions_http_client(bypass_proxy: bool) -> Result<&'static reqwest::Client> {
+    static DIRECT_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    static PROXIED_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    let slot = if bypass_proxy { &DIRECT_CLIENT } else { &PROXIED_CLIENT };
+    if let Some(client) = slot.get() {
+        return Ok(client);
+    }
+    let mut builder = reqwest::Client::builder().timeout(HANDSHAKE_TIMEOUT);
+    if bypass_proxy {
+        builder = builder.no_proxy();
+    }
+    let built = builder
+        .build()
+        .map_err(|e| RealtimeError::connection(format!("failed to build HTTP client: {e}")))?;
+    let _ = slot.set(built);
+    Ok(slot.get().expect("interactions_http_client initialized"))
+}
+
 async fn create_interaction(backend: &GeminiInteractionsBackend, body: &Value) -> Result<String> {
     let url = backend.interactions_create_url();
     let is_loopback = url::Url::parse(&url)
@@ -1959,13 +1988,7 @@ async fn create_interaction(backend: &GeminiInteractionsBackend, body: &Value) -
         .and_then(|parsed| parsed.host_str().map(str::to_owned))
         .is_some_and(|host| matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]"));
 
-    let mut builder = reqwest::Client::builder().timeout(HANDSHAKE_TIMEOUT);
-    if is_loopback {
-        builder = builder.no_proxy();
-    }
-    let client = builder
-        .build()
-        .map_err(|e| RealtimeError::connection(format!("failed to build HTTP client: {e}")))?;
+    let client = interactions_http_client(is_loopback)?;
 
     let mut req = client.post(&url).json(body);
     let api_key = backend.api_key();

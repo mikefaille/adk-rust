@@ -8,7 +8,7 @@ use std::time::Duration;
 use adk_core::{
     ApprovalScope, InMemorySpendLedger, RunConfig, SpendKey, SpendLedger, SpendLimits, SpendPeriod,
 };
-use adk_realtime::audio::{AudioChunk, AudioFormat};
+use adk_realtime::audio::{AudioChunk, AudioEncoding, AudioFormat};
 use adk_realtime::config::{
     FunctionResponseScheduling, LanguageCode, RealtimeConfig, SessionUpdateConfig, ToolBehavior,
     ToolDefinition,
@@ -768,4 +768,226 @@ async fn response_meter_handles_cumulative_status_usage_and_incremental_usage_up
     // Also verify update_session with identical instruction is a clean no-op Applied
     runner.update_session(SessionUpdateConfig(RealtimeConfig::default())).await.unwrap();
     runner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn recovery_retries_after_transient_attach_failure_on_same_interaction_id() {
+    let seen_connect_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let ids_clone = Arc::clone(&seen_connect_ids);
+
+    let server = MockInteractionsServer::start(
+        "int-retry-multi",
+        Arc::new(move |mut ws, conn_idx| {
+            let ids = Arc::clone(&ids_clone);
+            Box::pin(async move {
+                if let Some(connect) = read_client_json(&mut ws).await
+                    && let Some(id) = connect["id"].as_str()
+                {
+                    ids.lock().push(id.to_string());
+                }
+                match conn_idx {
+                    0 => {
+                        send_server_json(&mut ws, json!({ "event_type": "interaction.connected" }))
+                            .await;
+                        // Abrupt transport drop triggers recovery.
+                        drop(ws);
+                    }
+                    1 => {
+                        // Attempt 1 fails transiently before sending `interaction.connected`.
+                        drop(ws);
+                    }
+                    _ => {
+                        // Attempt 2 succeeds on the same interaction ID.
+                        send_server_json(&mut ws, json!({ "event_type": "interaction.connected" }))
+                            .await;
+                        send_server_json(
+                            &mut ws,
+                            json!({
+                                "event_type": "output.audio.append",
+                                "data": base64::engine::general_purpose::STANDARD.encode([5u8; 32])
+                            }),
+                        )
+                        .await;
+                        let _ = read_client_json(&mut ws).await;
+                    }
+                }
+            })
+        }),
+    )
+    .await;
+
+    let model =
+        Arc::new(GeminiInteractionsModel::with_default_model(server.backend())) as BoxedModel;
+    let runner = RealtimeRunner::builder()
+        .model(model)
+        .recovery_policy(
+            RecoveryPolicy::default()
+                .with_max_attempts(std::num::NonZeroU32::new(3).unwrap())
+                .with_initial_delay(Duration::from_millis(10))
+                .with_deadline(Duration::from_secs(5)),
+        )
+        .build()
+        .unwrap();
+    runner.connect().await.unwrap();
+    assert!(matches!(runner.next_event().await, Some(Ok(ServerEvent::SessionCreated { .. }))));
+
+    // Must recover on Attempt 2 without aborting on Attempt 1's transient drop.
+    assert!(matches!(runner.next_event().await, Some(Ok(ServerEvent::ResponseCreated { .. }))));
+    match runner.next_event().await.unwrap().unwrap() {
+        ServerEvent::AudioDelta { delta, .. } => assert_eq!(delta, vec![5u8; 32]),
+        other => panic!("expected AudioDelta after retry recovery, got {other:?}"),
+    }
+    assert_eq!(server.create_requests.lock().len(), 1);
+    assert_eq!(server.ws_connections.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        seen_connect_ids.lock().as_slice(),
+        &["int-retry-multi", "int-retry-multi", "int-retry-multi"]
+    );
+    assert_eq!(runner.active_generation_continuity().await, Some(RecoveryContinuity::Resumed));
+    runner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn pcm16_8khz_audio_is_upsampled_to_16khz_for_input_stream() {
+    let received_audio: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+    let audio_clone = Arc::clone(&received_audio);
+
+    let server = MockInteractionsServer::start(
+        "int-upsample-8k",
+        Arc::new(move |mut ws, _| {
+            let received = Arc::clone(&audio_clone);
+            Box::pin(async move {
+                let _ = read_client_json(&mut ws).await;
+                send_server_json(&mut ws, json!({ "event_type": "interaction.connected" })).await;
+                if let Some(frame) = read_client_json(&mut ws).await
+                    && frame["event_type"] == "input.audio.append"
+                {
+                    let decoded = base64::engine::general_purpose::STANDARD
+                        .decode(frame["data"].as_str().unwrap())
+                        .unwrap();
+                    *received.lock() = Some(decoded);
+                }
+                let _ = read_client_json(&mut ws).await;
+            })
+        }),
+    )
+    .await;
+
+    let model = GeminiInteractionsModel::with_default_model(server.backend());
+    let session = model.connect(RealtimeConfig::default()).await.unwrap();
+
+    let pcm16_8khz = AudioFormat::new(8000, 1, 16, AudioEncoding::Pcm16);
+
+    // Odd-byte 8 kHz PCM16 fails closed.
+    let odd_err =
+        session.send_audio(&AudioChunk::new(vec![1, 2, 3], pcm16_8khz.clone())).await.unwrap_err();
+    assert!(matches!(odd_err, RealtimeError::AudioFormatError(_)), "{odd_err:?}");
+
+    // Two 8 kHz samples [0x01, 0x02] and [0x03, 0x04] upsample to four 16 kHz samples.
+    let pcm_8k = vec![0x01, 0x02, 0x03, 0x04];
+    session.send_audio(&AudioChunk::new(pcm_8k, pcm16_8khz)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        received_audio.lock().as_deref(),
+        Some(&[0x01, 0x02, 0x01, 0x02, 0x03, 0x04, 0x03, 0x04][..])
+    );
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn server_initiated_interaction_completed_terminates_cleanly_without_reconnect() {
+    let server = MockInteractionsServer::start(
+        "int-server-done",
+        Arc::new(move |mut ws, _| {
+            Box::pin(async move {
+                let _ = read_client_json(&mut ws).await;
+                send_server_json(&mut ws, json!({ "event_type": "interaction.connected" })).await;
+                // Emit a function_call that is then cancelled by caller barge-in
+                // (`output.interrupted`), followed by a new model audio turn.
+                send_server_json(
+                    &mut ws,
+                    json!({
+                        "event_type": "function_call",
+                        "call_id": "abandoned-call",
+                        "name": "lookup",
+                        "arguments": {}
+                    }),
+                )
+                .await;
+                send_server_json(&mut ws, json!({ "event_type": "output.interrupted" })).await;
+                send_server_json(
+                    &mut ws,
+                    json!({ "event_type": "output.audio.start", "stream_id": "s2" }),
+                )
+                .await;
+                send_server_json(
+                    &mut ws,
+                    json!({ "event_type": "output.audio.stop", "stream_id": "s2" }),
+                )
+                .await;
+                // Server ends the interaction unilaterally with final usage.
+                send_server_json(
+                    &mut ws,
+                    json!({
+                        "event_type": "interaction.completed",
+                        "usage": {
+                            "total_input_tokens": 500,
+                            "total_output_tokens": 25,
+                            "total_tokens": 525
+                        }
+                    }),
+                )
+                .await;
+                let _ = ws.close(None).await;
+            })
+        }),
+    )
+    .await;
+
+    let model =
+        Arc::new(GeminiInteractionsModel::with_default_model(server.backend())) as BoxedModel;
+    let runner = RealtimeRunner::builder()
+        .model(model)
+        .recovery_policy(
+            RecoveryPolicy::default()
+                .with_max_attempts(std::num::NonZeroU32::new(3).unwrap())
+                .with_deadline(Duration::from_secs(3)),
+        )
+        .build()
+        .unwrap();
+    runner.connect().await.unwrap();
+
+    let mut saw_audio_done = false;
+    let mut saw_final_usage = false;
+    while let Some(ev) = runner.next_event().await {
+        match ev.expect("server-initiated completion must not surface InteractionExpired") {
+            ServerEvent::AudioDone { .. } => {
+                saw_audio_done = true;
+                // Because `output.interrupted` cleared the abandoned `call_names` entry,
+                // this later turn's `output.audio.stop` must NOT prematurely clear
+                // `model_turn_active` before `interaction.status_update("idle")`.
+                let res = runner
+                    .update_session(SessionUpdateConfig(
+                        RealtimeConfig::default().with_instruction("Too early"),
+                    ))
+                    .await;
+                assert!(
+                    matches!(res, Err(RealtimeError::NotQuiescent)),
+                    "expected NotQuiescent after abandoned tool call was interrupted, got {res:?}"
+                );
+            }
+            ServerEvent::Usage { usage, .. } => {
+                assert_eq!(usage.total_token_count, Some(525));
+                saw_final_usage = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_audio_done, "expected AudioDone before server-initiated completion");
+    assert!(saw_final_usage, "final usage from server-initiated interaction.completed must arrive");
+    assert_eq!(
+        server.ws_connections.load(Ordering::SeqCst),
+        1,
+        "server-initiated completion must not trigger spurious reconnects"
+    );
 }
