@@ -219,6 +219,7 @@ impl GeminiInteractionsBackend {
 pub struct GeminiInteractionsModel {
     backend: GeminiInteractionsBackend,
     model_id: String,
+    complete_drain_timeout: Duration,
 }
 
 impl GeminiInteractionsModel {
@@ -226,12 +227,25 @@ impl GeminiInteractionsModel {
     ///
     /// A bare model name such as `"gemini-live-1"` is normalized to `"models/gemini-live-1"`.
     pub fn new(backend: GeminiInteractionsBackend, model_id: impl Into<String>) -> Self {
-        Self { backend, model_id: normalize_model_id(&model_id.into()) }
+        Self {
+            backend,
+            model_id: normalize_model_id(&model_id.into()),
+            complete_drain_timeout: COMPLETE_DRAIN_TIMEOUT,
+        }
     }
 
     /// Create a Live Interactions model targeting [`GEMINI_INTERACTIONS_DEFAULT_MODEL`].
     pub fn with_default_model(backend: GeminiInteractionsBackend) -> Self {
         Self::new(backend, GEMINI_INTERACTIONS_DEFAULT_MODEL)
+    }
+
+    /// Override the post-`complete_silently` drain wait (test-only helper for
+    /// fast hermetic silent-peer tests).
+    #[cfg(any(test, feature = "recovery-test-utils"))]
+    #[doc(hidden)]
+    pub fn with_complete_drain_timeout(mut self, timeout: Duration) -> Self {
+        self.complete_drain_timeout = timeout;
+        self
     }
 
     /// Attach directly to an existing server-side interaction ID (for example,
@@ -253,13 +267,14 @@ impl GeminiInteractionsModel {
         interaction_id: impl Into<String>,
         config: RealtimeConfig,
     ) -> Result<BoxedSession> {
-        let session = GeminiInteractionsSession::attach(
+        let mut session = GeminiInteractionsSession::attach(
             self.backend.clone(),
             &self.model_id,
             interaction_id.into(),
             config,
         )
         .await?;
+        session.complete_drain_timeout = self.complete_drain_timeout;
         Ok(Box::new(session))
     }
 }
@@ -287,9 +302,10 @@ impl RealtimeModel for GeminiInteractionsModel {
     }
 
     async fn connect(&self, config: RealtimeConfig) -> Result<BoxedSession> {
-        let session =
+        let mut session =
             GeminiInteractionsSession::connect(self.backend.clone(), &self.model_id, config)
                 .await?;
+        session.complete_drain_timeout = self.complete_drain_timeout;
         Ok(Box::new(session))
     }
 }
@@ -379,6 +395,9 @@ pub struct GeminiInteractionsSession {
     active_config: Arc<ParkingMutex<RealtimeConfig>>,
     replacement_deadline_tx: watch::Sender<Option<Instant>>,
     replacement_deadline_rx: watch::Receiver<Option<Instant>>,
+    drain_done_tx: watch::Sender<bool>,
+    drain_done_rx: watch::Receiver<bool>,
+    complete_drain_timeout: Duration,
 }
 
 impl GeminiInteractionsSession {
@@ -574,6 +593,7 @@ impl GeminiInteractionsSession {
             config.turn_detection.as_ref().is_some_and(|vad| vad.mode == VadMode::None);
         let thinking_active = is_thinking_active(&config);
         let (replacement_deadline_tx, replacement_deadline_rx) = watch::channel(None);
+        let (drain_done_tx, drain_done_rx) = watch::channel(false);
 
         let session = Self {
             interaction_id: interaction_id.clone(),
@@ -601,6 +621,9 @@ impl GeminiInteractionsSession {
             active_config: Arc::new(ParkingMutex::new(config)),
             replacement_deadline_tx,
             replacement_deadline_rx,
+            drain_done_tx,
+            drain_done_rx,
+            complete_drain_timeout: COMPLETE_DRAIN_TIMEOUT,
         };
 
         if enqueue_session_created {
@@ -740,6 +763,10 @@ impl GeminiInteractionsSession {
         self.shutdown_writer().await;
     }
 
+    fn mark_drain_terminal(&self) {
+        let _ = self.drain_done_tx.send_replace(true);
+    }
+
     /// Parses one raw text frame received during [`RealtimeSession::complete_silently`]
     /// drain, buffering any usage payload and returning `true` once the server
     /// confirms terminal completion or cancellation.
@@ -769,7 +796,60 @@ impl GeminiInteractionsSession {
                 });
             }
         }
-        matches!(etype, "interaction.completed" | "interaction.cancelled" | "interaction.canceled")
+        let is_terminal = matches!(
+            etype,
+            "interaction.completed" | "interaction.cancelled" | "interaction.canceled"
+        );
+        if is_terminal {
+            self.server_ended_cleanly.store(true, Ordering::Release);
+            self.mark_drain_terminal();
+        }
+        is_terminal
+    }
+
+    /// Processes one decoded JSON text frame inside [`Self::receive_raw`].
+    ///
+    /// When `complete_silently()` has already transitioned `close_disposition` to
+    /// `DISPOSITION_COMPLETED`, routes frames through [`Self::handle_complete_drain_frame`]
+    /// so in-flight `AudioDelta`/`TranscriptDelta` frames are dropped immediately while
+    /// usage and terminal completion still flush cleanly.
+    ///
+    /// Returns:
+    /// - `Ok(Some(Some(event)))` -> deliver `event` to caller;
+    /// - `Ok(Some(None))` -> clean terminal end, return `None` from `receive_raw()`;
+    /// - `Ok(None)` -> frame produced no immediate output, continue reading;
+    /// - `Err(err)` -> deliver protocol/expired error to caller.
+    fn process_incoming_text(&self, text: &str) -> Result<Option<Option<ServerEvent>>> {
+        if self.close_disposition.load(Ordering::Acquire) == DISPOSITION_COMPLETED {
+            let is_terminal = self.handle_complete_drain_frame(text);
+            if is_terminal {
+                self.terminal_clean.store(true, Ordering::Release);
+            }
+            if let Some(event) = self.event_queue.lock().pop_front() {
+                return Ok(Some(Some(event)));
+            }
+            if is_terminal {
+                self.terminal_clean.store(false, Ordering::Release);
+                self.connected.store(false, Ordering::SeqCst);
+                return Ok(Some(None));
+            }
+            return Ok(None);
+        }
+
+        let events = self.translate_raw(text)?;
+        let mut iter = events.into_iter();
+        if let Some(first) = iter.next() {
+            let mut queue = self.event_queue.lock();
+            for event in iter {
+                queue.push_back(event);
+            }
+            return Ok(Some(Some(first)));
+        }
+        if self.terminal_clean.swap(false, Ordering::AcqRel) {
+            self.connected.store(false, Ordering::SeqCst);
+            return Ok(Some(None));
+        }
+        Ok(None)
     }
 
     async fn receive_raw(&self) -> Option<Result<ServerEvent>> {
@@ -792,44 +872,23 @@ impl GeminiInteractionsSession {
                 biased;
                 () = self.reader_cancel.cancelled() => {
                     self.connected.store(false, Ordering::SeqCst);
+                    self.mark_drain_terminal();
                     return None;
                 }
                 msg = rx.next() => msg,
             };
             match next_msg {
-                Some(Ok(Message::Text(text))) => match self.translate_raw(&text) {
-                    Ok(events) => {
-                        let mut iter = events.into_iter();
-                        if let Some(first) = iter.next() {
-                            let mut queue = self.event_queue.lock();
-                            for event in iter {
-                                queue.push_back(event);
-                            }
-                            return Some(Ok(first));
-                        }
-                        if self.terminal_clean.swap(false, Ordering::AcqRel) {
-                            self.connected.store(false, Ordering::SeqCst);
-                            return None;
-                        }
-                    }
+                Some(Ok(Message::Text(text))) => match self.process_incoming_text(&text) {
+                    Ok(Some(Some(event))) => return Some(Ok(event)),
+                    Ok(Some(None)) => return None,
+                    Ok(None) => {}
                     Err(err) => return Some(Err(err)),
                 },
                 Some(Ok(Message::Binary(bytes))) => match String::from_utf8(bytes.to_vec()) {
-                    Ok(text) => match self.translate_raw(&text) {
-                        Ok(events) => {
-                            let mut iter = events.into_iter();
-                            if let Some(first) = iter.next() {
-                                let mut queue = self.event_queue.lock();
-                                for event in iter {
-                                    queue.push_back(event);
-                                }
-                                return Some(Ok(first));
-                            }
-                            if self.terminal_clean.swap(false, Ordering::AcqRel) {
-                                self.connected.store(false, Ordering::SeqCst);
-                                return None;
-                            }
-                        }
+                    Ok(text) => match self.process_incoming_text(&text) {
+                        Ok(Some(Some(event))) => return Some(Ok(event)),
+                        Ok(Some(None)) => return None,
+                        Ok(None) => {}
                         Err(err) => return Some(Err(err)),
                     },
                     Err(e) => {
@@ -860,6 +919,7 @@ impl GeminiInteractionsSession {
                     );
                     *self.last_disconnect.lock() = Some(DisconnectReason { code, reason });
                     self.connected.store(false, Ordering::SeqCst);
+                    self.mark_drain_terminal();
                     if expired {
                         self.expired.store(true, Ordering::Release);
                         return Some(Err(RealtimeError::InteractionExpired));
@@ -869,10 +929,12 @@ impl GeminiInteractionsSession {
                 Some(Ok(_)) => {}
                 Some(Err(e)) => {
                     self.connected.store(false, Ordering::SeqCst);
+                    self.mark_drain_terminal();
                     return Some(Err(RealtimeError::connection(format!("receive error: {e}"))));
                 }
                 None => {
                     self.connected.store(false, Ordering::SeqCst);
+                    self.mark_drain_terminal();
                     return None;
                 }
             }
@@ -1293,6 +1355,7 @@ impl GeminiInteractionsSession {
                 }
                 self.server_ended_cleanly.store(true, Ordering::Release);
                 self.terminal_clean.store(true, Ordering::Release);
+                self.mark_drain_terminal();
                 if events.is_empty() {
                     self.connected.store(false, Ordering::SeqCst);
                 }
@@ -1400,7 +1463,8 @@ impl RealtimeRecovery for GeminiInteractionsSession {
         )
         .await
         {
-            Ok(candidate) => {
+            Ok(mut candidate) => {
+                candidate.complete_drain_timeout = self.complete_drain_timeout;
                 let recovered: Arc<dyn RealtimeSession> = Arc::new(candidate);
                 Ok(RecoveredSession::new(recovered, RecoveryContinuity::Resumed))
             }
@@ -1655,43 +1719,73 @@ impl RealtimeSession for GeminiInteractionsSession {
             return Err(err);
         }
 
-        let deadline = Instant::now() + COMPLETE_DRAIN_TIMEOUT;
-        let lock_wait = deadline.saturating_duration_since(Instant::now());
-        let Ok(mut rx) = tokio::time::timeout(lock_wait, self.receiver.lock()).await else {
-            self.close_disposition.store(DISPOSITION_CANCELLED, Ordering::Release);
-            self.shutdown_writer().await;
-            return Err(RealtimeError::Timeout(
-                "timed out acquiring receiver lock during complete_silently".to_string(),
-            ));
-        };
-        if !self.terminal_clean.load(Ordering::Acquire) {
-            loop {
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
+        // Once the terminal control frame has been queued, `DISPOSITION_COMPLETED`
+        // is monotonic: `receive_raw()` routes all incoming frames through
+        // `handle_complete_drain_frame()` and trips `drain_done_tx` on terminal
+        // confirmation or transport close. Cooperate with any active reader via
+        // `drain_done_rx` or drain directly if no reader holds `self.receiver`.
+        let deadline = tokio::time::Instant::now() + self.complete_drain_timeout;
+        let mut done_rx = self.drain_done_rx.clone();
+
+        while !*done_rx.borrow_and_update()
+            && !self.server_ended_cleanly.load(Ordering::Acquire)
+            && self.connected.load(Ordering::Acquire)
+        {
+            if tokio::time::Instant::now() >= deadline {
+                tracing::debug!(
+                    "timed out awaiting terminal usage ack during complete_silently; closing transport"
+                );
+                break;
+            }
+
+            let lock_step = tokio::time::timeout_at(deadline, async {
+                tokio::select! {
+                    biased;
+                    _ = done_rx.changed() => None,
+                    guard = self.receiver.lock() => Some(guard),
+                }
+            })
+            .await;
+
+            match lock_step {
+                Ok(None) => continue,
+                Err(_) => {
+                    tracing::debug!(
+                        "timed out waiting for active reader during complete_silently drain; closing transport"
+                    );
                     break;
                 }
-                match tokio::time::timeout(left, rx.next()).await {
-                    Ok(Some(Ok(Message::Text(text)))) => {
-                        if self.handle_complete_drain_frame(&text) {
-                            self.server_ended_cleanly.store(true, Ordering::Release);
-                            break;
+                Ok(Some(mut rx)) => {
+                    while !*done_rx.borrow()
+                        && !self.server_ended_cleanly.load(Ordering::Acquire)
+                        && self.connected.load(Ordering::Acquire)
+                    {
+                        match tokio::time::timeout_at(deadline, rx.next()).await {
+                            Ok(Some(Ok(Message::Text(text)))) => {
+                                if self.handle_complete_drain_frame(&text) {
+                                    break;
+                                }
+                            }
+                            Ok(Some(Ok(Message::Binary(bytes)))) => {
+                                if let Ok(text) = String::from_utf8(bytes.to_vec())
+                                    && self.handle_complete_drain_frame(&text)
+                                {
+                                    break;
+                                }
+                            }
+                            Ok(Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_)))) => {}
+                            Ok(Some(Ok(Message::Close(_))) | Some(Err(_)) | None) => {
+                                self.mark_drain_terminal();
+                                break;
+                            }
+                            Err(_) => break,
+                            Ok(Some(Ok(_))) => {}
                         }
                     }
-                    Ok(Some(Ok(Message::Binary(bytes)))) => {
-                        if let Ok(text) = String::from_utf8(bytes.to_vec())
-                            && self.handle_complete_drain_frame(&text)
-                        {
-                            self.server_ended_cleanly.store(true, Ordering::Release);
-                            break;
-                        }
-                    }
-                    Ok(Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_)))) => {}
-                    Ok(Some(Ok(Message::Close(_))) | Some(Err(_)) | None) | Err(_) => break,
-                    Ok(Some(Ok(_))) => {}
+                    break;
                 }
             }
         }
-        drop(rx);
 
         if !self.event_queue.lock().is_empty() {
             self.terminal_clean.store(true, Ordering::Release);

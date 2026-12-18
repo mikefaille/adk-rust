@@ -481,6 +481,8 @@ async fn complete_silently_uses_cancel_under_low_thinking_and_drops_trailing_aud
 async fn close_sends_cancel_while_suspend_detached_preserves_interaction_for_warm_attach() {
     let conn_commands: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
     let cmds_clone = Arc::clone(&conn_commands);
+    let conn0_done = Arc::new(Notify::new());
+    let conn0_done_clone = Arc::clone(&conn0_done);
     let conn1_done = Arc::new(Notify::new());
     let conn1_done_clone = Arc::clone(&conn1_done);
 
@@ -488,7 +490,8 @@ async fn close_sends_cancel_while_suspend_detached_preserves_interaction_for_war
         "int-detach-warm",
         Arc::new(move |mut ws, conn_idx| {
             let cmds = Arc::clone(&cmds_clone);
-            let done = Arc::clone(&conn1_done_clone);
+            let done0 = Arc::clone(&conn0_done_clone);
+            let done1 = Arc::clone(&conn1_done_clone);
             Box::pin(async move {
                 let mut log = Vec::new();
                 if let Some(connect) = read_client_json(&mut ws).await {
@@ -523,8 +526,10 @@ async fn close_sends_cancel_while_suspend_detached_preserves_interaction_for_war
                     }
                     guard[conn_idx] = log;
                 }
-                if conn_idx == 1 {
-                    done.notify_one();
+                if conn_idx == 0 {
+                    done0.notify_one();
+                } else if conn_idx == 1 {
+                    done1.notify_one();
                 }
             })
         }),
@@ -537,6 +542,9 @@ async fn close_sends_cancel_while_suspend_detached_preserves_interaction_for_war
     assert!(s1.suspend_detached().await.unwrap());
     // Calling close() after suspend_detached() must NOT emit interaction.cancel.
     s1.close().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), conn0_done.notified())
+        .await
+        .expect("conn0 server task should observe interaction.disconnect");
 
     // Warm re-attach directly to the same interaction ID (zero second POST /interactions).
     let s2 = model.attach(&id, RealtimeConfig::default()).await.unwrap();
@@ -569,8 +577,9 @@ async fn planned_reconnection_detaches_without_cancelling_and_resumes_same_inter
     let conn0_saw_cancel_clone = Arc::clone(&conn0_saw_cancel);
     let conn0_saw_disconnect = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let conn0_saw_disconnect_clone = Arc::clone(&conn0_saw_disconnect);
-    let conn0_disconnected = Arc::new(Notify::new());
-    let conn0_disconnected_clone = Arc::clone(&conn0_disconnected);
+    let (conn0_disconnected_tx, mut conn0_disconnected_rx) = tokio::sync::watch::channel(false);
+    let conn0_disconnected_tx = Arc::new(conn0_disconnected_tx);
+    let conn0_disconnected_rx_server = conn0_disconnected_rx.clone();
     let conn1_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let conn1_id_clone = Arc::clone(&conn1_id);
 
@@ -579,11 +588,25 @@ async fn planned_reconnection_detaches_without_cancelling_and_resumes_same_inter
         Arc::new(move |mut ws, conn_idx| {
             let saw_cancel = Arc::clone(&conn0_saw_cancel_clone);
             let saw_disconnect = Arc::clone(&conn0_saw_disconnect_clone);
-            let disconnected = Arc::clone(&conn0_disconnected_clone);
+            let disconnected_tx = Arc::clone(&conn0_disconnected_tx);
+            let mut disconnected_rx = conn0_disconnected_rx_server.clone();
             let c1_id = Arc::clone(&conn1_id_clone);
             Box::pin(async move {
                 let connect = read_client_json(&mut ws).await.unwrap();
                 if conn_idx == 1 {
+                    // Break-before-make proof: conn0 must have observed `interaction.disconnect`
+                    // before conn1 finishes attaching on the single-client interaction_id.
+                    tokio::time::timeout(
+                        Duration::from_secs(2),
+                        disconnected_rx.wait_for(|&done| done),
+                    )
+                    .await
+                    .expect("conn0 must observe interaction.disconnect before conn1 attaches")
+                    .unwrap();
+                    assert!(
+                        saw_disconnect.load(Ordering::SeqCst),
+                        "conn0 must detach before conn1 connects"
+                    );
                     *c1_id.lock() = connect["id"].as_str().map(str::to_owned);
                 }
                 send_server_json(&mut ws, json!({ "event_type": "interaction.connected" })).await;
@@ -599,7 +622,7 @@ async fn planned_reconnection_detaches_without_cancelling_and_resumes_same_inter
                         }
                         if frame["event_type"] == "interaction.disconnect" {
                             saw_disconnect.store(true, Ordering::SeqCst);
-                            disconnected.notify_one();
+                            let _ = disconnected_tx.send_replace(true);
                             break;
                         }
                     }
@@ -636,9 +659,10 @@ async fn planned_reconnection_detaches_without_cancelling_and_resumes_same_inter
         .await
         .unwrap()
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(2), conn0_disconnected.notified())
+    tokio::time::timeout(Duration::from_secs(2), conn0_disconnected_rx.wait_for(|&done| done))
         .await
-        .expect("conn0 must observe interaction.disconnect during planned handoff");
+        .expect("conn0 must observe interaction.disconnect during planned handoff")
+        .unwrap();
     assert_eq!(*gen_rx.borrow(), 1);
     assert_eq!(runner.active_generation_continuity().await, Some(RecoveryContinuity::Resumed));
     assert_eq!(runner.reconnected_epoch(), 0);
@@ -1150,6 +1174,17 @@ async fn concurrent_next_event_and_complete_silently_ends_cleanly_without_exhaus
                 if let Some(frame) = read_client_json(&mut ws).await
                     && frame["event_type"] == "interaction.complete"
                 {
+                    // Trailing audio frame after `interaction.complete` must be suppressed
+                    // even while a concurrent `next_event()` reader holds the WS receiver.
+                    send_server_json(
+                        &mut ws,
+                        json!({
+                            "event_type": "output.audio.append",
+                            "stream_id": "s-trailing",
+                            "data": base64::engine::general_purpose::STANDARD.encode([0x55u8; 320])
+                        }),
+                    )
+                    .await;
                     send_server_json(
                         &mut ws,
                         json!({
@@ -1162,7 +1197,14 @@ async fn concurrent_next_event_and_complete_silently_ends_cleanly_without_exhaus
                         }),
                     )
                     .await;
-                    let _ = ws.close(None).await;
+                    // Deliberately keep the server WebSocket open awaiting client `Close`:
+                    // proves `complete_silently()` wakes via the monotonic drain latch in
+                    // < 1 s instead of stalling on the 5 s drain timeout.
+                    while let Some(Ok(msg)) = ws.next().await {
+                        if matches!(msg, Message::Close(_)) {
+                            break;
+                        }
+                    }
                 }
             })
         }),
@@ -1190,35 +1232,49 @@ async fn concurrent_next_event_and_complete_silently_ends_cleanly_without_exhaus
     let reader = tokio::spawn(async move {
         reader_ready.notify_one();
         let mut saw_usage = false;
+        let mut saw_audio_delta = false;
         while let Some(ev) = reader_runner.next_event().await {
-            if let ServerEvent::Usage { usage, .. } =
-                ev.expect("concurrent complete_silently must not surface UnexpectedEof/Exhausted")
+            match ev.expect("concurrent complete_silently must not surface UnexpectedEof/Exhausted")
             {
-                assert_eq!(usage.total_token_count, Some(340));
-                saw_usage = true;
+                ServerEvent::Usage { usage, .. } => {
+                    assert_eq!(usage.total_token_count, Some(340));
+                    saw_usage = true;
+                }
+                ServerEvent::AudioDelta { .. } => {
+                    saw_audio_delta = true;
+                }
+                _ => {}
             }
         }
-        saw_usage
+        (saw_usage, saw_audio_delta)
     });
 
     reader_entered.notified().await;
     tokio::task::yield_now().await;
 
-    let completed = tokio::time::timeout(Duration::from_secs(3), runner.complete_silently())
+    let completed = tokio::time::timeout(Duration::from_secs(1), runner.complete_silently())
         .await
-        .expect("complete_silently must not deadlock on reader lock")
+        .expect("complete_silently must wake immediately without hitting 5 s drain timeout")
         .unwrap();
     assert!(completed);
 
-    let saw_usage_in_reader = tokio::time::timeout(Duration::from_secs(2), reader)
-        .await
-        .expect("reader must exit promptly after complete_silently")
-        .unwrap();
+    let (saw_usage_in_reader, saw_audio_in_reader) =
+        tokio::time::timeout(Duration::from_secs(2), reader)
+            .await
+            .expect("reader must exit promptly after complete_silently")
+            .unwrap();
+    assert!(!saw_audio_in_reader, "trailing AudioDelta must never leak after complete_silently");
     let mut saw_usage = saw_usage_in_reader;
     while let Some(ev) = runner.next_event().await {
-        if let ServerEvent::Usage { usage, .. } = ev.unwrap() {
-            assert_eq!(usage.total_token_count, Some(340));
-            saw_usage = true;
+        match ev.unwrap() {
+            ServerEvent::Usage { usage, .. } => {
+                assert_eq!(usage.total_token_count, Some(340));
+                saw_usage = true;
+            }
+            ServerEvent::AudioDelta { .. } => {
+                panic!("trailing AudioDelta must never leak after complete_silently");
+            }
+            _ => {}
         }
     }
     assert!(saw_usage, "final usage from interaction.completed must be delivered");
@@ -1230,6 +1286,80 @@ async fn concurrent_next_event_and_complete_silently_ends_cleanly_without_exhaus
         err.delivery_certainty(),
         Some(DeliveryCertainty::NotAttempted),
         "expected WriteFailed(NotAttempted) after runner ended, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_next_event_and_complete_silently_on_silent_peer_ends_cleanly() {
+    let reader_entered = Arc::new(Notify::new());
+    let server = MockInteractionsServer::start(
+        "int-concurrent-silent-peer",
+        Arc::new(move |mut ws, _| {
+            Box::pin(async move {
+                let _ = read_client_json(&mut ws).await;
+                send_server_json(&mut ws, json!({ "event_type": "interaction.connected" })).await;
+                if let Some(frame) = read_client_json(&mut ws).await
+                    && frame["event_type"] == "interaction.complete"
+                {
+                    // Silent peer: acknowledge receipt by holding socket open without replying
+                    // until the client closes after its drain timeout.
+                    while let Some(Ok(msg)) = ws.next().await {
+                        if matches!(msg, Message::Close(_)) {
+                            break;
+                        }
+                    }
+                }
+            })
+        }),
+    )
+    .await;
+
+    let model = Arc::new(
+        GeminiInteractionsModel::with_default_model(server.backend())
+            .with_complete_drain_timeout(Duration::from_millis(100)),
+    ) as BoxedModel;
+    let runner = Arc::new(
+        RealtimeRunner::builder()
+            .model(model)
+            .recovery_policy(
+                RecoveryPolicy::default()
+                    .with_max_attempts(std::num::NonZeroU32::new(3).unwrap())
+                    .with_deadline(Duration::from_secs(3)),
+            )
+            .build()
+            .unwrap(),
+    );
+    runner.connect().await.unwrap();
+    assert!(matches!(runner.next_event().await, Some(Ok(ServerEvent::SessionCreated { .. }))));
+
+    let reader_runner = Arc::clone(&runner);
+    let reader_ready = Arc::clone(&reader_entered);
+    let reader = tokio::spawn(async move {
+        reader_ready.notify_one();
+        let next = reader_runner.next_event().await;
+        assert!(
+            next.is_none(),
+            "silent-peer complete_silently must end concurrent reader cleanly with None, got {next:?}"
+        );
+    });
+
+    reader_entered.notified().await;
+    tokio::task::yield_now().await;
+
+    let completed = tokio::time::timeout(Duration::from_secs(2), runner.complete_silently())
+        .await
+        .expect("complete_silently on silent peer must bound by complete_drain_timeout")
+        .expect("complete_silently after send_control_frame must stay monotonic Ok(true)");
+    assert!(completed);
+
+    tokio::time::timeout(Duration::from_secs(2), reader)
+        .await
+        .expect("concurrent reader must unblock and exit cleanly with None")
+        .unwrap();
+    assert_eq!(
+        server.ws_connections.load(Ordering::SeqCst),
+        1,
+        "silent-peer complete_silently must not trigger spurious reconnects"
     );
 }
 
