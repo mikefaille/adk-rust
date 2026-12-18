@@ -246,6 +246,13 @@ pub trait RealtimeSession: Send + Sync {
         Ok(false)
     }
 
+    /// Whether this session has already reached a clean server- or client-initiated
+    /// terminal end (`interaction.completed` / `complete_silently` / `suspend_detached`)
+    /// so draining to EOF should terminate cleanly without recovery or exhaustion.
+    fn is_gracefully_ended(&self) -> bool {
+        false
+    }
+
     /// Abruptly break the transport without a graceful close frame for testing recovery.
     #[cfg(any(test, feature = "recovery-test-utils"))]
     async fn force_transport_break(&self) -> Result<()> {

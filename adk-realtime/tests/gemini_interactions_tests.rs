@@ -17,7 +17,7 @@ use adk_realtime::events::{ClientEvent, ServerEvent, ToolResponse};
 use adk_realtime::gemini::{GeminiInteractionsBackend, GeminiInteractionsModel};
 use adk_realtime::metering::RealtimePricing;
 use adk_realtime::model::BoxedModel;
-use adk_realtime::recovery::{RecoveryContinuity, RecoveryPolicy};
+use adk_realtime::recovery::{DeliveryCertainty, RecoveryContinuity, RecoveryPolicy};
 use adk_realtime::{RealtimeError, RealtimeModel, RealtimeRunner};
 use base64::Engine;
 use futures::{SinkExt, StreamExt};
@@ -25,8 +25,10 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
 use tokio_tungstenite::accept_async;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
 
 type WsHandler = Arc<
     dyn Fn(
@@ -479,11 +481,14 @@ async fn complete_silently_uses_cancel_under_low_thinking_and_drops_trailing_aud
 async fn close_sends_cancel_while_suspend_detached_preserves_interaction_for_warm_attach() {
     let conn_commands: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
     let cmds_clone = Arc::clone(&conn_commands);
+    let conn1_done = Arc::new(Notify::new());
+    let conn1_done_clone = Arc::clone(&conn1_done);
 
     let server = MockInteractionsServer::start(
         "int-detach-warm",
         Arc::new(move |mut ws, conn_idx| {
             let cmds = Arc::clone(&cmds_clone);
+            let done = Arc::clone(&conn1_done_clone);
             Box::pin(async move {
                 let mut log = Vec::new();
                 if let Some(connect) = read_client_json(&mut ws).await {
@@ -511,11 +516,16 @@ async fn close_sends_cancel_while_suspend_detached_preserves_interaction_for_war
                         break;
                     }
                 }
-                let mut guard = cmds.lock();
-                if guard.len() <= conn_idx {
-                    guard.resize_with(conn_idx + 1, Vec::new);
+                {
+                    let mut guard = cmds.lock();
+                    if guard.len() <= conn_idx {
+                        guard.resize_with(conn_idx + 1, Vec::new);
+                    }
+                    guard[conn_idx] = log;
                 }
-                guard[conn_idx] = log;
+                if conn_idx == 1 {
+                    done.notify_one();
+                }
             })
         }),
     )
@@ -544,7 +554,9 @@ async fn close_sends_cancel_while_suspend_detached_preserves_interaction_for_war
 
     // Active close() must send interaction.cancel.
     s2.close().await.unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::timeout(Duration::from_secs(2), conn1_done.notified())
+        .await
+        .expect("conn1 server task should observe interaction.cancel");
 
     let log = conn_commands.lock().clone();
     assert_eq!(log[0], vec!["interaction.connect", "interaction.disconnect"]);
@@ -555,6 +567,10 @@ async fn close_sends_cancel_while_suspend_detached_preserves_interaction_for_war
 async fn planned_reconnection_detaches_without_cancelling_and_resumes_same_interaction_id() {
     let conn0_saw_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let conn0_saw_cancel_clone = Arc::clone(&conn0_saw_cancel);
+    let conn0_saw_disconnect = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let conn0_saw_disconnect_clone = Arc::clone(&conn0_saw_disconnect);
+    let conn0_disconnected = Arc::new(Notify::new());
+    let conn0_disconnected_clone = Arc::clone(&conn0_disconnected);
     let conn1_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let conn1_id_clone = Arc::clone(&conn1_id);
 
@@ -562,6 +578,8 @@ async fn planned_reconnection_detaches_without_cancelling_and_resumes_same_inter
         "int-planned-rot",
         Arc::new(move |mut ws, conn_idx| {
             let saw_cancel = Arc::clone(&conn0_saw_cancel_clone);
+            let saw_disconnect = Arc::clone(&conn0_saw_disconnect_clone);
+            let disconnected = Arc::clone(&conn0_disconnected_clone);
             let c1_id = Arc::clone(&conn1_id_clone);
             Box::pin(async move {
                 let connect = read_client_json(&mut ws).await.unwrap();
@@ -580,6 +598,8 @@ async fn planned_reconnection_detaches_without_cancelling_and_resumes_same_inter
                             saw_cancel.store(true, Ordering::SeqCst);
                         }
                         if frame["event_type"] == "interaction.disconnect" {
+                            saw_disconnect.store(true, Ordering::SeqCst);
+                            disconnected.notify_one();
                             break;
                         }
                     }
@@ -616,9 +636,13 @@ async fn planned_reconnection_detaches_without_cancelling_and_resumes_same_inter
         .await
         .unwrap()
         .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), conn0_disconnected.notified())
+        .await
+        .expect("conn0 must observe interaction.disconnect during planned handoff");
     assert_eq!(*gen_rx.borrow(), 1);
     assert_eq!(runner.active_generation_continuity().await, Some(RecoveryContinuity::Resumed));
     assert_eq!(runner.reconnected_epoch(), 0);
+    assert!(conn0_saw_disconnect.load(Ordering::SeqCst));
     assert!(!conn0_saw_cancel.load(Ordering::SeqCst));
     assert_eq!(conn1_id.lock().as_deref(), Some("int-planned-rot"));
 
@@ -756,12 +780,23 @@ async fn response_meter_handles_cumulative_status_usage_and_incremental_usage_up
         .unwrap();
 
     runner.connect().await.unwrap();
-    let mut usage_events = 0;
-    while usage_events < 3 {
-        if let Some(Ok(ServerEvent::Usage { .. })) = runner.next_event().await {
-            usage_events += 1;
+    let mut usage_events = 0usize;
+    const MAX_EVENTS: usize = 32;
+    for _ in 0..MAX_EVENTS {
+        if usage_events >= 3 {
+            break;
+        }
+        let next = tokio::time::timeout(Duration::from_secs(3), runner.next_event())
+            .await
+            .expect("timed out waiting for metering usage events");
+        match next {
+            Some(Ok(ServerEvent::Usage { .. })) => usage_events += 1,
+            Some(Ok(_)) => {}
+            Some(Err(err)) => panic!("unexpected error while awaiting usage events: {err:?}"),
+            None => panic!("stream ended early after {usage_events}/3 usage events"),
         }
     }
+    assert_eq!(usage_events, 3);
     let key = SpendKey::org("voice").with_vendor("gemini");
     // $1.00 + $0.50 + $0.50 = $2.00 = 2_000_000 micro-USD
     assert_eq!(ledger.spent(&key, SpendPeriod::Day).await.unwrap(), 2_000_000);
@@ -851,11 +886,14 @@ async fn recovery_retries_after_transient_attach_failure_on_same_interaction_id(
 async fn pcm16_8khz_audio_is_upsampled_to_16khz_for_input_stream() {
     let received_audio: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
     let audio_clone = Arc::clone(&received_audio);
+    let audio_received = Arc::new(Notify::new());
+    let audio_received_clone = Arc::clone(&audio_received);
 
     let server = MockInteractionsServer::start(
         "int-upsample-8k",
         Arc::new(move |mut ws, _| {
             let received = Arc::clone(&audio_clone);
+            let notified = Arc::clone(&audio_received_clone);
             Box::pin(async move {
                 let _ = read_client_json(&mut ws).await;
                 send_server_json(&mut ws, json!({ "event_type": "interaction.connected" })).await;
@@ -866,6 +904,7 @@ async fn pcm16_8khz_audio_is_upsampled_to_16khz_for_input_stream() {
                         .decode(frame["data"].as_str().unwrap())
                         .unwrap();
                     *received.lock() = Some(decoded);
+                    notified.notify_one();
                 }
                 let _ = read_client_json(&mut ws).await;
             })
@@ -886,7 +925,9 @@ async fn pcm16_8khz_audio_is_upsampled_to_16khz_for_input_stream() {
     // Two 8 kHz samples [0x01, 0x02] and [0x03, 0x04] upsample to four 16 kHz samples.
     let pcm_8k = vec![0x01, 0x02, 0x03, 0x04];
     session.send_audio(&AudioChunk::new(pcm_8k, pcm16_8khz)).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    tokio::time::timeout(Duration::from_secs(2), audio_received.notified())
+        .await
+        .expect("server should receive upsampled audio frame");
     assert_eq!(
         received_audio.lock().as_deref(),
         Some(&[0x01, 0x02, 0x01, 0x02, 0x03, 0x04, 0x03, 0x04][..])
@@ -985,9 +1026,397 @@ async fn server_initiated_interaction_completed_terminates_cleanly_without_recon
     }
     assert!(saw_audio_done, "expected AudioDone before server-initiated completion");
     assert!(saw_final_usage, "final usage from server-initiated interaction.completed must arrive");
+    assert!(
+        runner.next_event().await.is_none(),
+        "subsequent next_event() after server-initiated completion must stay clean None"
+    );
     assert_eq!(
         server.ws_connections.load(Ordering::SeqCst),
         1,
         "server-initiated completion must not trigger spurious reconnects"
+    );
+}
+
+#[tokio::test]
+async fn planned_rotation_break_before_make_rejects_writes_and_retries_transient_attach() {
+    let conn1_entered = Arc::new(Notify::new());
+    let conn1_entered_clone = Arc::clone(&conn1_entered);
+    let release_conn1 = Arc::new(Notify::new());
+    let release_conn1_clone = Arc::clone(&release_conn1);
+
+    let server = MockInteractionsServer::start(
+        "int-bbm-retry",
+        Arc::new(move |mut ws, conn_idx| {
+            let c1_entered = Arc::clone(&conn1_entered_clone);
+            let c1_release = Arc::clone(&release_conn1_clone);
+            Box::pin(async move {
+                let _ = read_client_json(&mut ws).await;
+                match conn_idx {
+                    0 => {
+                        send_server_json(&mut ws, json!({ "event_type": "interaction.connected" }))
+                            .await;
+                        send_server_json(
+                            &mut ws,
+                            json!({ "event_type": "interaction.requires_reconnection", "time_left": "30s" }),
+                        )
+                        .await;
+                        while let Some(frame) = read_client_json(&mut ws).await {
+                            if frame["event_type"] == "interaction.disconnect" {
+                                break;
+                            }
+                        }
+                    }
+                    1 => {
+                        // Hold inside break-before-make recovery window so the test can assert
+                        // writes fail closed with NotAttempted, then drop transiently so Attempt 2
+                        // recovers cleanly on the same interaction_id.
+                        c1_entered.notify_one();
+                        c1_release.notified().await;
+                        drop(ws);
+                    }
+                    _ => {
+                        send_server_json(&mut ws, json!({ "event_type": "interaction.connected" }))
+                            .await;
+                        send_server_json(
+                            &mut ws,
+                            json!({
+                                "event_type": "output.audio.append",
+                                "data": base64::engine::general_purpose::STANDARD.encode([3u8; 32])
+                            }),
+                        )
+                        .await;
+                        let _ = read_client_json(&mut ws).await;
+                    }
+                }
+            })
+        }),
+    )
+    .await;
+
+    let model =
+        Arc::new(GeminiInteractionsModel::with_default_model(server.backend())) as BoxedModel;
+    let runner = RealtimeRunner::builder()
+        .model(model)
+        .recovery_policy(
+            RecoveryPolicy::default()
+                .with_max_attempts(std::num::NonZeroU32::new(3).unwrap())
+                .with_initial_delay(Duration::from_millis(10))
+                .with_deadline(Duration::from_secs(5)),
+        )
+        .build()
+        .unwrap();
+    runner.connect().await.unwrap();
+    let mut gen_rx = runner.subscribe_generation();
+    assert!(matches!(runner.next_event().await, Some(Ok(ServerEvent::SessionCreated { .. }))));
+    assert!(matches!(runner.next_event().await, Some(Ok(ServerEvent::PlannedRotation { .. }))));
+
+    tokio::time::timeout(Duration::from_secs(2), conn1_entered.notified())
+        .await
+        .expect("break-before-make recovery should start conn1");
+
+    // During break-before-make handoff, the old generation is already failed so writes must
+    // fail closed as NotAttempted instead of writing onto the detached socket.
+    let write_err = runner
+        .send_audio_chunk(&AudioChunk::new(vec![0u8; 640], AudioFormat::pcm16_16khz()))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        write_err.delivery_certainty(),
+        Some(DeliveryCertainty::NotAttempted),
+        "expected NotAttempted during break-before-make recovery, got {write_err:?}"
+    );
+
+    release_conn1.notify_one();
+    tokio::time::timeout(Duration::from_secs(3), gen_rx.wait_for(|&g| g == 1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(runner.active_generation_continuity().await, Some(RecoveryContinuity::Resumed));
+    assert_eq!(server.ws_connections.load(Ordering::SeqCst), 3);
+    assert!(matches!(runner.next_event().await, Some(Ok(ServerEvent::ResponseCreated { .. }))));
+    assert!(matches!(runner.next_event().await, Some(Ok(ServerEvent::AudioDelta { .. }))));
+    runner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_next_event_and_complete_silently_ends_cleanly_without_exhausted() {
+    let reader_entered = Arc::new(Notify::new());
+    let server = MockInteractionsServer::start(
+        "int-concurrent-complete",
+        Arc::new(move |mut ws, _| {
+            Box::pin(async move {
+                let _ = read_client_json(&mut ws).await;
+                send_server_json(&mut ws, json!({ "event_type": "interaction.connected" })).await;
+                if let Some(frame) = read_client_json(&mut ws).await
+                    && frame["event_type"] == "interaction.complete"
+                {
+                    send_server_json(
+                        &mut ws,
+                        json!({
+                            "event_type": "interaction.completed",
+                            "usage": {
+                                "total_input_tokens": 300,
+                                "total_output_tokens": 40,
+                                "total_tokens": 340
+                            }
+                        }),
+                    )
+                    .await;
+                    let _ = ws.close(None).await;
+                }
+            })
+        }),
+    )
+    .await;
+
+    let model =
+        Arc::new(GeminiInteractionsModel::with_default_model(server.backend())) as BoxedModel;
+    let runner = Arc::new(
+        RealtimeRunner::builder()
+            .model(model)
+            .recovery_policy(
+                RecoveryPolicy::default()
+                    .with_max_attempts(std::num::NonZeroU32::new(3).unwrap())
+                    .with_deadline(Duration::from_secs(3)),
+            )
+            .build()
+            .unwrap(),
+    );
+    runner.connect().await.unwrap();
+    assert!(matches!(runner.next_event().await, Some(Ok(ServerEvent::SessionCreated { .. }))));
+
+    let reader_runner = Arc::clone(&runner);
+    let reader_ready = Arc::clone(&reader_entered);
+    let reader = tokio::spawn(async move {
+        reader_ready.notify_one();
+        let mut saw_usage = false;
+        while let Some(ev) = reader_runner.next_event().await {
+            if let ServerEvent::Usage { usage, .. } =
+                ev.expect("concurrent complete_silently must not surface UnexpectedEof/Exhausted")
+            {
+                assert_eq!(usage.total_token_count, Some(340));
+                saw_usage = true;
+            }
+        }
+        saw_usage
+    });
+
+    reader_entered.notified().await;
+    tokio::task::yield_now().await;
+
+    let completed = tokio::time::timeout(Duration::from_secs(3), runner.complete_silently())
+        .await
+        .expect("complete_silently must not deadlock on reader lock")
+        .unwrap();
+    assert!(completed);
+
+    let saw_usage_in_reader = tokio::time::timeout(Duration::from_secs(2), reader)
+        .await
+        .expect("reader must exit promptly after complete_silently")
+        .unwrap();
+    let mut saw_usage = saw_usage_in_reader;
+    while let Some(ev) = runner.next_event().await {
+        if let ServerEvent::Usage { usage, .. } = ev.unwrap() {
+            assert_eq!(usage.total_token_count, Some(340));
+            saw_usage = true;
+        }
+    }
+    assert!(saw_usage, "final usage from interaction.completed must be delivered");
+    assert_eq!(server.ws_connections.load(Ordering::SeqCst), 1);
+
+    // Subsequent graceful-end calls on an already-ended runner return NotAttempted.
+    let err = runner.suspend_detached().await.unwrap_err();
+    assert_eq!(
+        err.delivery_certainty(),
+        Some(DeliveryCertainty::NotAttempted),
+        "expected WriteFailed(NotAttempted) after runner ended, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn explicit_stream_id_audio_stop_clears_active_stream_and_allows_stage2_update() {
+    let saw_update = Arc::new(Notify::new());
+    let saw_update_clone = Arc::clone(&saw_update);
+    let server = MockInteractionsServer::start(
+        "int-explicit-stop",
+        Arc::new(move |mut ws, _| {
+            let updated = Arc::clone(&saw_update_clone);
+            Box::pin(async move {
+                let _ = read_client_json(&mut ws).await;
+                send_server_json(&mut ws, json!({ "event_type": "interaction.connected" })).await;
+                send_server_json(
+                    &mut ws,
+                    json!({ "event_type": "output.audio.start", "stream_id": "s-stage1" }),
+                )
+                .await;
+                send_server_json(
+                    &mut ws,
+                    json!({
+                        "event_type": "function_call",
+                        "call_id": "c-submit",
+                        "name": "submit_conversational_result",
+                        "arguments": { "ok": true }
+                    }),
+                )
+                .await;
+                // Explicit matching stream_id on output.audio.stop must clear active_audio_stream_id
+                // so the session becomes turn-quiescent for Stage 2 interaction.update.
+                send_server_json(
+                    &mut ws,
+                    json!({ "event_type": "output.audio.stop", "stream_id": "s-stage1" }),
+                )
+                .await;
+                while let Some(frame) = read_client_json(&mut ws).await {
+                    if frame["event_type"] == "interaction.update" {
+                        updated.notify_one();
+                    }
+                    if frame["event_type"] == "interaction.cancel" {
+                        break;
+                    }
+                }
+            })
+        }),
+    )
+    .await;
+
+    let model =
+        Arc::new(GeminiInteractionsModel::with_default_model(server.backend())) as BoxedModel;
+    let runner = RealtimeRunner::builder().model(model).build().unwrap();
+    runner.connect().await.unwrap();
+
+    let mut saw_audio_done = false;
+    for _ in 0..8 {
+        if let Some(Ok(ServerEvent::AudioDone { item_id, .. })) = runner.next_event().await {
+            assert_eq!(item_id, "s-stage1");
+            saw_audio_done = true;
+            break;
+        }
+    }
+    assert!(saw_audio_done);
+
+    runner
+        .update_session(SessionUpdateConfig(
+            RealtimeConfig::default().with_instruction("Stage 2 persona"),
+        ))
+        .await
+        .expect("explicit stream_id output.audio.stop must make session quiescent for Stage 2");
+    tokio::time::timeout(Duration::from_secs(2), saw_update.notified())
+        .await
+        .expect("server must receive Stage 2 interaction.update");
+    runner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn close_unblocks_stalled_reader_on_silent_peer() {
+    let keep_open = Arc::new(Notify::new());
+    let keep_open_clone = Arc::clone(&keep_open);
+    let server = MockInteractionsServer::start(
+        "int-stalled-reader",
+        Arc::new(move |mut ws, _| {
+            let hold = Arc::clone(&keep_open_clone);
+            Box::pin(async move {
+                let _ = read_client_json(&mut ws).await;
+                send_server_json(&mut ws, json!({ "event_type": "interaction.connected" })).await;
+                // Deliberately hold socket open without ever replying or sending Close.
+                hold.notified().await;
+            })
+        }),
+    )
+    .await;
+
+    let model = GeminiInteractionsModel::with_default_model(server.backend());
+    let session = Arc::new(model.connect(RealtimeConfig::default()).await.unwrap());
+    assert!(matches!(session.next_event().await, Some(Ok(ServerEvent::SessionCreated { .. }))));
+
+    let reader_session = Arc::clone(&session);
+    let reader = tokio::spawn(async move { reader_session.next_event().await });
+    tokio::task::yield_now().await;
+
+    session.close().await.unwrap();
+    let res = tokio::time::timeout(Duration::from_secs(2), reader)
+        .await
+        .expect("close() must cancel stalled next_event() reader promptly")
+        .unwrap();
+    assert!(res.is_none(), "expected None after close(), got {res:?}");
+    keep_open.notify_one();
+}
+
+#[tokio::test]
+async fn complete_silently_and_suspend_detached_fail_closed_when_transport_dropped() {
+    let server = MockInteractionsServer::start(
+        "int-dropped-tx",
+        Arc::new(move |mut ws, _| {
+            Box::pin(async move {
+                let _ = read_client_json(&mut ws).await;
+                send_server_json(&mut ws, json!({ "event_type": "interaction.connected" })).await;
+                let _ = ws.close(None).await;
+            })
+        }),
+    )
+    .await;
+
+    let model = GeminiInteractionsModel::with_default_model(server.backend());
+
+    let s1 = model.connect(RealtimeConfig::default()).await.unwrap();
+    assert!(matches!(s1.next_event().await, Some(Ok(ServerEvent::SessionCreated { .. }))));
+    // Wait until server close propagates and marks session disconnected.
+    let _ = s1.next_event().await;
+    assert!(
+        s1.complete_silently().await.is_err(),
+        "complete_silently must return Err when transport is closed"
+    );
+
+    let s2 = model.connect(RealtimeConfig::default()).await.unwrap();
+    assert!(matches!(s2.next_event().await, Some(Ok(ServerEvent::SessionCreated { .. }))));
+    let _ = s2.next_event().await;
+    assert!(
+        s2.suspend_detached().await.is_err(),
+        "suspend_detached must return Err when transport is closed"
+    );
+}
+
+#[tokio::test]
+async fn active_session_close_frame_with_expired_reason_surfaces_interaction_expired() {
+    let server = MockInteractionsServer::start(
+        "int-active-close-expired",
+        Arc::new(move |mut ws, _| {
+            Box::pin(async move {
+                let _ = read_client_json(&mut ws).await;
+                send_server_json(&mut ws, json!({ "event_type": "interaction.connected" })).await;
+                let _ = ws
+                    .send(Message::Close(Some(CloseFrame {
+                        code: CloseCode::Policy,
+                        reason: "Interaction has expired".into(),
+                    })))
+                    .await;
+            })
+        }),
+    )
+    .await;
+
+    let model =
+        Arc::new(GeminiInteractionsModel::with_default_model(server.backend())) as BoxedModel;
+    let runner = RealtimeRunner::builder()
+        .model(model)
+        .recovery_policy(
+            RecoveryPolicy::default()
+                .with_max_attempts(std::num::NonZeroU32::new(3).unwrap())
+                .with_deadline(Duration::from_secs(3)),
+        )
+        .build()
+        .unwrap();
+    runner.connect().await.unwrap();
+    assert!(matches!(runner.next_event().await, Some(Ok(ServerEvent::SessionCreated { .. }))));
+    let ev = tokio::time::timeout(Duration::from_secs(3), runner.next_event())
+        .await
+        .expect("expired active Close frame must fail fast without looping reconnects");
+    assert!(
+        matches!(ev, Some(Err(RealtimeError::InteractionExpired))),
+        "expected InteractionExpired from active Close frame, got {ev:?}"
+    );
+    assert_eq!(
+        server.ws_connections.load(Ordering::SeqCst),
+        1,
+        "expired active Close frame must fail fast without doomed reconnects"
     );
 }

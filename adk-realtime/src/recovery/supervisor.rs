@@ -60,6 +60,13 @@ pub(crate) struct SessionGeneration {
     /// Set once the caller explicitly completed or detached this generation so
     /// draining queued events through EOF terminates cleanly without recovery.
     graceful_end: Arc<AtomicBool>,
+    /// Set while a caller-initiated `complete_silently()` or `suspend_detached()`
+    /// is awaiting provider I/O. Blocks concurrent writes without closing the
+    /// monotonic `WriteGate` (so a failed or unsupported attempt rolls back cleanly)
+    /// and lets readers observing EOF wait for the graceful-end verdict instead
+    /// of racing into `report_read_failure(UnexpectedEof)`.
+    graceful_end_pending: Arc<AtomicBool>,
+    graceful_end_notify: Arc<tokio::sync::Notify>,
 }
 
 impl SessionGeneration {
@@ -80,6 +87,8 @@ impl SessionGeneration {
             continuity,
             reconnected_epoch,
             graceful_end: Arc::new(AtomicBool::new(false)),
+            graceful_end_pending: Arc::new(AtomicBool::new(false)),
+            graceful_end_notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -88,15 +97,39 @@ impl SessionGeneration {
     }
 
     pub fn is_writable(&self) -> bool {
-        self.write_gate.is_open()
+        self.write_gate.is_open() && !self.graceful_end_pending.load(Ordering::Acquire)
     }
 
-    pub fn mark_graceful_end(&self) {
+    pub fn begin_graceful_end_pending(&self) -> bool {
+        self.graceful_end_pending
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    pub fn clear_graceful_end_pending(&self) {
+        self.graceful_end_pending.store(false, Ordering::Release);
+        self.graceful_end_notify.notify_waiters();
+    }
+
+    pub fn commit_graceful_end(&self) {
+        self.write_gate.close();
         self.graceful_end.store(true, Ordering::Release);
+        self.graceful_end_pending.store(false, Ordering::Release);
+        self.graceful_end_notify.notify_waiters();
     }
 
     pub fn is_graceful_end(&self) -> bool {
         self.graceful_end.load(Ordering::Acquire)
+    }
+
+    pub async fn wait_graceful_end_pending(&self) {
+        loop {
+            let notified = self.graceful_end_notify.notified();
+            if !self.graceful_end_pending.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        }
     }
 }
 
@@ -1006,15 +1039,37 @@ impl RecoverySupervisor {
 
                         let txn_id = *next_txn_id;
                         *next_txn_id += 1;
-                        let phase = ReplacementPhase::Planned { cause: cause.clone(), deadline };
-                        let txn = Arc::new(ReplacementTxn::new(txn_id, active.id + 1, phase));
-                        let rx = txn.outcome_rx.clone();
                         let active_arc = Arc::clone(active);
-                        *planned = Some(Arc::clone(&txn));
-
-                        self.spawn_replacement_worker(active_arc, Arc::clone(&txn));
-
-                        (txn, rx)
+                        let break_before_make = active_arc
+                            .session
+                            .recovery()
+                            .is_some_and(|r| r.requires_detach_before_attach());
+                        if break_before_make {
+                            // Single-client stateful transport: close writes before detaching
+                            // so concurrent writes fail closed as `NotAttempted` and transient
+                            // attach or stale-revision retries stay inside `Recovering`.
+                            active_arc.fail();
+                            let phase =
+                                ReplacementPhase::Recovering { cause: cause.clone(), deadline };
+                            let txn =
+                                Arc::new(ReplacementTxn::new(txn_id, active_arc.id + 1, phase));
+                            let rx = txn.outcome_rx.clone();
+                            *state = ManagedState::Recovering {
+                                failed: Arc::clone(&active_arc),
+                                txn: Arc::clone(&txn),
+                            };
+                            self.spawn_replacement_worker(active_arc, Arc::clone(&txn));
+                            (txn, rx)
+                        } else {
+                            let phase =
+                                ReplacementPhase::Planned { cause: cause.clone(), deadline };
+                            let txn =
+                                Arc::new(ReplacementTxn::new(txn_id, active_arc.id + 1, phase));
+                            let rx = txn.outcome_rx.clone();
+                            *planned = Some(Arc::clone(&txn));
+                            self.spawn_replacement_worker(active_arc, Arc::clone(&txn));
+                            (txn, rx)
+                        }
                     }
                 }
             }
@@ -1803,23 +1858,85 @@ impl RecoverySupervisor {
     /// Complete the active stateful session silently while leaving buffered
     /// final usage events drainable via `next_event()`.
     pub(crate) async fn complete_silently(&self) -> Result<bool> {
-        let active = self.admit_write().await?;
-        let completed = active.session.complete_silently().await?;
-        if completed {
-            self.mark_generation_gracefully_ended(active.id).await;
-        }
-        Ok(completed)
+        self.execute_graceful_end(|session| async move { session.complete_silently().await }).await
     }
 
     /// Detach the active transport without terminating server-side state,
     /// leaving buffered events drainable via `next_event()`.
     pub(crate) async fn suspend_detached(&self) -> Result<bool> {
-        let active = self.admit_write().await?;
-        let detached = active.session.suspend_detached().await?;
-        if detached {
-            self.mark_generation_gracefully_ended(active.id).await;
+        self.execute_graceful_end(|session| async move { session.suspend_detached().await }).await
+    }
+
+    async fn execute_graceful_end<F, Fut>(&self, op: F) -> Result<bool>
+    where
+        F: FnOnce(Arc<dyn RealtimeSession>) -> Fut,
+        Fut: std::future::Future<Output = Result<bool>>,
+    {
+        struct PendingGracefulEndGuard {
+            generation: Option<Arc<SessionGeneration>>,
         }
-        Ok(detached)
+        impl Drop for PendingGracefulEndGuard {
+            fn drop(&mut self) {
+                if let Some(generation) = self.generation.take() {
+                    generation.clear_graceful_end_pending();
+                }
+            }
+        }
+
+        let active_arc = {
+            let mut core = self.core.write().await;
+            match &mut core.state {
+                ManagedState::Uninitialized | ManagedState::Recovering { .. } => {
+                    return Err(RealtimeError::write_failed(
+                        Arc::new(RealtimeError::NotConnected),
+                        crate::recovery::DeliveryCertainty::NotAttempted,
+                    ));
+                }
+                ManagedState::Terminal { reason, .. } => {
+                    let cause = match reason {
+                        TerminalReason::ExplicitClose => RealtimeError::SessionClosed,
+                        TerminalReason::Exhausted => RealtimeError::provider("session exhausted"),
+                    };
+                    return Err(RealtimeError::write_failed(
+                        Arc::new(cause),
+                        crate::recovery::DeliveryCertainty::NotAttempted,
+                    ));
+                }
+                ManagedState::Serving { active, planned } => {
+                    if !active.is_writable() || !active.begin_graceful_end_pending() {
+                        return Err(RealtimeError::write_failed(
+                            Arc::new(RealtimeError::NotConnected),
+                            crate::recovery::DeliveryCertainty::NotAttempted,
+                        ));
+                    }
+                    if let Some(p) = planned.take() {
+                        p.cancel_token.cancel();
+                    }
+                    Arc::clone(active)
+                }
+            }
+        };
+
+        let mut rollback_guard =
+            PendingGracefulEndGuard { generation: Some(Arc::clone(&active_arc)) };
+        match op(Arc::clone(&active_arc.session)).await {
+            Ok(true) => {
+                rollback_guard.generation = None;
+                self.mark_generation_gracefully_ended(active_arc.id).await;
+                Ok(true)
+            }
+            Ok(false) => {
+                drop(rollback_guard);
+                Ok(false)
+            }
+            Err(err) => {
+                drop(rollback_guard);
+                Err(RealtimeError::write_failed(
+                    Arc::new(err),
+                    crate::recovery::DeliveryCertainty::Indeterminate,
+                ))
+            }
+        }
     }
 
     async fn mark_generation_gracefully_ended(&self, gen_id: u64) {
@@ -1827,8 +1944,7 @@ impl RecoverySupervisor {
         if let ManagedState::Serving { active, planned } = &mut core.state
             && active.id == gen_id
         {
-            active.fail();
-            active.mark_graceful_end();
+            active.commit_graceful_end();
             if let Some(p) = planned.take() {
                 p.cancel_token.cancel();
             }
@@ -1841,8 +1957,9 @@ impl RecoverySupervisor {
         let mut core = self.core.write().await;
         if let ManagedState::Serving { active, planned } = &mut core.state
             && active.id == gen_id
-            && active.is_graceful_end()
+            && (active.is_graceful_end() || active.session.is_gracefully_ended())
         {
+            active.commit_graceful_end();
             if let Some(p) = planned.take() {
                 p.cancel_token.cancel();
             }

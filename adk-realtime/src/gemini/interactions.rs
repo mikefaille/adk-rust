@@ -238,6 +238,12 @@ impl GeminiInteractionsModel {
     /// after [`RealtimeSession::suspend_detached`]) without creating a new
     /// interaction.
     ///
+    /// `interaction.connect` does not push an `interaction.update` frame on
+    /// attach (mid-response warm re-attach must remain quiescent), so `config`
+    /// must match the interaction's currently active server-side configuration;
+    /// it is stored locally as the diff baseline for subsequent
+    /// [`RealtimeSession::mutate_context`] calls.
+    ///
     /// # Errors
     ///
     /// Returns [`RealtimeError::InteractionExpired`] if the server reports the
@@ -353,8 +359,10 @@ pub struct GeminiInteractionsSession {
     connected_ack_seen: Arc<AtomicBool>,
     expired: Arc<AtomicBool>,
     close_disposition: Arc<AtomicU8>,
+    server_ended_cleanly: Arc<AtomicBool>,
     cancel_token: Arc<Mutex<CancellationToken>>,
-    outbound_tx: Arc<Mutex<mpsc::Sender<Message>>>,
+    reader_cancel: CancellationToken,
+    outbound_tx: mpsc::Sender<Message>,
     writer_task: Arc<Mutex<Option<JoinHandle<()>>>>,
     receiver: Arc<Mutex<WsSource>>,
     event_queue: Arc<ParkingMutex<VecDeque<ServerEvent>>>,
@@ -404,6 +412,11 @@ impl GeminiInteractionsSession {
     }
 
     /// Attach a WebSocket transport to an existing live interaction ID.
+    ///
+    /// `interaction.connect` does not emit `interaction.update` during attach
+    /// (preserving warm mid-response re-attachment quiescence), so `config`
+    /// must reflect the interaction's active server-side configuration used as
+    /// the diff baseline for future [`RealtimeSession::mutate_context`] calls.
     ///
     /// # Errors
     ///
@@ -568,8 +581,10 @@ impl GeminiInteractionsSession {
             connected_ack_seen: Arc::new(AtomicBool::new(true)),
             expired: Arc::new(AtomicBool::new(false)),
             close_disposition: Arc::new(AtomicU8::new(DISPOSITION_ACTIVE)),
+            server_ended_cleanly: Arc::new(AtomicBool::new(false)),
             cancel_token: Arc::new(Mutex::new(cancel_token)),
-            outbound_tx: Arc::new(Mutex::new(outbound_tx)),
+            reader_cancel: CancellationToken::new(),
+            outbound_tx,
             writer_task: Arc::new(Mutex::new(Some(writer_task))),
             receiver: Arc::new(Mutex::new(source)),
             event_queue: Arc::new(ParkingMutex::new(VecDeque::new())),
@@ -626,7 +641,9 @@ impl GeminiInteractionsSession {
             return false;
         }
         let state = self.stream_state.lock();
-        state.active_audio_stream_id.is_none() && !state.model_turn_active
+        state.active_audio_stream_id.is_none()
+            && !state.model_turn_active
+            && !state.has_open_user_transcript()
     }
 
     async fn send_json(&self, payload: &Value) -> Result<()> {
@@ -637,49 +654,71 @@ impl GeminiInteractionsSession {
             return Err(RealtimeError::NotConnected);
         }
         let text = serde_json::to_string(payload)?;
-        let tx = self.outbound_tx.lock().await;
-        tx.send(Message::Text(text.into()))
+        self.outbound_tx
+            .send(Message::Text(text.into()))
             .await
             .map_err(|_| RealtimeError::connection("outbound WebSocket writer channel closed"))
+    }
+
+    async fn send_control_frame(&self, event_type: &str) -> Result<()> {
+        if !self.connected.load(Ordering::Acquire) {
+            return Err(RealtimeError::NotConnected);
+        }
+        let payload = json!({ "event_type": event_type });
+        let text = serde_json::to_string(&payload)?;
+        match tokio::time::timeout(
+            WRITER_ENQUEUE_TIMEOUT,
+            self.outbound_tx.send(Message::Text(text.into())),
+        )
+        .await
+        {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err(RealtimeError::connection(format!(
+                "outbound WebSocket writer channel closed before sending {event_type}"
+            ))),
+            Err(_) => Err(RealtimeError::Timeout(format!(
+                "timed out enqueueing {event_type} control frame"
+            ))),
+        }
     }
 
     async fn send_control_best_effort(&self, event_type: &str) {
         let payload = json!({ "event_type": event_type });
         if let Ok(text) = serde_json::to_string(&payload) {
-            let _ = tokio::time::timeout(WRITER_ENQUEUE_TIMEOUT, async {
-                self.outbound_tx.lock().await.send(Message::Text(text.into())).await
-            })
+            let _ = tokio::time::timeout(
+                WRITER_ENQUEUE_TIMEOUT,
+                self.outbound_tx.send(Message::Text(text.into())),
+            )
             .await;
         }
     }
 
     async fn shutdown_writer(&self) {
         self.connected.store(false, Ordering::SeqCst);
-        let enqueued_close = tokio::time::timeout(WRITER_ENQUEUE_TIMEOUT, async {
-            self.outbound_tx.lock().await.send(Message::Close(None)).await
-        })
-        .await
-        .is_ok_and(|res| res.is_ok());
+        let enqueued_close = self.outbound_tx.try_send(Message::Close(None)).is_ok();
 
         // Let the writer task flush any queued control frame (`interaction.disconnect` /
         // `interaction.cancel`) followed by `Message::Close` before cancelling its select!.
         let mut writer_task = self.writer_task.lock().await;
         if let Some(mut handle) = writer_task.take() {
-            if enqueued_close
-                && tokio::time::timeout(WRITER_JOIN_TIMEOUT, &mut handle).await.is_ok()
+            if !(enqueued_close
+                && tokio::time::timeout(WRITER_JOIN_TIMEOUT, &mut handle).await.is_ok())
             {
-                return;
-            }
-            self.cancel_token.lock().await.cancel();
-            if tokio::time::timeout(WRITER_ENQUEUE_TIMEOUT, &mut handle).await.is_err() {
-                tracing::warn!(
-                    "Gemini Live Interactions writer task stalled during shutdown; aborting"
-                );
-                handle.abort();
+                self.cancel_token.lock().await.cancel();
+                if tokio::time::timeout(WRITER_ENQUEUE_TIMEOUT, &mut handle).await.is_err() {
+                    tracing::warn!(
+                        "Gemini Live Interactions writer task stalled during shutdown; aborting"
+                    );
+                    handle.abort();
+                }
             }
         } else {
             self.cancel_token.lock().await.cancel();
         }
+        // Unconditionally wake any blocked `receive_raw()` reader: `SplitSink` and
+        // `SplitStream` share the socket via `BiLock`, so dropping the writer alone
+        // cannot wake a reader stalled on an unresponsive peer.
+        self.reader_cancel.cancel();
     }
 
     /// Detach the current transport cleanly before handing the same
@@ -749,7 +788,15 @@ impl GeminiInteractionsSession {
 
         let mut rx = self.receiver.lock().await;
         loop {
-            match rx.next().await {
+            let next_msg = tokio::select! {
+                biased;
+                () = self.reader_cancel.cancelled() => {
+                    self.connected.store(false, Ordering::SeqCst);
+                    return None;
+                }
+                msg = rx.next() => msg,
+            };
+            match next_msg {
                 Some(Ok(Message::Text(text))) => match self.translate_raw(&text) {
                     Ok(events) => {
                         let mut iter = events.into_iter();
@@ -792,9 +839,10 @@ impl GeminiInteractionsSession {
                     }
                 },
                 Some(Ok(Message::Ping(payload))) => {
-                    let _ = tokio::time::timeout(WRITER_ENQUEUE_TIMEOUT, async {
-                        self.outbound_tx.lock().await.send(Message::Pong(payload)).await
-                    })
+                    let _ = tokio::time::timeout(
+                        WRITER_ENQUEUE_TIMEOUT,
+                        self.outbound_tx.send(Message::Pong(payload)),
+                    )
                     .await;
                 }
                 Some(Ok(Message::Pong(_))) => {}
@@ -804,12 +852,18 @@ impl GeminiInteractionsSession {
                         .as_ref()
                         .map(|frame| frame.reason.to_string())
                         .unwrap_or_default();
+                    let expired = is_expired_message(&reason);
                     tracing::info!(
                         close_code = code.unwrap_or_default(),
+                        expired,
                         "Gemini Live Interactions WebSocket closed by server"
                     );
                     *self.last_disconnect.lock() = Some(DisconnectReason { code, reason });
                     self.connected.store(false, Ordering::SeqCst);
+                    if expired {
+                        self.expired.store(true, Ordering::Release);
+                        return Some(Err(RealtimeError::InteractionExpired));
+                    }
                     return None;
                 }
                 Some(Ok(_)) => {}
@@ -916,12 +970,15 @@ impl GeminiInteractionsSession {
                     if pending_tool {
                         state.model_turn_active = false;
                     }
-                    value
-                        .get("stream_id")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                        .or_else(|| state.active_audio_stream_id.take())
-                        .unwrap_or_default()
+                    match value.get("stream_id").and_then(Value::as_str) {
+                        Some(explicit) => {
+                            if state.active_audio_stream_id.as_deref() == Some(explicit) {
+                                state.active_audio_stream_id = None;
+                            }
+                            explicit.to_owned()
+                        }
+                        None => state.active_audio_stream_id.take().unwrap_or_default(),
+                    }
                 };
                 Ok(vec![ServerEvent::AudioDone {
                     event_id: uuid::Uuid::new_v4().to_string(),
@@ -1126,9 +1183,11 @@ impl GeminiInteractionsSession {
                         });
                     }
                     "idle" => {
-                        self.speech_active.store(false, Ordering::SeqCst);
                         let close_turn = {
                             let mut state = self.stream_state.lock();
+                            if !state.has_open_user_transcript() {
+                                self.speech_active.store(false, Ordering::SeqCst);
+                            }
                             let had_output = state.response_open || state.emitted_output_in_turn;
                             state.response_open = false;
                             state.emitted_output_in_turn = false;
@@ -1232,6 +1291,7 @@ impl GeminiInteractionsSession {
                         usage,
                     });
                 }
+                self.server_ended_cleanly.store(true, Ordering::Release);
                 self.terminal_clean.store(true, Ordering::Release);
                 if events.is_empty() {
                     self.connected.store(false, Ordering::SeqCst);
@@ -1312,6 +1372,10 @@ impl RealtimeRecovery for GeminiInteractionsSession {
             other if other.is_connection_reset() => RecoveryDisposition::Recoverable,
             _ => RecoveryDisposition::Fatal,
         }
+    }
+
+    fn requires_detach_before_attach(&self) -> bool {
+        true
     }
 
     async fn recover(&self, context: RecoveryContext<'_>) -> Result<RecoveredSession> {
@@ -1406,7 +1470,7 @@ impl RealtimeSession for GeminiInteractionsSession {
                 // `audio_config.input_stream` is pinned to `audio/pcm;rate=16000`, so
                 // upsample 8 kHz mono PCM16 to 16 kHz by duplicating each 16-bit sample.
                 let mut pcm16_16k = Vec::with_capacity(audio.data.len() * 2);
-                for sample in audio.data.chunks_exact(2) {
+                for sample in audio.data.as_chunks::<2>().0 {
                     pcm16_16k.extend_from_slice(sample);
                     pcm16_16k.extend_from_slice(sample);
                 }
@@ -1504,6 +1568,8 @@ impl RealtimeSession for GeminiInteractionsSession {
     async fn interrupt(&self) -> Result<()> {
         if self.vad_manual {
             self.begin_activity().await?;
+        } else {
+            tracing::debug!("interrupt() is a no-op under Live Interactions automatic server VAD");
         }
         Ok(())
     }
@@ -1524,6 +1590,12 @@ impl RealtimeSession for GeminiInteractionsSession {
                 .await
             }
             ClientEvent::ResponseCancel if self.vad_manual => self.interrupt().await,
+            ClientEvent::ResponseCancel => {
+                tracing::warn!(
+                    "ignoring ClientEvent::ResponseCancel under Live Interactions automatic server VAD"
+                );
+                Ok(())
+            }
             ClientEvent::UpdateSession { .. } => {
                 Err(RealtimeError::ProviderError("Internal intent leaked to transport".to_string()))
             }
@@ -1532,7 +1604,6 @@ impl RealtimeSession for GeminiInteractionsSession {
             | ClientEvent::InputAudioBufferClear
             | ClientEvent::ConversationItemCreate { .. }
             | ClientEvent::ResponseCreate { .. }
-            | ClientEvent::ResponseCancel
             | ClientEvent::SessionUpdate { .. } => {
                 tracing::debug!(
                     "ignoring unsupported OpenAI-specific ClientEvent on Live Interactions"
@@ -1578,31 +1649,46 @@ impl RealtimeSession for GeminiInteractionsSession {
         // returns final usage on `interaction.cancelled`.
         let wire_event =
             if self.thinking_active { "interaction.cancel" } else { "interaction.complete" };
-        self.send_control_best_effort(wire_event).await;
+        if let Err(err) = self.send_control_frame(wire_event).await {
+            self.close_disposition.store(DISPOSITION_CANCELLED, Ordering::Release);
+            self.shutdown_writer().await;
+            return Err(err);
+        }
 
         let deadline = Instant::now() + COMPLETE_DRAIN_TIMEOUT;
-        let mut rx = self.receiver.lock().await;
-        loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                break;
-            }
-            match tokio::time::timeout(left, rx.next()).await {
-                Ok(Some(Ok(Message::Text(text)))) => {
-                    if self.handle_complete_drain_frame(&text) {
-                        break;
-                    }
+        let lock_wait = deadline.saturating_duration_since(Instant::now());
+        let Ok(mut rx) = tokio::time::timeout(lock_wait, self.receiver.lock()).await else {
+            self.close_disposition.store(DISPOSITION_CANCELLED, Ordering::Release);
+            self.shutdown_writer().await;
+            return Err(RealtimeError::Timeout(
+                "timed out acquiring receiver lock during complete_silently".to_string(),
+            ));
+        };
+        if !self.terminal_clean.load(Ordering::Acquire) {
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
                 }
-                Ok(Some(Ok(Message::Binary(bytes)))) => {
-                    if let Ok(text) = String::from_utf8(bytes.to_vec())
-                        && self.handle_complete_drain_frame(&text)
-                    {
-                        break;
+                match tokio::time::timeout(left, rx.next()).await {
+                    Ok(Some(Ok(Message::Text(text)))) => {
+                        if self.handle_complete_drain_frame(&text) {
+                            self.server_ended_cleanly.store(true, Ordering::Release);
+                            break;
+                        }
                     }
+                    Ok(Some(Ok(Message::Binary(bytes)))) => {
+                        if let Ok(text) = String::from_utf8(bytes.to_vec())
+                            && self.handle_complete_drain_frame(&text)
+                        {
+                            self.server_ended_cleanly.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
+                    Ok(Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_)))) => {}
+                    Ok(Some(Ok(Message::Close(_))) | Some(Err(_)) | None) | Err(_) => break,
+                    Ok(Some(Ok(_))) => {}
                 }
-                Ok(Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_)))) => {}
-                Ok(Some(Ok(Message::Close(_))) | Some(Err(_)) | None) | Err(_) => break,
-                Ok(Some(Ok(_))) => {}
             }
         }
         drop(rx);
@@ -1626,9 +1712,21 @@ impl RealtimeSession for GeminiInteractionsSession {
             Err(_) => return Ok(false),
         }
 
-        self.send_control_best_effort("interaction.disconnect").await;
+        if let Err(err) = self.send_control_frame("interaction.disconnect").await {
+            self.close_disposition.store(DISPOSITION_CANCELLED, Ordering::Release);
+            self.shutdown_writer().await;
+            return Err(err);
+        }
         self.shutdown_writer().await;
         Ok(true)
+    }
+
+    fn is_gracefully_ended(&self) -> bool {
+        self.server_ended_cleanly.load(Ordering::Acquire)
+            || matches!(
+                self.close_disposition.load(Ordering::Acquire),
+                DISPOSITION_COMPLETED | DISPOSITION_DETACHED
+            )
     }
 
     async fn close(&self) -> Result<()> {
@@ -1970,7 +2068,9 @@ fn interactions_http_client(bypass_proxy: bool) -> Result<&'static reqwest::Clie
     if let Some(client) = slot.get() {
         return Ok(client);
     }
-    let mut builder = reqwest::Client::builder().timeout(HANDSHAKE_TIMEOUT);
+    let mut builder = reqwest::Client::builder()
+        .timeout(HANDSHAKE_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none());
     if bypass_proxy {
         builder = builder.no_proxy();
     }
@@ -2096,7 +2196,8 @@ fn is_expired_message(message: &str) -> bool {
     lower.contains("invalid interaction_id")
         || lower.contains("already ended")
         || lower.contains("cannot be reconnected")
-        || lower.contains("interaction expired")
+        || lower.contains("interaction_expired")
+        || (lower.contains("interaction") && lower.contains("expired"))
         || lower.contains("interaction not found")
 }
 

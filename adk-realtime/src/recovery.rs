@@ -320,6 +320,18 @@ pub trait RealtimeRecovery: Send + Sync {
         RecoveryDisposition::Fatal
     }
 
+    /// Whether a proactive planned replacement must close writes and detach the
+    /// active transport before attaching the replacement session (break-before-make).
+    ///
+    /// Defaults to `false` (make-before-break) for providers that tolerate two
+    /// concurrent transports during handover. Single-client stateful transports
+    /// (such as Gemini Live Interactions) return `true` so concurrent writes
+    /// fail closed as [`DeliveryCertainty::NotAttempted`] during handoff and
+    /// transient attach failures retry cleanly inside `Recovering`.
+    fn requires_detach_before_attach(&self) -> bool {
+        false
+    }
+
     /// Build one ready replacement candidate.
     ///
     /// This method must not publish the candidate or mutate the managed active

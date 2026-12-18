@@ -1365,7 +1365,8 @@ impl RealtimeRunner {
                     if session.is_connected() {
                         return None;
                     }
-                    if gen_item.is_graceful_end() {
+                    gen_item.wait_graceful_end_pending().await;
+                    if gen_item.is_graceful_end() || session.is_gracefully_ended() {
                         self.supervisor.finalize_graceful_end(current_gen_id).await;
                         return None;
                     }
@@ -1540,7 +1541,8 @@ impl RealtimeRunner {
                                 self.event_handler.on_disconnect().await?;
                                 break;
                             }
-                            if gen_item.is_graceful_end() {
+                            gen_item.wait_graceful_end_pending().await;
+                            if gen_item.is_graceful_end() || session.is_gracefully_ended() {
                                 self.supervisor.finalize_graceful_end(current_gen_id).await;
                                 self.event_handler.on_disconnect().await?;
                                 break;
