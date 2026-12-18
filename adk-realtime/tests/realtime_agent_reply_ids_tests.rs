@@ -178,6 +178,7 @@ async fn response_done_after_identical_usage_still_completes_the_turn() {
         response_tokens_details: None,
         cache_tokens_details: None,
         tool_use_prompt_tokens_details: None,
+        cumulative: true,
     };
     let model = ScriptedRealtimeModel::new(vec![
         ScriptedReply::new(vec![

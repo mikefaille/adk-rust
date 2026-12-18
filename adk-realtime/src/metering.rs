@@ -69,6 +69,15 @@ pub struct RealtimeUsage {
     /// Input tokens served from the provider's cache.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_input_tokens: Option<u32>,
+    /// Cached input text tokens, when the provider breaks cached input down by modality.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_text_input_tokens: Option<u32>,
+    /// Cached input audio tokens, when the provider breaks cached input down by modality.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_audio_input_tokens: Option<u32>,
+    /// Cached input image tokens, when the provider breaks cached input down by modality.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_image_input_tokens: Option<u32>,
     /// Output text tokens, when the provider breaks output down by modality.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_text_tokens: Option<u32>,
@@ -111,6 +120,9 @@ impl RealtimeUsage {
             input_text_tokens: count(input.and_then(|d| d.get("text_tokens"))),
             input_audio_tokens: count(input.and_then(|d| d.get("audio_tokens"))),
             cached_input_tokens: count(input.and_then(|d| d.get("cached_tokens"))),
+            cached_text_input_tokens: None,
+            cached_audio_input_tokens: None,
+            cached_image_input_tokens: None,
             output_text_tokens: count(output.and_then(|d| d.get("text_tokens"))),
             output_audio_tokens: count(output.and_then(|d| d.get("audio_tokens"))),
         })
@@ -133,6 +145,7 @@ impl RealtimeUsage {
             })
         };
         let input = usage.get("promptTokensDetails");
+        let cached = usage.get("cacheTokensDetails");
         let output = usage.get("responseTokensDetails");
         let input_tokens = input_tokens.unwrap_or(0);
         let output_tokens = output_tokens.unwrap_or(0);
@@ -143,6 +156,9 @@ impl RealtimeUsage {
             input_text_tokens: modality(input, "TEXT"),
             input_audio_tokens: modality(input, "AUDIO"),
             cached_input_tokens: count(usage.get("cachedContentTokenCount")),
+            cached_text_input_tokens: modality(cached, "TEXT"),
+            cached_audio_input_tokens: modality(cached, "AUDIO"),
+            cached_image_input_tokens: modality(cached, "IMAGE"),
             output_text_tokens: modality(output, "TEXT"),
             output_audio_tokens: modality(output, "AUDIO"),
         })
@@ -183,6 +199,9 @@ impl RealtimeUsage {
             input_text_tokens: modality(usage.prompt_tokens_details.as_ref(), "TEXT"),
             input_audio_tokens: modality(usage.prompt_tokens_details.as_ref(), "AUDIO"),
             cached_input_tokens: usage.cached_content_token_count,
+            cached_text_input_tokens: modality(usage.cache_tokens_details.as_ref(), "TEXT"),
+            cached_audio_input_tokens: modality(usage.cache_tokens_details.as_ref(), "AUDIO"),
+            cached_image_input_tokens: modality(usage.cache_tokens_details.as_ref(), "IMAGE"),
             output_text_tokens: modality(usage.response_tokens_details.as_ref(), "TEXT"),
             output_audio_tokens: modality(usage.response_tokens_details.as_ref(), "AUDIO"),
         })
@@ -217,6 +236,18 @@ impl RealtimeUsage {
                 self.cached_input_tokens,
                 previous.cached_input_tokens,
             ),
+            cached_text_input_tokens: optional_delta(
+                self.cached_text_input_tokens,
+                previous.cached_text_input_tokens,
+            ),
+            cached_audio_input_tokens: optional_delta(
+                self.cached_audio_input_tokens,
+                previous.cached_audio_input_tokens,
+            ),
+            cached_image_input_tokens: optional_delta(
+                self.cached_image_input_tokens,
+                previous.cached_image_input_tokens,
+            ),
             output_text_tokens: optional_delta(
                 self.output_text_tokens,
                 previous.output_text_tokens,
@@ -229,7 +260,7 @@ impl RealtimeUsage {
         (!delta.is_zero()).then_some(delta)
     }
 
-    fn is_zero(&self) -> bool {
+    pub(crate) fn is_zero(&self) -> bool {
         self.input_tokens == 0
             && self.output_tokens == 0
             && self.total_tokens == 0
@@ -237,6 +268,9 @@ impl RealtimeUsage {
                 self.input_text_tokens,
                 self.input_audio_tokens,
                 self.cached_input_tokens,
+                self.cached_text_input_tokens,
+                self.cached_audio_input_tokens,
+                self.cached_image_input_tokens,
                 self.output_text_tokens,
                 self.output_audio_tokens,
             ]
@@ -303,7 +337,21 @@ impl RealtimePricing {
         let cached = usage.cached_input_tokens.unwrap_or(0);
         let (input_text, input_audio) = match (usage.input_text_tokens, usage.input_audio_tokens) {
             (None, None) => (usage.input_tokens.saturating_sub(cached), 0),
-            (text, audio) => (text.unwrap_or(0).saturating_sub(cached), audio.unwrap_or(0)),
+            (text, audio) => {
+                if usage.cached_text_input_tokens.is_some()
+                    || usage.cached_audio_input_tokens.is_some()
+                {
+                    (
+                        text.unwrap_or(0)
+                            .saturating_sub(usage.cached_text_input_tokens.unwrap_or(0)),
+                        audio
+                            .unwrap_or(0)
+                            .saturating_sub(usage.cached_audio_input_tokens.unwrap_or(0)),
+                    )
+                } else {
+                    (text.unwrap_or(0).saturating_sub(cached), audio.unwrap_or(0))
+                }
+            }
         };
         let (output_text, output_audio) =
             match (usage.output_text_tokens, usage.output_audio_tokens) {
@@ -423,7 +471,9 @@ impl ResponseMeter {
     /// [`RealtimeError::SpendRefused`] when a hold had to be opened here and the ledger
     /// refused it: the response already happened, so the caller ends the session.
     pub(crate) async fn end_response(&self, response: &Value) -> Result<Option<UsageMetadata>> {
-        self.settle_usage(RealtimeUsage::from_response(response)).await
+        let is_cumulative =
+            response.get("usageMetadata").is_some() && self.provider.eq_ignore_ascii_case("gemini");
+        self.settle_usage(RealtimeUsage::from_response(response), is_cumulative).await
     }
 
     /// Settles a standalone usage event. Reports with no billable delta do not
@@ -434,18 +484,23 @@ impl ResponseMeter {
     /// [`RealtimeError::SpendRefused`] when a hold had to be opened here and the ledger
     /// refused it: the response already happened, so the caller ends the session.
     pub(crate) async fn end_usage(&self, usage: &EventUsage) -> Result<Option<UsageMetadata>> {
-        let Some(usage) = RealtimeUsage::from_event_usage(usage) else {
+        let Some(parsed) = RealtimeUsage::from_event_usage(usage) else {
             return Ok(None);
         };
-        self.settle_usage(Some(usage)).await
+        let is_cumulative = usage.cumulative && self.provider.eq_ignore_ascii_case("gemini");
+        self.settle_usage(Some(parsed), is_cumulative).await
     }
 
-    async fn settle_usage(&self, reported: Option<RealtimeUsage>) -> Result<Option<UsageMetadata>> {
+    async fn settle_usage(
+        &self,
+        reported: Option<RealtimeUsage>,
+        is_cumulative: bool,
+    ) -> Result<Option<UsageMetadata>> {
         let mut cumulative_guard: Option<tokio::sync::MutexGuard<'_, CumulativeBaselineState>> =
             None;
         let mut cumulative_to_store = None;
         let usage = match reported {
-            Some(current) if self.provider.eq_ignore_ascii_case("gemini") => {
+            Some(current) if is_cumulative => {
                 let guard = self.cumulative_state.lock().await;
                 let delta = current.cumulative_delta(guard.last_usage);
                 cumulative_guard = Some(guard);
@@ -457,7 +512,13 @@ impl ResponseMeter {
                     None => return Ok(None),
                 }
             }
-            other => other,
+            Some(current) => {
+                if current.is_zero() {
+                    return Ok(None);
+                }
+                Some(current)
+            }
+            None => None,
         };
         let mut hold = match self.hold.lock().await.take() {
             Some(hold) => hold,
@@ -607,7 +668,72 @@ mod tests {
             response_tokens_details: None,
             cache_tokens_details: None,
             tool_use_prompt_tokens_details: None,
+            cumulative: true,
         }
+    }
+
+    #[tokio::test]
+    async fn gemini_incremental_usage_settles_without_baseline_subtraction() {
+        let ledger = Arc::new(InMemorySpendLedger::new(SpendLimits::new()));
+        let config = RunConfig::builder().spend_ledger(ledger.clone()).build();
+        let pricing = RealtimePricing {
+            input_text_micro_usd_per_million: 1_000_000,
+            input_audio_micro_usd_per_million: 2_000_000,
+            cached_input_micro_usd_per_million: 100_000,
+            output_text_micro_usd_per_million: 1_000_000,
+            output_audio_micro_usd_per_million: 1_000_000,
+        };
+        let meter =
+            ResponseMeter::for_run(&config, "voice", "agent", "gemini-live-1", Some(pricing))
+                .unwrap();
+        let key = SpendKey::org("voice").with_vendor("gemini");
+
+        let turn1 = crate::events::Usage {
+            prompt_token_count: Some(1_000_000),
+            response_token_count: Some(500_000),
+            total_token_count: Some(1_500_000),
+            cumulative: false,
+            ..Default::default()
+        };
+        let first = meter.end_usage(&turn1).await.unwrap().unwrap();
+        assert_eq!(first.total_token_count, 1_500_000);
+        assert_eq!(ledger.spent(&key, SpendPeriod::Day).await.unwrap(), 1_500_000);
+
+        // Second incremental turn has identical per-turn counts — must settle in full, not as 0 delta.
+        let second = meter.end_usage(&turn1).await.unwrap().unwrap();
+        assert_eq!(second.total_token_count, 1_500_000);
+        assert_eq!(ledger.spent(&key, SpendPeriod::Day).await.unwrap(), 3_000_000);
+    }
+
+    #[test]
+    fn event_usage_extracts_modality_split_cached_counts() {
+        use crate::events::ModalityTokenCount;
+
+        let ev = crate::events::Usage {
+            prompt_token_count: Some(5_216),
+            response_token_count: Some(170),
+            total_token_count: Some(5_386),
+            cached_content_token_count: Some(3_098),
+            prompt_tokens_details: Some(vec![
+                ModalityTokenCount { modality: Some("text".into()), token_count: Some(4_176) },
+                ModalityTokenCount { modality: Some("audio".into()), token_count: Some(1_040) },
+            ]),
+            cache_tokens_details: Some(vec![
+                ModalityTokenCount { modality: Some("text".into()), token_count: Some(2_978) },
+                ModalityTokenCount { modality: Some("audio".into()), token_count: Some(120) },
+            ]),
+            response_tokens_details: Some(vec![
+                ModalityTokenCount { modality: Some("text".into()), token_count: Some(24) },
+                ModalityTokenCount { modality: Some("audio".into()), token_count: Some(146) },
+            ]),
+            cumulative: true,
+            ..Default::default()
+        };
+        let parsed = RealtimeUsage::from_event_usage(&ev).expect("parsed usage");
+        assert_eq!(parsed.cached_input_tokens, Some(3_098));
+        assert_eq!(parsed.cached_text_input_tokens, Some(2_978));
+        assert_eq!(parsed.cached_audio_input_tokens, Some(120));
+        assert_eq!(parsed.cached_image_input_tokens, None);
     }
 
     #[test]

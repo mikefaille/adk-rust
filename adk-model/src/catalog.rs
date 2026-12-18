@@ -75,7 +75,7 @@ pub const COHERE_DEFAULT: &str = "command-a-plus-05-2026";
 /// Recommended OpenAI Realtime model.
 pub const OPENAI_REALTIME_DEFAULT: &str = "gpt-realtime-2.1";
 /// Recommended Gemini Live model.
-pub const GEMINI_LIVE_DEFAULT: &str = "gemini-3.8-live";
+pub const GEMINI_LIVE_DEFAULT: &str = "gemini-live-1";
 /// Recommended OpenAI live transcription model.
 pub const OPENAI_LIVE_TRANSCRIPTION_DEFAULT: &str = "gpt-live-transcribe";
 /// Recommended Gemini speech-to-text model.
@@ -176,10 +176,6 @@ impl ModelCatalogEntry {
             shutdown_date: None,
             recommended_default: false,
         }
-    }
-
-    const fn default_preview(provider: &'static str, model: &'static str, role: ModelRole) -> Self {
-        Self { recommended_default: true, ..Self::preview(provider, model, role) }
     }
 
     const fn obsolete(
@@ -300,8 +296,10 @@ pub const MODEL_CATALOG: &[ModelCatalogEntry] = &[
     ModelCatalogEntry::default("baidu", BAIDU_DEFAULT, ModelRole::Balanced),
     ModelCatalogEntry::default("cohere", COHERE_DEFAULT, ModelRole::Balanced),
     ModelCatalogEntry::default("openai-realtime", OPENAI_REALTIME_DEFAULT, ModelRole::Realtime),
-    ModelCatalogEntry::default_preview("gemini-live", GEMINI_LIVE_DEFAULT, ModelRole::Realtime),
+    ModelCatalogEntry::default("gemini-live", GEMINI_LIVE_DEFAULT, ModelRole::Realtime),
     ModelCatalogEntry::preview("gemini-live", "gemini-4-live", ModelRole::Realtime),
+    ModelCatalogEntry::preview("gemini-live", "gemini-3.8-live", ModelRole::Realtime),
+    ModelCatalogEntry::preview("gemini-live", "gemini-live-duplex-1", ModelRole::Realtime),
     ModelCatalogEntry::active(
         "gemini-live",
         "gemini-live-2.5-flash-native-audio",

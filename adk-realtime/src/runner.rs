@@ -1284,13 +1284,18 @@ impl RealtimeRunner {
         self.event_handler.on_planned_rotation(time_left.as_deref()).await
     }
 
-    /// Report read failure to supervisor, returning true if recovered/stale (caller should loop).
-    async fn report_read_failure(&self, gen_id: u64, cause: RecoveryCause) -> bool {
+    /// Report read failure to supervisor, returning:
+    /// - `Ok(true)` if recovered/stale (caller should continue polling),
+    /// - `Ok(false)` if unrecovered (caller falls back to original read error/EOF),
+    /// - `Err(RealtimeError::InteractionExpired)` when recovery failed specifically because
+    ///   the server-side stateful interaction expired (so callers can seed a fresh interaction).
+    async fn report_read_failure(&self, gen_id: u64, cause: RecoveryCause) -> Result<bool> {
         let report = FailureReport { generation: gen_id, cause };
-        matches!(
-            self.supervisor.report_failure(report).await,
-            Ok(RecoveryOutcome::Recovered { .. }) | Ok(RecoveryOutcome::Stale(_))
-        )
+        match self.supervisor.report_failure(report).await {
+            Ok(RecoveryOutcome::Recovered { .. }) | Ok(RecoveryOutcome::Stale(_)) => Ok(true),
+            Err(RealtimeError::InteractionExpired) => Err(RealtimeError::InteractionExpired),
+            Ok(RecoveryOutcome::Exhausted) | Err(_) => Ok(false),
+        }
     }
 
     /// Get the next managed event from the session with generation awareness and automatic recovery.
@@ -1321,7 +1326,7 @@ impl RealtimeRunner {
             }
 
             let current_gen_id = gen_item.id;
-            let session = gen_item.session;
+            let session = Arc::clone(&gen_item.session);
 
             match self
                 .meter_polled(self.poll_session_next(&mut watcher, current_gen_id, &session).await)
@@ -1333,16 +1338,17 @@ impl RealtimeRunner {
                 }
                 Some(Ok(event)) => return Some(Ok(event)),
                 Some(Err(e)) => {
-                    if self
+                    match self
                         .report_read_failure(
                             current_gen_id,
                             RecoveryCause::ReadFailed(Arc::new(e.clone())),
                         )
                         .await
                     {
-                        continue;
+                        Ok(true) => continue,
+                        Ok(false) => return Some(Err(e)),
+                        Err(recovery_err) => return Some(Err(recovery_err)),
                     }
-                    return Some(Err(e));
                 }
                 None => {
                     if *watcher.borrow() != current_gen_id {
@@ -1359,11 +1365,18 @@ impl RealtimeRunner {
                     if session.is_connected() {
                         return None;
                     }
-                    if self.report_read_failure(current_gen_id, RecoveryCause::UnexpectedEof).await
-                    {
-                        continue;
+                    if gen_item.is_graceful_end() {
+                        self.supervisor.finalize_graceful_end(current_gen_id).await;
+                        return None;
                     }
-                    return None;
+                    match self
+                        .report_read_failure(current_gen_id, RecoveryCause::UnexpectedEof)
+                        .await
+                    {
+                        Ok(true) => continue,
+                        Ok(false) => return None,
+                        Err(recovery_err) => return Some(Err(recovery_err)),
+                    }
                 }
             }
         }
@@ -1454,7 +1467,7 @@ impl RealtimeRunner {
             }
 
             let current_gen_id = gen_item.id;
-            let session = gen_item.session;
+            let session = Arc::clone(&gen_item.session);
 
             tokio::select! {
                 biased;
@@ -1491,11 +1504,23 @@ impl RealtimeRunner {
                             }
                         }
                         Some(Err(e)) => {
-                            if self.report_read_failure(current_gen_id, RecoveryCause::ReadFailed(Arc::new(e.clone()))).await {
-                                continue;
+                            match self
+                                .report_read_failure(
+                                    current_gen_id,
+                                    RecoveryCause::ReadFailed(Arc::new(e.clone())),
+                                )
+                                .await
+                            {
+                                Ok(true) => continue,
+                                Ok(false) => {
+                                    self.event_handler.on_error(&e).await?;
+                                    return Err(e);
+                                }
+                                Err(recovery_err) => {
+                                    self.event_handler.on_error(&recovery_err).await?;
+                                    return Err(recovery_err);
+                                }
                             }
-                            self.event_handler.on_error(&e).await?;
-                            return Err(e);
                         }
                         None => {
                             if *watcher.borrow() != current_gen_id {
@@ -1515,11 +1540,25 @@ impl RealtimeRunner {
                                 self.event_handler.on_disconnect().await?;
                                 break;
                             }
-                            if self.report_read_failure(current_gen_id, RecoveryCause::UnexpectedEof).await {
-                                continue;
+                            if gen_item.is_graceful_end() {
+                                self.supervisor.finalize_graceful_end(current_gen_id).await;
+                                self.event_handler.on_disconnect().await?;
+                                break;
                             }
-                            self.event_handler.on_disconnect().await?;
-                            break;
+                            match self
+                                .report_read_failure(current_gen_id, RecoveryCause::UnexpectedEof)
+                                .await
+                            {
+                                Ok(true) => continue,
+                                Ok(false) => {
+                                    self.event_handler.on_disconnect().await?;
+                                    break;
+                                }
+                                Err(recovery_err) => {
+                                    self.event_handler.on_error(&recovery_err).await?;
+                                    return Err(recovery_err);
+                                }
+                            }
                         }
                     }
                 }
@@ -2263,6 +2302,26 @@ impl RealtimeRunner {
             self.invoke_write(|s| async move { s.create_response().await }).await?;
         }
         Ok(())
+    }
+
+    /// Complete the active stateful session cleanly without triggering a new
+    /// model turn.
+    ///
+    /// Returns `Ok(true)` when the active provider supports silent completion
+    /// (for example, Gemini Live Interactions). Subsequent [`next_event`](Self::next_event)
+    /// calls still drain any buffered final usage report before returning `None`
+    /// cleanly without triggering recovery.
+    pub async fn complete_silently(&self) -> Result<bool> {
+        self.supervisor.complete_silently().await
+    }
+
+    /// Detach the active transport while keeping server-side interaction state
+    /// resident for later re-attachment.
+    ///
+    /// Returns `Ok(true)` when the active provider supports detached suspension
+    /// (for example, Gemini Live Interactions).
+    pub async fn suspend_detached(&self) -> Result<bool> {
+        self.supervisor.suspend_detached().await
     }
 
     /// Close the session.
@@ -4891,6 +4950,7 @@ mod runner_tests {
                     response_tokens_details: None,
                     cache_tokens_details: None,
                     tool_use_prompt_tokens_details: None,
+                    cumulative: true,
                 },
             }
         }

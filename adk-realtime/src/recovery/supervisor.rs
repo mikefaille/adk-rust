@@ -57,6 +57,9 @@ pub(crate) struct SessionGeneration {
     pub(crate) continuity: Option<RecoveryContinuity>,
     /// Snapshot of `SupervisorCore::reconnected_epoch` when this generation was published.
     pub(crate) reconnected_epoch: u64,
+    /// Set once the caller explicitly completed or detached this generation so
+    /// draining queued events through EOF terminates cleanly without recovery.
+    graceful_end: Arc<AtomicBool>,
 }
 
 impl SessionGeneration {
@@ -70,7 +73,14 @@ impl SessionGeneration {
         continuity: Option<RecoveryContinuity>,
         reconnected_epoch: u64,
     ) -> Self {
-        Self { id, session, write_gate: WriteGate::new_open(), continuity, reconnected_epoch }
+        Self {
+            id,
+            session,
+            write_gate: WriteGate::new_open(),
+            continuity,
+            reconnected_epoch,
+            graceful_end: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     pub fn fail(&self) -> bool {
@@ -79,6 +89,14 @@ impl SessionGeneration {
 
     pub fn is_writable(&self) -> bool {
         self.write_gate.is_open()
+    }
+
+    pub fn mark_graceful_end(&self) {
+        self.graceful_end.store(true, Ordering::Release);
+    }
+
+    pub fn is_graceful_end(&self) -> bool {
+        self.graceful_end.load(Ordering::Acquire)
     }
 }
 
@@ -524,6 +542,7 @@ pub fn error_category(err: &RealtimeError) -> &'static str {
         RealtimeError::AuthError(_) => "auth",
         RealtimeError::NotConnected => "not-connected",
         RealtimeError::SessionClosed => "session-closed",
+        RealtimeError::InteractionExpired => "interaction-expired",
         RealtimeError::NotQuiescent => "not-quiescent",
         RealtimeError::ConfigError(_) => "config",
         RealtimeError::AudioFormatError(_) => "audio-format",
@@ -1528,6 +1547,7 @@ impl RecoverySupervisor {
             Err(_) => None,
         };
 
+        let mut candidate_to_detach_for_retry: Option<Arc<dyn RealtimeSession>> = None;
         let mut old_session_to_close = None;
         let mut final_outcome_to_send = None;
         let mut published_next_gen = None;
@@ -1568,6 +1588,10 @@ impl RecoverySupervisor {
                                         current = config.revision,
                                         "candidate publication rejected: stale config revision"
                                     );
+                                    if let Some(ref mut cg) = candidate_guard {
+                                        cg.disarm();
+                                    }
+                                    candidate_to_detach_for_retry = Some(recovered.session.clone());
                                     *planned = None;
                                     let err = RealtimeError::config(
                                         "candidate publication rejected: stale config revision",
@@ -1634,6 +1658,11 @@ impl RecoverySupervisor {
                                         final_outcome_to_send = Some(Err(err));
                                         transition = AttemptTransition::Terminal;
                                     } else {
+                                        if let Some(ref mut cg) = candidate_guard {
+                                            cg.disarm();
+                                        }
+                                        candidate_to_detach_for_retry =
+                                            Some(recovered.session.clone());
                                         transition = AttemptTransition::RetryRecovering;
                                     }
                                 } else {
@@ -1704,6 +1733,17 @@ impl RecoverySupervisor {
             }
         }
 
+        if let Some(candidate) = candidate_to_detach_for_retry {
+            // Detach instead of cancelling so a retry on a single-client stateful
+            // interaction can re-attach to the same server-side interaction ID.
+            let _ = tokio::time::timeout(Duration::from_secs(2), async move {
+                if !matches!(candidate.suspend_detached().await, Ok(true)) {
+                    let _ = candidate.close().await;
+                }
+            })
+            .await;
+        }
+
         if let Some(next_gen) = published_next_gen {
             let _ = generation_tx.send(next_gen);
         }
@@ -1759,6 +1799,59 @@ impl RecoverySupervisor {
 
         Ok(())
     }
+
+    /// Complete the active stateful session silently while leaving buffered
+    /// final usage events drainable via `next_event()`.
+    pub(crate) async fn complete_silently(&self) -> Result<bool> {
+        let active = self.admit_write().await?;
+        let completed = active.session.complete_silently().await?;
+        if completed {
+            self.mark_generation_gracefully_ended(active.id).await;
+        }
+        Ok(completed)
+    }
+
+    /// Detach the active transport without terminating server-side state,
+    /// leaving buffered events drainable via `next_event()`.
+    pub(crate) async fn suspend_detached(&self) -> Result<bool> {
+        let active = self.admit_write().await?;
+        let detached = active.session.suspend_detached().await?;
+        if detached {
+            self.mark_generation_gracefully_ended(active.id).await;
+        }
+        Ok(detached)
+    }
+
+    async fn mark_generation_gracefully_ended(&self, gen_id: u64) {
+        let mut core = self.core.write().await;
+        if let ManagedState::Serving { active, planned } = &mut core.state
+            && active.id == gen_id
+        {
+            active.fail();
+            active.mark_graceful_end();
+            if let Some(p) = planned.take() {
+                p.cancel_token.cancel();
+            }
+        }
+    }
+
+    /// Finalize a generation that already ended gracefully once its event queue
+    /// has been drained to EOF.
+    pub(crate) async fn finalize_graceful_end(&self, gen_id: u64) {
+        let mut core = self.core.write().await;
+        if let ManagedState::Serving { active, planned } = &mut core.state
+            && active.id == gen_id
+            && active.is_graceful_end()
+        {
+            if let Some(p) = planned.take() {
+                p.cancel_token.cancel();
+            }
+            core.state = ManagedState::Terminal {
+                reason: TerminalReason::ExplicitClose,
+                _last_generation: None,
+            };
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1774,6 +1867,7 @@ mod tests {
     #[test]
     fn not_quiescent_error_category() {
         assert_eq!(error_category(&RealtimeError::NotQuiescent), "not-quiescent");
+        assert_eq!(error_category(&RealtimeError::InteractionExpired), "interaction-expired");
     }
 
     struct MockSession {

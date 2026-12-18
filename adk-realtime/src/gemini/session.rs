@@ -618,6 +618,7 @@ impl From<GeminiUsageMetadata> for crate::events::Usage {
             response_tokens_details: details(value.response_tokens_details),
             cache_tokens_details: details(value.cache_tokens_details),
             tool_use_prompt_tokens_details: details(value.tool_use_prompt_tokens_details),
+            cumulative: true,
         }
     }
 }
@@ -912,18 +913,7 @@ impl CallNamesMap {
     }
 }
 
-/// Ensure the model ID is prefixed with "models/" as required by Gemini Live setup frames.
-pub fn normalize_model_id(model_id: &str) -> String {
-    if model_id.starts_with("models/")
-        || model_id.starts_with("tunedModels/")
-        || model_id.starts_with("projects/")
-        || model_id.starts_with("publishers/")
-    {
-        model_id.to_string()
-    } else {
-        format!("models/{}", model_id)
-    }
-}
+pub(crate) use super::normalize_model_id;
 
 impl GeminiRealtimeSession {
     fn flush_threshold_bytes(format: &AudioFormat) -> usize {

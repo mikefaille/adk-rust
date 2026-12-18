@@ -310,6 +310,9 @@
 5 adk-realtime openai
 # The Gemini Live session: setup, usage reports, the audio stream end on commit.
 5 adk-realtime gemini
+# The Gemini Live Interactions session (`models/gemini-live-1` over `/v1beta/interactions/live`),
+# compiled completely isolated from legacy `BidiGenerateContent`.
+5 adk-realtime gemini-interactions
 # The Twilio Media Streams transport and G.711 codecs (ported from mikefaille/main):
 # in no default, so no other pair compiles them.
 5 adk-realtime twilio

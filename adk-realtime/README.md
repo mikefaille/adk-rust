@@ -58,7 +58,8 @@ runner.
 |----------|-------|-----------|---------|
 | OpenAI | `gpt-realtime-2.1` | WebSocket | `openai` |
 | OpenAI | `gpt-realtime-2.1` | WebRTC with Opus | `openai-webrtc` |
-| Google Gemini Live | `gemini-3.1-flash-live-preview` | WebSocket | `gemini` |
+| Google Gemini Live (`BidiGenerateContent`) | `gemini-3.8-live` | WebSocket | `gemini` |
+| Google Gemini Live Interactions | `models/gemini-live-1` | REST create + WebSocket | `gemini-interactions` |
 | Vertex AI Live | for example `gemini-live-2.5-flash-native-audio` | WebSocket with OAuth2 (ADC) | `vertex-live` |
 | LiveKit | any of the above | WebRTC bridge | `livekit` |
 

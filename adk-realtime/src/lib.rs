@@ -26,7 +26,8 @@
 //! |---------|----------|
 //! | `openai` | OpenAI Realtime API over WebSocket |
 //! | `openai-webrtc` | OpenAI Realtime API over WebRTC with Opus |
-//! | `gemini` | Gemini Live API |
+//! | `gemini` | Gemini Live API (`BidiGenerateContent`) |
+//! | `gemini-interactions` | Gemini Live Interactions API (`models/gemini-live-1`) |
 //! | `vertex-live` | Vertex AI Live API with Application Default Credentials |
 //! | `livekit` | LiveKit WebRTC bridge |
 //! | `heygen-avatar`, `did-avatar` | Video avatar providers |
@@ -106,7 +107,7 @@ pub mod transport;
 #[cfg(feature = "openai")]
 pub mod openai;
 
-#[cfg(feature = "gemini")]
+#[cfg(any(feature = "gemini", feature = "gemini-interactions"))]
 pub mod gemini;
 
 #[cfg(feature = "livekit")]
