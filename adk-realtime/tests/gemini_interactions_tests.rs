@@ -251,7 +251,8 @@ async fn full_lifecycle_tools_step_ignore_and_quiescent_mutate_context() {
                 )
                 .await;
 
-                // Receive tool result, then interaction.update, then interaction.complete.
+                // Receive interaction.update (stage swap before function_result), then
+                // function_result, then interaction.complete.
                 while let Some(frame) = read_client_json(&mut ws).await {
                     let etype = frame["event_type"].as_str().unwrap_or_default().to_string();
                     received.lock().push(frame);
@@ -332,11 +333,19 @@ async fn full_lifecycle_tools_step_ignore_and_quiescent_mutate_context() {
     let pcm = vec![0u8; 640];
     session.send_audio(&AudioChunk::new(pcm.clone(), AudioFormat::pcm16_16khz())).await.unwrap();
 
-    // step.* and unknown frames skipped transparently -> InputTranscriptDelta -> Completed -> FunctionCallDone
+    // step.* and unknown frames skipped transparently -> InputTranscriptDelta (active speech)
     match session.next_event().await.unwrap().unwrap() {
         ServerEvent::InputTranscriptDelta { delta, .. } => assert_eq!(delta, "book callback"),
         other => panic!("expected InputTranscriptDelta, got {other:?}"),
     }
+    // Active caller speech blocks quiescence
+    assert!(!session.is_quiescent());
+    let stage2 = config.clone().with_instruction("Stage 2");
+    assert!(matches!(
+        session.mutate_context(stage2.clone()).await,
+        Err(RealtimeError::NotQuiescent)
+    ));
+
     match session.next_event().await.unwrap().unwrap() {
         ServerEvent::InputTranscriptCompleted { transcript, .. } => {
             assert_eq!(transcript, "book callback")
@@ -351,15 +360,15 @@ async fn full_lifecycle_tools_step_ignore_and_quiescent_mutate_context() {
         other => panic!("expected FunctionCallDone, got {other:?}"),
     }
 
-    // Open tool call blocks quiescence
-    assert!(!session.is_quiescent());
-    let stage2 = config.clone().with_instruction("Stage 2");
+    // Paused awaiting function_result is quiescent for stage-transition interaction.update
+    // (update sent before function_result so Stage 2 persona governs the model's reply).
+    assert!(session.is_quiescent());
     assert!(matches!(
-        session.mutate_context(stage2.clone()).await,
-        Err(RealtimeError::NotQuiescent)
+        session.mutate_context(stage2.clone()).await.unwrap(),
+        adk_realtime::session::ContextMutationOutcome::Applied
     ));
 
-    // Answering the tool call omits `scheduling` and restores quiescence
+    // Answering the tool call omits `scheduling` and re-arms model_turn_active until idle.
     session
         .send_tool_response(
             ToolResponse::new("call-42", json!({ "status": "accepted" }))
@@ -367,12 +376,10 @@ async fn full_lifecycle_tools_step_ignore_and_quiescent_mutate_context() {
         )
         .await
         .unwrap();
-    assert!(session.is_quiescent());
-
-    // Now native interaction.update applies cleanly
+    assert!(!session.is_quiescent());
     assert!(matches!(
-        session.mutate_context(stage2).await.unwrap(),
-        adk_realtime::session::ContextMutationOutcome::Applied
+        session.mutate_context(stage2.with_instruction("Stage 3")).await,
+        Err(RealtimeError::NotQuiescent)
     ));
 
     // Complete silently -> drains interaction.completed and buffers final usage
@@ -394,11 +401,11 @@ async fn full_lifecycle_tools_step_ignore_and_quiescent_mutate_context() {
     );
     assert_eq!(frames[1]["event_type"], json!("input.audio.append"));
     assert_eq!(frames[1]["data"], json!(base64::engine::general_purpose::STANDARD.encode(&pcm)));
-    assert_eq!(frames[2]["event_type"], json!("function_result"));
-    assert_eq!(frames[2]["name"], json!("submit_result"));
-    assert!(frames[2].get("scheduling").is_none());
-    assert_eq!(frames[3]["event_type"], json!("interaction.update"));
-    assert_eq!(frames[3]["system_instruction"], json!("Stage 2"));
+    assert_eq!(frames[2]["event_type"], json!("interaction.update"));
+    assert_eq!(frames[2]["system_instruction"], json!("Stage 2"));
+    assert_eq!(frames[3]["event_type"], json!("function_result"));
+    assert_eq!(frames[3]["name"], json!("submit_result"));
+    assert!(frames[3].get("scheduling").is_none());
     assert_eq!(frames[4]["event_type"], json!("interaction.complete"));
 }
 
@@ -429,8 +436,13 @@ async fn complete_silently_uses_cancel_under_low_thinking_and_drops_trailing_aud
                     send_server_json(
                         &mut ws,
                         json!({
-                            "event_type": "interaction.cancelled",
-                            "usage": { "total_input_tokens": 300, "total_output_tokens": 10, "total_tokens": 310 }
+                            "event_type": "interaction.canceled",
+                            "usage": {
+                                "total_input_tokens": 300,
+                                "total_output_tokens": 10,
+                                "total_thought_tokens": 88,
+                                "total_tokens": 398
+                            }
                         }),
                     )
                     .await;
@@ -451,9 +463,12 @@ async fn complete_silently_uses_cancel_under_low_thinking_and_drops_trailing_aud
     assert!(runner.complete_silently().await.unwrap());
     assert_eq!(seen_terminal_cmd.lock().as_deref(), Some("interaction.cancel"));
 
-    // Stray audio was discarded; only final usage arrives, then clean None without recovery.
+    // Stray audio was discarded; only final usage (including thoughts) arrives, then clean None.
     match runner.next_event().await.unwrap().unwrap() {
-        ServerEvent::Usage { usage, .. } => assert_eq!(usage.total_token_count, Some(310)),
+        ServerEvent::Usage { usage, .. } => {
+            assert_eq!(usage.total_token_count, Some(398));
+            assert_eq!(usage.thoughts_token_count, Some(88));
+        }
         other => panic!("expected final usage, got {other:?}"),
     }
     assert!(runner.next_event().await.is_none());

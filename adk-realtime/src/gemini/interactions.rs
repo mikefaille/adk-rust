@@ -325,6 +325,7 @@ struct TranscriptBuffer {
 struct StreamState {
     response_open: bool,
     emitted_output_in_turn: bool,
+    model_turn_active: bool,
     active_audio_stream_id: Option<String>,
     transcripts: HashMap<String, TranscriptBuffer>,
 }
@@ -604,12 +605,18 @@ impl GeminiInteractionsSession {
         &self.interaction_id
     }
 
-    /// Whether the session is currently quiescent for a native `interaction.update`
-    /// (no pending tool call and no active caller speech).
+    /// Whether the session is currently quiescent for a native `interaction.update`.
+    ///
+    /// Live Interactions accepts `interaction.update` both when idle and when paused
+    /// at `function_call` / `requires_action` awaiting `function_result` (enabling
+    /// stage-transition prompt/tool swaps before sending the tool result), while
+    /// blocking updates during active caller speech or active model audio/generation.
     pub fn is_turn_idle(&self) -> bool {
-        self.call_names.lock().len() == 0
-            && !self.speech_active.load(Ordering::SeqCst)
-            && !self.activity_open.load(Ordering::SeqCst)
+        if self.speech_active.load(Ordering::SeqCst) || self.activity_open.load(Ordering::SeqCst) {
+            return false;
+        }
+        let state = self.stream_state.lock();
+        state.active_audio_stream_id.is_none() && !state.model_turn_active
     }
 
     async fn send_json(&self, payload: &Value) -> Result<()> {
@@ -803,6 +810,7 @@ impl GeminiInteractionsSession {
                 let mut state = self.stream_state.lock();
                 state.active_audio_stream_id = Some(stream_id.clone());
                 state.emitted_output_in_turn = true;
+                state.model_turn_active = true;
                 if !state.response_open {
                     state.response_open = true;
                     Ok(vec![ServerEvent::ResponseCreated {
@@ -832,6 +840,7 @@ impl GeminiInteractionsSession {
                         .or_else(|| state.active_audio_stream_id.clone())
                         .unwrap_or_default();
                     state.emitted_output_in_turn = true;
+                    state.model_turn_active = true;
                     // On warm mid-response reconnects Live Interactions omits `output.audio.start`
                     // and resumes directly with `output.audio.append`; synthesize ResponseCreated
                     // so downstream metering and playback state machines open the turn cleanly.
@@ -859,8 +868,12 @@ impl GeminiInteractionsSession {
             }
 
             "output.audio.stop" => {
+                let pending_tool = self.call_names.lock().len() > 0;
                 let item_id = {
                     let mut state = self.stream_state.lock();
+                    if pending_tool {
+                        state.model_turn_active = false;
+                    }
                     value
                         .get("stream_id")
                         .and_then(Value::as_str)
@@ -882,6 +895,7 @@ impl GeminiInteractionsSession {
                     let mut state = self.stream_state.lock();
                     state.response_open = false;
                     state.emitted_output_in_turn = false;
+                    state.model_turn_active = false;
                     state.active_audio_stream_id = None;
                 }
                 let speech_already_active = self.speech_active.swap(true, Ordering::SeqCst);
@@ -941,6 +955,7 @@ impl GeminiInteractionsSession {
                     let src = entry.source.clone();
                     if src != "user" {
                         state.emitted_output_in_turn = true;
+                        state.model_turn_active = true;
                     }
                     src
                 };
@@ -1025,7 +1040,13 @@ impl GeminiInteractionsSession {
                     Some(v) => v.clone(),
                 };
                 self.call_names.lock().insert(call_id.clone(), name.clone());
-                self.stream_state.lock().emitted_output_in_turn = true;
+                {
+                    let mut state = self.stream_state.lock();
+                    state.emitted_output_in_turn = true;
+                    if state.active_audio_stream_id.is_none() {
+                        state.model_turn_active = false;
+                    }
+                }
                 Ok(vec![ServerEvent::FunctionCallDone {
                     event_id: uuid::Uuid::new_v4().to_string(),
                     response_id: String::new(),
@@ -1041,7 +1062,19 @@ impl GeminiInteractionsSession {
                 let raw_status = value.get("status").and_then(Value::as_str).unwrap_or_default();
                 let mut events = Vec::new();
                 match raw_status {
-                    "in_progress" | "requires_action" => {
+                    "in_progress" => {
+                        self.stream_state.lock().model_turn_active = true;
+                        events.push(ServerEvent::InteractionStatus {
+                            event_id: uuid::Uuid::new_v4().to_string(),
+                            status: InteractionStatus::InProgress,
+                        });
+                    }
+                    "requires_action" => {
+                        let mut state = self.stream_state.lock();
+                        if state.active_audio_stream_id.is_none() {
+                            state.model_turn_active = false;
+                        }
+                        drop(state);
                         events.push(ServerEvent::InteractionStatus {
                             event_id: uuid::Uuid::new_v4().to_string(),
                             status: InteractionStatus::InProgress,
@@ -1054,6 +1087,7 @@ impl GeminiInteractionsSession {
                             let had_output = state.response_open || state.emitted_output_in_turn;
                             state.response_open = false;
                             state.emitted_output_in_turn = false;
+                            state.model_turn_active = false;
                             state.active_audio_stream_id = None;
                             had_output
                         };
@@ -1074,8 +1108,9 @@ impl GeminiInteractionsSession {
                             event_id: uuid::Uuid::new_v4().to_string(),
                         });
                     }
-                    "completed" | "cancelled" | "failed" => {
+                    "completed" | "cancelled" | "canceled" | "failed" => {
                         self.speech_active.store(false, Ordering::SeqCst);
+                        self.stream_state.lock().model_turn_active = false;
                         events.push(ServerEvent::InteractionStatus {
                             event_id: uuid::Uuid::new_v4().to_string(),
                             status: InteractionStatus::Idle,
@@ -1131,7 +1166,7 @@ impl GeminiInteractionsSession {
                 Ok(vec![ServerEvent::PlannedRotation { time_left }])
             }
 
-            "interaction.completed" | "interaction.cancelled" => {
+            "interaction.completed" | "interaction.cancelled" | "interaction.canceled" => {
                 let mut events = Vec::new();
                 if let Some(usage_val) = value.get("usage")
                     && let Some(usage) = parse_interactions_usage(usage_val, true)
@@ -1359,7 +1394,9 @@ impl RealtimeSession for GeminiInteractionsSession {
             "is_error": false,
             "result": response.output,
         }))
-        .await
+        .await?;
+        self.stream_state.lock().model_turn_active = true;
+        Ok(())
     }
 
     async fn begin_activity(&self) -> Result<()> {
@@ -1486,6 +1523,7 @@ impl RealtimeSession for GeminiInteractionsSession {
                             etype,
                             "interaction.completed"
                                 | "interaction.cancelled"
+                                | "interaction.canceled"
                                 | "interaction.status_update"
                                 | "usage_update"
                         ) {
@@ -1503,7 +1541,12 @@ impl RealtimeSession for GeminiInteractionsSession {
                                 });
                             }
                         }
-                        if matches!(etype, "interaction.completed" | "interaction.cancelled") {
+                        if matches!(
+                            etype,
+                            "interaction.completed"
+                                | "interaction.cancelled"
+                                | "interaction.canceled"
+                        ) {
                             break;
                         }
                     }
@@ -1518,6 +1561,7 @@ impl RealtimeSession for GeminiInteractionsSession {
                             etype,
                             "interaction.completed"
                                 | "interaction.cancelled"
+                                | "interaction.canceled"
                                 | "interaction.status_update"
                                 | "usage_update"
                         ) {
@@ -1535,7 +1579,12 @@ impl RealtimeSession for GeminiInteractionsSession {
                                 });
                             }
                         }
-                        if matches!(etype, "interaction.completed" | "interaction.cancelled") {
+                        if matches!(
+                            etype,
+                            "interaction.completed"
+                                | "interaction.cancelled"
+                                | "interaction.canceled"
+                        ) {
                             break;
                         }
                     }
