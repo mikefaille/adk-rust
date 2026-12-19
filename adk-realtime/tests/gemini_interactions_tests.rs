@@ -1834,6 +1834,19 @@ async fn planned_rotation_expired_surfaces_interaction_expired_to_later_reader()
         matches!(ev, Some(Err(RealtimeError::InteractionExpired))),
         "expected InteractionExpired projected from Exhausted state, got {ev:?}"
     );
+
+    // Subsequent managed writes (`invoke_write`, `update_session`, `complete_silently`)
+    // also preserve bare `RealtimeError::InteractionExpired` directly rather than
+    // burying `"interaction_expired"` inside `WriteFailed`.
+    assert!(matches!(
+        runner.send_text("after expiry").await,
+        Err(RealtimeError::InteractionExpired)
+    ));
+    assert!(matches!(
+        runner.update_session(SessionUpdateConfig(RealtimeConfig::default())).await,
+        Err(RealtimeError::InteractionExpired)
+    ));
+    assert!(matches!(runner.complete_silently().await, Err(RealtimeError::InteractionExpired)));
 }
 
 #[tokio::test]
