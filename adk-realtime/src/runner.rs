@@ -684,6 +684,20 @@ pub struct RealtimeRunner {
     last_polled_reconnected_epoch: AtomicU64,
 }
 
+fn map_write_error(err: RealtimeError, certainty: DeliveryCertainty) -> RealtimeError {
+    match err {
+        RealtimeError::InteractionExpired => RealtimeError::InteractionExpired,
+        other => RealtimeError::write_failed(Arc::new(other), certainty),
+    }
+}
+
+fn map_write_error_arc(err: Arc<RealtimeError>, certainty: DeliveryCertainty) -> RealtimeError {
+    match &*err {
+        RealtimeError::InteractionExpired => RealtimeError::InteractionExpired,
+        _ => RealtimeError::write_failed(err, certainty),
+    }
+}
+
 impl RealtimeRunner {
     /// Create a new builder.
     pub fn builder() -> RealtimeRunnerBuilder {
@@ -696,26 +710,25 @@ impl RealtimeRunner {
         F: FnOnce(Arc<dyn crate::session::RealtimeSession>) -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
     {
-        let gen_item = match self.supervisor.admit_write().await {
-            Ok(g) => g,
-            Err(err) => {
-                return Err(RealtimeError::write_failed(
-                    Arc::new(err),
-                    DeliveryCertainty::NotAttempted,
-                ));
-            }
-        };
+        let gen_item = self
+            .supervisor
+            .admit_write()
+            .await
+            .map_err(|e| map_write_error(e, DeliveryCertainty::NotAttempted))?;
 
-        match op(gen_item.session).await {
+        match op(Arc::clone(&gen_item.session)).await {
             Ok(res) => Ok(res),
             Err(err) => {
                 let err_arc = Arc::new(err);
-                let report = FailureReport {
-                    generation: gen_item.id,
-                    cause: RecoveryCause::WriteFailed(err_arc.clone()),
-                };
-                let _ = self.supervisor.report_failure(report).await;
-                Err(RealtimeError::write_failed(err_arc, DeliveryCertainty::Indeterminate))
+                gen_item.wait_graceful_end_pending().await;
+                if !(gen_item.is_graceful_end() || gen_item.session.is_gracefully_ended()) {
+                    let report = FailureReport {
+                        generation: gen_item.id,
+                        cause: RecoveryCause::WriteFailed(err_arc.clone()),
+                    };
+                    let _ = self.supervisor.report_failure(report).await;
+                }
+                Err(map_write_error_arc(err_arc, DeliveryCertainty::Indeterminate))
             }
         }
     }
@@ -962,15 +975,11 @@ impl RealtimeRunner {
         // refusal) must return cleanly without `report_failure`, or it
         // would tear down a healthy socket. Only transport/send failures
         // take the write-failure path.
-        let gen_item = match self.supervisor.admit_write().await {
-            Ok(item) => item,
-            Err(err) => {
-                return Err(RealtimeError::write_failed(
-                    Arc::new(err),
-                    crate::DeliveryCertainty::NotAttempted,
-                ));
-            }
-        };
+        let gen_item = self
+            .supervisor
+            .admit_write()
+            .await
+            .map_err(|e| map_write_error(e, crate::DeliveryCertainty::NotAttempted))?;
         let mutate_res = match gen_item.session.mutate_context(candidate_for_mutate).await {
             Ok(outcome) => outcome,
             Err(err)
@@ -985,10 +994,7 @@ impl RealtimeRunner {
                     cause: RecoveryCause::WriteFailed(err_arc.clone()),
                 };
                 let _ = self.supervisor.report_failure(report).await;
-                return Err(RealtimeError::write_failed(
-                    err_arc,
-                    crate::DeliveryCertainty::Indeterminate,
-                ));
+                return Err(map_write_error_arc(err_arc, crate::DeliveryCertainty::Indeterminate));
             }
             Err(err) => return Err(err),
         };
@@ -1284,13 +1290,18 @@ impl RealtimeRunner {
         self.event_handler.on_planned_rotation(time_left.as_deref()).await
     }
 
-    /// Report read failure to supervisor, returning true if recovered/stale (caller should loop).
-    async fn report_read_failure(&self, gen_id: u64, cause: RecoveryCause) -> bool {
+    /// Report read failure to supervisor, returning:
+    /// - `Ok(true)` if recovered/stale (caller should continue polling),
+    /// - `Ok(false)` if unrecovered (caller falls back to original read error/EOF),
+    /// - `Err(RealtimeError::InteractionExpired)` when recovery failed specifically because
+    ///   the server-side stateful interaction expired (so callers can seed a fresh interaction).
+    async fn report_read_failure(&self, gen_id: u64, cause: RecoveryCause) -> Result<bool> {
         let report = FailureReport { generation: gen_id, cause };
-        matches!(
-            self.supervisor.report_failure(report).await,
-            Ok(RecoveryOutcome::Recovered { .. }) | Ok(RecoveryOutcome::Stale(_))
-        )
+        match self.supervisor.report_failure(report).await {
+            Ok(RecoveryOutcome::Recovered { .. }) | Ok(RecoveryOutcome::Stale(_)) => Ok(true),
+            Err(RealtimeError::InteractionExpired) => Err(RealtimeError::InteractionExpired),
+            Ok(RecoveryOutcome::Exhausted) | Err(_) => Ok(false),
+        }
     }
 
     /// Get the next managed event from the session with generation awareness and automatic recovery.
@@ -1321,7 +1332,7 @@ impl RealtimeRunner {
             }
 
             let current_gen_id = gen_item.id;
-            let session = gen_item.session;
+            let session = Arc::clone(&gen_item.session);
 
             match self
                 .meter_polled(self.poll_session_next(&mut watcher, current_gen_id, &session).await)
@@ -1333,16 +1344,17 @@ impl RealtimeRunner {
                 }
                 Some(Ok(event)) => return Some(Ok(event)),
                 Some(Err(e)) => {
-                    if self
+                    match self
                         .report_read_failure(
                             current_gen_id,
                             RecoveryCause::ReadFailed(Arc::new(e.clone())),
                         )
                         .await
                     {
-                        continue;
+                        Ok(true) => continue,
+                        Ok(false) => return Some(Err(e)),
+                        Err(recovery_err) => return Some(Err(recovery_err)),
                     }
-                    return Some(Err(e));
                 }
                 None => {
                     if *watcher.borrow() != current_gen_id {
@@ -1359,11 +1371,23 @@ impl RealtimeRunner {
                     if session.is_connected() {
                         return None;
                     }
-                    if self.report_read_failure(current_gen_id, RecoveryCause::UnexpectedEof).await
-                    {
-                        continue;
+                    gen_item.wait_graceful_end_pending().await;
+                    if gen_item.is_graceful_end() || session.is_gracefully_ended() {
+                        if self.supervisor.finalize_graceful_end(current_gen_id).await
+                            && let Some(meter) = &self.meter
+                        {
+                            meter.flush_and_abandon().await;
+                        }
+                        return None;
                     }
-                    return None;
+                    match self
+                        .report_read_failure(current_gen_id, RecoveryCause::UnexpectedEof)
+                        .await
+                    {
+                        Ok(true) => continue,
+                        Ok(false) => return None,
+                        Err(recovery_err) => return Some(Err(recovery_err)),
+                    }
                 }
             }
         }
@@ -1439,7 +1463,10 @@ impl RealtimeRunner {
                     self.event_handler.on_disconnect().await?;
                     break;
                 }
-                Err(err) => return Err(err),
+                Err(err) => {
+                    self.event_handler.on_error(&err).await?;
+                    return Err(err);
+                }
             };
 
             if *watcher.borrow_and_update() != gen_item.id {
@@ -1454,7 +1481,7 @@ impl RealtimeRunner {
             }
 
             let current_gen_id = gen_item.id;
-            let session = gen_item.session;
+            let session = Arc::clone(&gen_item.session);
 
             tokio::select! {
                 biased;
@@ -1491,11 +1518,23 @@ impl RealtimeRunner {
                             }
                         }
                         Some(Err(e)) => {
-                            if self.report_read_failure(current_gen_id, RecoveryCause::ReadFailed(Arc::new(e.clone()))).await {
-                                continue;
+                            match self
+                                .report_read_failure(
+                                    current_gen_id,
+                                    RecoveryCause::ReadFailed(Arc::new(e.clone())),
+                                )
+                                .await
+                            {
+                                Ok(true) => continue,
+                                Ok(false) => {
+                                    self.event_handler.on_error(&e).await?;
+                                    return Err(e);
+                                }
+                                Err(recovery_err) => {
+                                    self.event_handler.on_error(&recovery_err).await?;
+                                    return Err(recovery_err);
+                                }
                             }
-                            self.event_handler.on_error(&e).await?;
-                            return Err(e);
                         }
                         None => {
                             if *watcher.borrow() != current_gen_id {
@@ -1515,11 +1554,30 @@ impl RealtimeRunner {
                                 self.event_handler.on_disconnect().await?;
                                 break;
                             }
-                            if self.report_read_failure(current_gen_id, RecoveryCause::UnexpectedEof).await {
-                                continue;
+                            gen_item.wait_graceful_end_pending().await;
+                            if gen_item.is_graceful_end() || session.is_gracefully_ended() {
+                                if self.supervisor.finalize_graceful_end(current_gen_id).await
+                                    && let Some(meter) = &self.meter
+                                {
+                                    meter.flush_and_abandon().await;
+                                }
+                                self.event_handler.on_disconnect().await?;
+                                break;
                             }
-                            self.event_handler.on_disconnect().await?;
-                            break;
+                            match self
+                                .report_read_failure(current_gen_id, RecoveryCause::UnexpectedEof)
+                                .await
+                            {
+                                Ok(true) => continue,
+                                Ok(false) => {
+                                    self.event_handler.on_disconnect().await?;
+                                    break;
+                                }
+                                Err(recovery_err) => {
+                                    self.event_handler.on_error(&recovery_err).await?;
+                                    return Err(recovery_err);
+                                }
+                            }
                         }
                     }
                 }
@@ -2265,10 +2323,30 @@ impl RealtimeRunner {
         Ok(())
     }
 
+    /// Complete the active stateful session cleanly without triggering a new
+    /// model turn.
+    ///
+    /// Returns `Ok(true)` when the active provider supports silent completion
+    /// (for example, Gemini Live Interactions). Subsequent [`next_event`](Self::next_event)
+    /// calls still drain any buffered final usage report before returning `None`
+    /// cleanly without triggering recovery.
+    pub async fn complete_silently(&self) -> Result<bool> {
+        self.supervisor.complete_silently().await
+    }
+
+    /// Detach the active transport while keeping server-side interaction state
+    /// resident for later re-attachment.
+    ///
+    /// Returns `Ok(true)` when the active provider supports detached suspension
+    /// (for example, Gemini Live Interactions).
+    pub async fn suspend_detached(&self) -> Result<bool> {
+        self.supervisor.suspend_detached().await
+    }
+
     /// Close the session.
     pub async fn close(&self) -> Result<()> {
         if let Some(meter) = &self.meter {
-            meter.abandon().await;
+            meter.flush_and_abandon().await;
         }
         self.supervisor.close().await
     }
@@ -4891,6 +4969,7 @@ mod runner_tests {
                     response_tokens_details: None,
                     cache_tokens_details: None,
                     tool_use_prompt_tokens_details: None,
+                    cumulative: true,
                 },
             }
         }
@@ -4964,5 +5043,108 @@ mod runner_tests {
         let total = run_continuity_usage_case(crate::recovery::RecoveryContinuity::Resumed).await;
         // Resumed session cumulative total 200_000 minus prior baseline 150_000 = 50_000 delta (200_000 total).
         assert_eq!(total, 200_000);
+    }
+
+    #[tokio::test]
+    async fn invoke_write_waits_for_graceful_end_pending_without_false_exhaustion() {
+        struct ClosingSession {
+            entered_send: tokio::sync::Notify,
+            allow_fail: tokio::sync::Notify,
+            graceful: AtomicBool,
+        }
+
+        #[async_trait]
+        impl RealtimeSession for ClosingSession {
+            fn session_id(&self) -> &str {
+                "closing-pending"
+            }
+            fn is_connected(&self) -> bool {
+                !self.graceful.load(Ordering::Acquire)
+            }
+            fn is_gracefully_ended(&self) -> bool {
+                self.graceful.load(Ordering::Acquire)
+            }
+            async fn send_audio(&self, _audio: &AudioChunk) -> Result<()> {
+                Ok(())
+            }
+            async fn send_audio_base64(&self, _audio_base64: &str) -> Result<()> {
+                Ok(())
+            }
+            async fn send_text(&self, _text: &str) -> Result<()> {
+                self.entered_send.notify_one();
+                self.allow_fail.notified().await;
+                Err(RealtimeError::SessionClosed)
+            }
+            async fn send_tool_response(&self, _response: ToolResponse) -> Result<()> {
+                Ok(())
+            }
+            async fn commit_audio(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn clear_audio(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn create_response(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn interrupt(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn send_event(&self, _event: ClientEvent) -> Result<()> {
+                Ok(())
+            }
+            async fn next_event(&self) -> Option<Result<ServerEvent>> {
+                None
+            }
+            fn events(
+                &self,
+            ) -> Pin<Box<dyn futures::Stream<Item = Result<ServerEvent>> + Send + '_>> {
+                Box::pin(futures::stream::empty())
+            }
+            async fn close(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn mutate_context(
+                &self,
+                config: RealtimeConfig,
+            ) -> Result<ContextMutationOutcome> {
+                Ok(ContextMutationOutcome::RequiresResumption(Box::new(config)))
+            }
+        }
+
+        let session = Arc::new(ClosingSession {
+            entered_send: tokio::sync::Notify::new(),
+            allow_fail: tokio::sync::Notify::new(),
+            graceful: AtomicBool::new(false),
+        });
+        let runner =
+            Arc::new(RealtimeRunner::builder().model(Arc::new(MockModel)).build().unwrap());
+        let gen_id = runner.set_initial_session(session.clone()).await.unwrap();
+        let gen_item = runner.supervisor.admit_write().await.unwrap();
+        assert_eq!(gen_item.id, gen_id);
+
+        let writer_runner = Arc::clone(&runner);
+        let write_task = tokio::spawn(async move { writer_runner.send_text("late").await });
+        tokio::time::timeout(Duration::from_secs(2), session.entered_send.notified())
+            .await
+            .expect("write must enter session.send_text before graceful end begins");
+
+        // Graceful end enters pending, then the admitted write fails with SessionClosed.
+        assert!(gen_item.begin_graceful_end_pending());
+        session.allow_fail.notify_one();
+        tokio::task::yield_now().await;
+
+        // Commit graceful end; invoke_write must wake and NOT report WriteFailed/Exhausted.
+        session.graceful.store(true, Ordering::Release);
+        gen_item.commit_graceful_end();
+        let write_res = tokio::time::timeout(Duration::from_secs(2), write_task)
+            .await
+            .expect("invoke_write must finish once graceful end commits")
+            .unwrap();
+        assert!(write_res.is_err());
+        assert!(
+            runner.next_event().await.is_none(),
+            "runner must close cleanly instead of reporting TerminalReason::Exhausted"
+        );
     }
 }

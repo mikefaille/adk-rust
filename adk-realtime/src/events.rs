@@ -764,6 +764,10 @@ pub struct RateLimit {
     pub reset_seconds: f64,
 }
 
+fn default_usage_cumulative() -> bool {
+    true
+}
+
 /// Token usage for completed response(s), as carried by
 /// [`ServerEvent::Usage`].
 ///
@@ -802,6 +806,30 @@ pub struct Usage {
     /// Tool-use prompt tokens split by modality.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_use_prompt_tokens_details: Option<Vec<ModalityTokenCount>>,
+    /// Whether the token counts are session-cumulative (`true`, requiring
+    /// baseline subtraction across turns) or already incremental per-turn
+    /// deltas (`false`, emitted by standalone incremental `usage_update`
+    /// frames). Defaults to `true` for backward compatibility.
+    #[serde(default = "default_usage_cumulative")]
+    pub cumulative: bool,
+}
+
+impl Default for Usage {
+    fn default() -> Self {
+        Self {
+            prompt_token_count: None,
+            response_token_count: None,
+            total_token_count: None,
+            cached_content_token_count: None,
+            thoughts_token_count: None,
+            tool_use_prompt_token_count: None,
+            prompt_tokens_details: None,
+            response_tokens_details: None,
+            cache_tokens_details: None,
+            tool_use_prompt_tokens_details: None,
+            cumulative: true,
+        }
+    }
 }
 
 /// How many of a token count were of one modality.

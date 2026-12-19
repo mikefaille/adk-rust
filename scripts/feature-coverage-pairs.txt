@@ -93,6 +93,8 @@
 1 adk-harness website,postgres,redis
 # Agent surfaces (spec 3.3 §6.1): `adk_rust::surface`, in no tier.
 1 adk-rust surface
+# Gemini Live Interactions transport over the umbrella crate without legacy BidiGenerateContent.
+1 adk-rust gemini-live-interactions no-default
 
 # Shards 2, 8, 9 and 10 — adk-server and adk-kernel (2), adk-cli (8; it links libdbus through
 # keyring), adk-surface with its generated-API check and the web home end to end (9), and
@@ -310,6 +312,9 @@
 5 adk-realtime openai
 # The Gemini Live session: setup, usage reports, the audio stream end on commit.
 5 adk-realtime gemini
+# The Gemini Live Interactions session (`models/gemini-live-1` over `/v1beta/interactions/live`),
+# compiled completely isolated from legacy `BidiGenerateContent`.
+5 adk-realtime gemini-interactions
 # The Twilio Media Streams transport and G.711 codecs (ported from mikefaille/main):
 # in no default, so no other pair compiles them.
 5 adk-realtime twilio

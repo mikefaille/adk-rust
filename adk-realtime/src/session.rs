@@ -222,6 +222,37 @@ pub trait RealtimeSession: Send + Sync {
     /// Close the session gracefully.
     async fn close(&self) -> Result<()>;
 
+    /// Complete the provider-side stateful session cleanly and silently without
+    /// triggering a further model turn.
+    ///
+    /// Returns `Ok(true)` when the provider supports explicit silent completion
+    /// (for example, Gemini Live Interactions `interaction.complete` / terminal
+    /// close) and delivered the completion signal. Any final usage report
+    /// emitted on completion stays buffered for subsequent
+    /// [`next_event`](Self::next_event) reads before clean stream end (`None`).
+    ///
+    /// Providers without an explicit silent-completion frame inherit `Ok(false)`.
+    async fn complete_silently(&self) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Detach the local transport while keeping server-side interaction state
+    /// resident for later re-attachment.
+    ///
+    /// Returns `Ok(true)` when the provider supports detached suspension (for
+    /// example, Gemini Live Interactions `interaction.disconnect`). Providers
+    /// without detached suspension inherit `Ok(false)`.
+    async fn suspend_detached(&self) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Whether this session has already reached a clean server- or client-initiated
+    /// terminal end (`interaction.completed` / `complete_silently` / `suspend_detached`)
+    /// so draining to EOF should terminate cleanly without recovery or exhaustion.
+    fn is_gracefully_ended(&self) -> bool {
+        false
+    }
+
     /// Abruptly break the transport without a graceful close frame for testing recovery.
     #[cfg(any(test, feature = "recovery-test-utils"))]
     async fn force_transport_break(&self) -> Result<()> {

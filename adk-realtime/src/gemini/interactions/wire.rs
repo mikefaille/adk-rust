@@ -1,0 +1,1081 @@
+//! Typed `serde` wire DTOs and frame parsers for Gemini Live Interactions (`v1beta`).
+//!
+//! Centralizes all JSON serialization and deserialization for `POST /v1beta/interactions`
+//! and `wss://generativelanguage.googleapis.com/v1beta/interactions/live` without
+//! `tokio` or network I/O dependencies.
+
+use std::borrow::Cow;
+use std::time::Duration;
+
+use adk_core::{SchemaAdapter, SchemaCache};
+use adk_gemini::schema_adapter::GeminiSchemaAdapter;
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::config::{
+    EndOfSpeechSensitivity, RealtimeConfig, StartOfSpeechSensitivity, ToolDefinition, VadMode,
+};
+use crate::error::{RealtimeError, Result};
+use crate::events::{ErrorInfo, ModalityTokenCount, Usage};
+use crate::recovery::supervisor::parse_duration_string;
+
+use super::super::normalize_model_id;
+
+/// Zero-payload outbound session-lifecycle control frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ControlFrame {
+    Complete,
+    Cancel,
+    Disconnect,
+}
+
+impl ControlFrame {
+    pub(super) const fn event_type(self) -> &'static str {
+        match self {
+            Self::Complete => "interaction.complete",
+            Self::Cancel => "interaction.cancel",
+            Self::Disconnect => "interaction.disconnect",
+        }
+    }
+
+    pub(super) const fn as_client_frame(self) -> ClientFrame<'static> {
+        match self {
+            Self::Complete => ClientFrame::Complete,
+            Self::Cancel => ClientFrame::Cancel,
+            Self::Disconnect => ClientFrame::Disconnect,
+        }
+    }
+}
+
+/// Outbound `POST /v1beta/interactions` request body.
+#[derive(Debug, Serialize)]
+pub(super) struct CreateInteractionRequest {
+    pub model: String,
+    pub store: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system_instruction: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_mode: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<InteractionTool>,
+    pub generation_config: GenerationConfig,
+}
+
+/// Draft 2020-12 function tool declaration for Live Interactions.
+///
+/// Intentionally omits legacy `behavior`: Live Interactions rejects
+/// `tools[].behavior` with HTTP 400 (`#4209` Q1).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(super) struct InteractionTool {
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub parameters: Value,
+}
+
+/// Single entry inside `generation_config.speech_config` (`[SpeechConfigEntry; 1]`).
+#[derive(Debug, Serialize)]
+pub(super) struct SpeechConfigEntry {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub voice: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+}
+
+/// Audio input stream and VAD configuration (`activity_handling` omitted per `#4209` Q2).
+#[derive(Debug, Serialize)]
+pub(super) struct AudioConfig {
+    pub input_stream: &'static str,
+    pub vad_mode: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_of_speech_sensitivity: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_of_speech_sensitivity: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefix_padding_ms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub silence_duration_ms: Option<u32>,
+}
+
+/// Bilingual input transcription language pinning and custom vocabulary (`#4209` Q2).
+#[derive(Debug, Default, Serialize)]
+pub(super) struct WireTranscriptionConfig {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub language_codes: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub custom_vocabulary: Vec<String>,
+}
+
+/// Generation settings for `POST /v1beta/interactions`.
+///
+/// Enforces `speech_config: Option<[SpeechConfigEntry; 1]>` at compile time
+/// (flat object forms fail with HTTP 400 on live Studio) and omits unsupported
+/// `enable_affective_dialog`.
+#[derive(Debug, Serialize)]
+pub(super) struct GenerationConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speech_config: Option<[SpeechConfigEntry; 1]>,
+    pub audio_config: AudioConfig,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transcription_config: Option<WireTranscriptionConfig>,
+}
+
+/// Individual user content item inside an outbound `input` WebSocket frame.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "type")]
+pub(super) enum InputPart<'a> {
+    #[serde(rename = "text")]
+    Text { text: &'a str },
+    #[serde(rename = "image")]
+    Image { mime_type: &'a str, data: Cow<'a, str> },
+}
+
+/// Strongly-typed client-to-server WebSocket frames on `/v1beta/interactions/live`.
+#[derive(Debug, Serialize)]
+#[serde(tag = "event_type")]
+pub(super) enum ClientFrame<'a> {
+    #[serde(rename = "interaction.connect")]
+    Connect {
+        /// Live Interactions `interaction.connect` uses `"id"` (not `"interaction_id"`).
+        id: &'a str,
+    },
+    #[serde(rename = "input.audio.append")]
+    AudioAppend { data: &'a str },
+    #[serde(rename = "input.video.append")]
+    VideoAppend { mime_type: &'a str, data: &'a str },
+    #[serde(rename = "input")]
+    Input { content: Vec<InputPart<'a>> },
+    /// Intentionally omits `scheduling` (Live Interactions rejects
+    /// `function_result.scheduling` with WS 1007).
+    #[serde(rename = "function_result")]
+    FunctionResult { call_id: &'a str, name: &'a str, is_error: bool, result: &'a Value },
+    #[serde(rename = "input.audio.activity_start")]
+    ActivityStart,
+    #[serde(rename = "input.audio.activity_end")]
+    ActivityEnd,
+    #[serde(rename = "input.audio.stop")]
+    AudioStop,
+    #[serde(rename = "interaction.update")]
+    Update {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        system_instruction: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tools: Option<Vec<InteractionTool>>,
+    },
+    #[serde(rename = "interaction.complete")]
+    Complete,
+    #[serde(rename = "interaction.cancel")]
+    Cancel,
+    #[serde(rename = "interaction.disconnect")]
+    Disconnect,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ServerTerminalKind {
+    Completed,
+    Cancelled,
+}
+
+/// Structured error payload decoded from an inbound `"error"` frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct WireError {
+    pub code: String,
+    pub message: String,
+}
+
+impl WireError {
+    pub(super) fn is_expired(&self) -> bool {
+        is_expired_wire_error(&self.code, &self.message)
+    }
+
+    pub(super) fn into_realtime_error(self) -> RealtimeError {
+        if self.is_expired() {
+            return RealtimeError::InteractionExpired;
+        }
+        if matches!(
+            self.code.as_str(),
+            "unauthenticated" | "permission_denied" | "UNAUTHENTICATED" | "PERMISSION_DENIED"
+        ) {
+            return RealtimeError::AuthError(format!(
+                "Live Interactions error ({}): {}",
+                self.code, self.message
+            ));
+        }
+        RealtimeError::server(self.code, self.message)
+    }
+
+    pub(super) fn into_error_info(self) -> ErrorInfo {
+        ErrorInfo {
+            error_type: self.code.clone(),
+            code: Some(self.code),
+            message: self.message,
+            param: None,
+        }
+    }
+}
+
+/// Audio chunk payload on [`ServerFrame::AudioAppend`].
+///
+/// Keeps JSON parsing and base64 decoding outside [`super::protocol::ProtocolCore`]'s
+/// lock while remaining loss-free if an early suppression hint ever races a
+/// pre-enqueue `Claimed -> Active` guard rollback.
+#[derive(Debug)]
+pub(super) enum AudioPayload {
+    Empty,
+    Deferred(String),
+    Decoded(Result<Vec<u8>>),
+}
+
+impl AudioPayload {
+    pub(super) fn into_bytes(self) -> Result<Option<Vec<u8>>> {
+        match self {
+            Self::Empty => Ok(None),
+            Self::Deferred(b64) => decode_audio_base64(&b64).map(Some),
+            Self::Decoded(res) => res.map(Some),
+        }
+    }
+}
+
+/// Parsed server-to-client WebSocket frame on `/v1beta/interactions/live`.
+#[derive(Debug)]
+pub(super) enum ServerFrame {
+    Connected(Value),
+    AudioStart {
+        stream_id: String,
+    },
+    AudioAppend {
+        stream_id: Option<String>,
+        payload: AudioPayload,
+    },
+    AudioStop {
+        stream_id: Option<String>,
+    },
+    OutputInterrupted,
+    TranscriptStart {
+        transcript_id: Option<String>,
+        source: Option<String>,
+    },
+    TranscriptDelta {
+        transcript_id: Option<String>,
+        source: Option<String>,
+        text: Option<String>,
+        transcription_type: Option<String>,
+    },
+    TranscriptStop {
+        transcript_id: Option<String>,
+    },
+    FunctionCall {
+        call_id: String,
+        name: String,
+        arguments: Value,
+    },
+    StatusUpdate {
+        status: Option<String>,
+        usage: Option<Usage>,
+    },
+    UsageUpdate {
+        usage: Option<Usage>,
+    },
+    RequiresReconnection {
+        time_left: Option<String>,
+        rotation_window: Option<Duration>,
+    },
+    Terminal {
+        kind: ServerTerminalKind,
+        usage: Option<Usage>,
+    },
+    Error(WireError),
+    /// Forward-compatible sink for `step.*`, frames without `event_type`, and future events.
+    Ignored,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WireAudioFrame {
+    stream_id: Option<String>,
+    data: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WireTranscriptFrame {
+    transcript_id: Option<String>,
+    source: Option<String>,
+    text: Option<String>,
+    transcription_type: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WireFunctionCall {
+    call_id: Option<String>,
+    name: Option<String>,
+    arguments: Option<Value>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WireStatusUpdate {
+    status: Option<String>,
+    usage: Option<Value>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WireTerminal {
+    usage: Option<Value>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WireReconnect {
+    time_left: Option<String>,
+    #[serde(rename = "timeLeft")]
+    time_left_camel: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WireErrorBody {
+    code: Option<String>,
+    message: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WireErrorEnvelope {
+    error: Option<WireErrorBody>,
+    code: Option<String>,
+    message: Option<String>,
+}
+
+impl WireErrorEnvelope {
+    fn into_wire_error(self) -> WireError {
+        let (code, message) = match self.error {
+            Some(inner) => (inner.code.or(self.code), inner.message.or(self.message)),
+            None => (self.code, self.message),
+        };
+        WireError {
+            code: code.unwrap_or_else(|| "unknown".to_string()),
+            message: message.unwrap_or_else(|| "provider error".to_string()),
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WireModalityTokens {
+    modality: Option<String>,
+    tokens: Option<u32>,
+    token_count: Option<u32>,
+    #[serde(rename = "tokenCount")]
+    token_count_camel: Option<u32>,
+}
+
+impl WireModalityTokens {
+    fn into_modality_count(self) -> Option<ModalityTokenCount> {
+        let token_count = self.tokens.or(self.token_count).or(self.token_count_camel);
+        if self.modality.is_some() || token_count.is_some() {
+            Some(ModalityTokenCount { modality: self.modality, token_count })
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WireUsage {
+    total_input_tokens: Option<u32>,
+    input_tokens: Option<u32>,
+    prompt_token_count: Option<u32>,
+
+    total_output_tokens: Option<u32>,
+    output_tokens: Option<u32>,
+    response_token_count: Option<u32>,
+
+    total_tokens: Option<u32>,
+    total_token_count: Option<u32>,
+
+    total_cached_tokens: Option<u32>,
+    cached_tokens: Option<u32>,
+    cached_content_token_count: Option<u32>,
+
+    total_thought_tokens: Option<u32>,
+    thought_tokens: Option<u32>,
+    thoughts_token_count: Option<u32>,
+
+    total_tool_use_tokens: Option<u32>,
+    tool_use_prompt_token_count: Option<u32>,
+
+    input_tokens_by_modality: Option<Vec<WireModalityTokens>>,
+    output_tokens_by_modality: Option<Vec<WireModalityTokens>>,
+    cached_tokens_by_modality: Option<Vec<WireModalityTokens>>,
+}
+
+impl WireUsage {
+    fn convert_modalities(
+        entries: Option<Vec<WireModalityTokens>>,
+    ) -> Option<Vec<ModalityTokenCount>> {
+        let parsed: Vec<ModalityTokenCount> =
+            entries?.into_iter().filter_map(WireModalityTokens::into_modality_count).collect();
+        (!parsed.is_empty()).then_some(parsed)
+    }
+
+    fn into_usage(self, cumulative: bool) -> Option<Usage> {
+        let prompt_token_count =
+            self.total_input_tokens.or(self.input_tokens).or(self.prompt_token_count);
+        let response_token_count =
+            self.total_output_tokens.or(self.output_tokens).or(self.response_token_count);
+        let total_token_count = self.total_tokens.or(self.total_token_count);
+        let cached_content_token_count =
+            self.total_cached_tokens.or(self.cached_tokens).or(self.cached_content_token_count);
+        let thoughts_token_count =
+            self.total_thought_tokens.or(self.thought_tokens).or(self.thoughts_token_count);
+        let tool_use_prompt_token_count =
+            self.total_tool_use_tokens.or(self.tool_use_prompt_token_count);
+
+        if prompt_token_count.is_none()
+            && response_token_count.is_none()
+            && total_token_count.is_none()
+        {
+            return None;
+        }
+
+        Some(Usage {
+            prompt_token_count,
+            response_token_count,
+            total_token_count,
+            cached_content_token_count,
+            thoughts_token_count,
+            tool_use_prompt_token_count,
+            prompt_tokens_details: Self::convert_modalities(self.input_tokens_by_modality),
+            response_tokens_details: Self::convert_modalities(self.output_tokens_by_modality),
+            cache_tokens_details: Self::convert_modalities(self.cached_tokens_by_modality),
+            tool_use_prompt_tokens_details: None,
+            cumulative,
+        })
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct WireCreateResponse {
+    pub id: Option<String>,
+}
+
+impl ServerFrame {
+    pub(super) fn parse(raw: &str) -> Result<Self> {
+        let value: Value = serde_json::from_str(raw)
+            .map_err(|e| RealtimeError::protocol(format!("invalid JSON frame: {e}")))?;
+        Self::from_value(value)
+    }
+
+    /// Decode base64 audio payloads outside [`super::protocol::ProtocolCore`]'s
+    /// lock unless monotonic output suppression is already active.
+    pub(super) fn decode_outside_lock(self, skip_audio_decode: bool) -> Self {
+        match self {
+            Self::AudioAppend { stream_id, payload: AudioPayload::Deferred(b64) }
+                if !skip_audio_decode =>
+            {
+                Self::AudioAppend {
+                    stream_id,
+                    payload: AudioPayload::Decoded(decode_audio_base64(&b64)),
+                }
+            }
+            other => other,
+        }
+    }
+
+    pub(super) fn from_value(value: Value) -> Result<Self> {
+        let Some(event_type) = value.get("event_type").and_then(Value::as_str) else {
+            return Ok(Self::Ignored);
+        };
+
+        match event_type {
+            "interaction.connected" | "interaction.created" => Ok(Self::Connected(value)),
+
+            "output.audio.start" => {
+                let parsed: WireAudioFrame = serde_json::from_value(value).map_err(|e| {
+                    RealtimeError::protocol(format!("invalid output.audio.start frame: {e}"))
+                })?;
+                Ok(Self::AudioStart { stream_id: parsed.stream_id.unwrap_or_default() })
+            }
+
+            "output.audio.append" => {
+                let parsed: WireAudioFrame = serde_json::from_value(value).map_err(|e| {
+                    RealtimeError::protocol(format!("invalid output.audio.append frame: {e}"))
+                })?;
+                let payload = match parsed.data {
+                    Some(b64) => AudioPayload::Deferred(b64),
+                    None => AudioPayload::Empty,
+                };
+                Ok(Self::AudioAppend { stream_id: parsed.stream_id, payload })
+            }
+
+            "output.audio.stop" => {
+                let parsed: WireAudioFrame = serde_json::from_value(value).map_err(|e| {
+                    RealtimeError::protocol(format!("invalid output.audio.stop frame: {e}"))
+                })?;
+                Ok(Self::AudioStop { stream_id: parsed.stream_id })
+            }
+
+            "output.interrupted" => Ok(Self::OutputInterrupted),
+
+            "output.transcript.start" => {
+                let parsed: WireTranscriptFrame = serde_json::from_value(value).map_err(|e| {
+                    RealtimeError::protocol(format!("invalid output.transcript.start frame: {e}"))
+                })?;
+                Ok(Self::TranscriptStart {
+                    transcript_id: parsed.transcript_id,
+                    source: parsed.source,
+                })
+            }
+
+            "output.transcript.delta" => {
+                let parsed: WireTranscriptFrame = serde_json::from_value(value).map_err(|e| {
+                    RealtimeError::protocol(format!("invalid output.transcript.delta frame: {e}"))
+                })?;
+                Ok(Self::TranscriptDelta {
+                    transcript_id: parsed.transcript_id,
+                    source: parsed.source,
+                    text: parsed.text,
+                    transcription_type: parsed.transcription_type,
+                })
+            }
+
+            "output.transcript.stop" => {
+                let parsed: WireTranscriptFrame = serde_json::from_value(value).map_err(|e| {
+                    RealtimeError::protocol(format!("invalid output.transcript.stop frame: {e}"))
+                })?;
+                Ok(Self::TranscriptStop { transcript_id: parsed.transcript_id })
+            }
+
+            "function_call" => {
+                let parsed: WireFunctionCall = serde_json::from_value(value).map_err(|e| {
+                    RealtimeError::protocol(format!("invalid function_call frame: {e}"))
+                })?;
+                let call_id = parsed.call_id.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+                    RealtimeError::protocol("function_call frame missing non-empty call_id")
+                })?;
+                let name = parsed.name.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+                    RealtimeError::protocol("function_call frame missing non-empty name")
+                })?;
+                let arguments = parsed.arguments.unwrap_or_else(|| json!({}));
+                Ok(Self::FunctionCall { call_id, name, arguments })
+            }
+
+            "interaction.status_update" => {
+                let parsed: WireStatusUpdate = serde_json::from_value(value).map_err(|e| {
+                    RealtimeError::protocol(format!("invalid interaction.status_update frame: {e}"))
+                })?;
+                let usage = parsed.usage.as_ref().and_then(|u| parse_interactions_usage(u, true));
+                Ok(Self::StatusUpdate { status: parsed.status, usage })
+            }
+
+            "usage_update" => {
+                let usage_src = value.get("usage").unwrap_or(&value);
+                let usage = parse_interactions_usage(usage_src, false);
+                Ok(Self::UsageUpdate { usage })
+            }
+
+            "interaction.requires_reconnection" => {
+                let parsed: WireReconnect = serde_json::from_value(value).map_err(|e| {
+                    RealtimeError::protocol(format!(
+                        "invalid interaction.requires_reconnection frame: {e}"
+                    ))
+                })?;
+                let time_left = parsed.time_left.or(parsed.time_left_camel);
+                let rotation_window = time_left.as_deref().and_then(parse_duration_string);
+                Ok(Self::RequiresReconnection { time_left, rotation_window })
+            }
+
+            "interaction.completed" => {
+                let parsed: WireTerminal = serde_json::from_value(value).map_err(|e| {
+                    RealtimeError::protocol(format!("invalid interaction.completed frame: {e}"))
+                })?;
+                let usage = parsed.usage.as_ref().and_then(|u| parse_interactions_usage(u, true));
+                Ok(Self::Terminal { kind: ServerTerminalKind::Completed, usage })
+            }
+
+            "interaction.cancelled" | "interaction.canceled" => {
+                let parsed: WireTerminal = serde_json::from_value(value).map_err(|e| {
+                    RealtimeError::protocol(format!("invalid interaction.cancelled frame: {e}"))
+                })?;
+                let usage = parsed.usage.as_ref().and_then(|u| parse_interactions_usage(u, true));
+                Ok(Self::Terminal { kind: ServerTerminalKind::Cancelled, usage })
+            }
+
+            "error" => {
+                let parsed = serde_json::from_value::<WireErrorEnvelope>(value)
+                    .map(WireErrorEnvelope::into_wire_error)
+                    .unwrap_or_else(|_| WireError {
+                        code: "unknown".to_string(),
+                        message: "provider error".to_string(),
+                    });
+                Ok(Self::Error(parsed))
+            }
+
+            // Forward-compatibility rule: silently ignore `step.*` and unknown future events.
+            _ => Ok(Self::Ignored),
+        }
+    }
+}
+
+pub(super) fn decode_audio_base64(data_b64: &str) -> Result<Vec<u8>> {
+    base64::engine::general_purpose::STANDARD
+        .decode(data_b64)
+        .map_err(|e| RealtimeError::protocol(format!("invalid audio base64: {e}")))
+}
+
+pub(super) fn validate_config(config: &RealtimeConfig) -> Result<()> {
+    if config.affective_dialog == Some(true) {
+        return Err(RealtimeError::config(
+            "Live Interactions does not support affective_dialog; omit affective_dialog or set it to false",
+        ));
+    }
+    let _ = extract_thinking_level(config)?;
+    if let Some(vad) = &config.turn_detection
+        && vad.mode == VadMode::None
+        && (vad.start_of_speech_sensitivity.is_some()
+            || vad.end_of_speech_sensitivity.is_some()
+            || vad.prefix_padding_ms.is_some()
+            || vad.silence_duration_ms.is_some())
+    {
+        return Err(RealtimeError::config(
+            "manual VAD (VadMode::None) cannot be combined with automatic VAD tuning fields",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn extract_thinking_level(config: &RealtimeConfig) -> Result<Option<String>> {
+    let Some(extra) = &config.extra else {
+        return Ok(None);
+    };
+    let Some(raw) = extra.get("thinking_level") else {
+        return Ok(None);
+    };
+    let Some(text) = raw.as_str() else {
+        return Err(RealtimeError::config("extra.thinking_level must be a string"));
+    };
+    let lower = text.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "minimal" | "low" | "medium" | "high" => Ok(Some(lower)),
+        other => Err(RealtimeError::config(format!(
+            "unsupported thinking_level '{other}'; expected minimal, low, medium, or high"
+        ))),
+    }
+}
+
+pub(super) fn is_thinking_active(config: &RealtimeConfig) -> bool {
+    matches!(
+        extract_thinking_level(config).ok().flatten().as_deref(),
+        Some("low" | "medium" | "high")
+    )
+}
+
+pub(super) fn compile_interactions_tools(
+    tools: Option<&[ToolDefinition]>,
+) -> Result<Vec<InteractionTool>> {
+    let Some(defs) = tools else {
+        return Ok(Vec::new());
+    };
+    if defs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let cache = SchemaCache::new();
+    let adapter = GeminiSchemaAdapter::json_schema();
+    let mut compiled = Vec::with_capacity(defs.len());
+    for def in defs {
+        adapter
+            .validate_tool_name(&def.name)
+            .map_err(|e| RealtimeError::config(format!("invalid tool name '{}': {e}", def.name)))?;
+        let parameters = match &def.parameters {
+            Some(raw_schema) => cache.get_or_compile(raw_schema, &adapter).map_err(|e| {
+                RealtimeError::config(format!(
+                    "failed to compile Draft 2020-12 schema for tool '{}': {e}",
+                    def.name
+                ))
+            })?,
+            None => adapter.empty_schema(),
+        };
+        compiled.push(InteractionTool {
+            kind: "function",
+            name: def.name.clone(),
+            description: def.description.clone(),
+            parameters,
+        });
+    }
+    Ok(compiled)
+}
+
+/// Construct the typed request DTO for `POST /v1beta/interactions`.
+pub(super) fn build_create_request_dto(
+    model: &str,
+    config: &RealtimeConfig,
+) -> Result<CreateInteractionRequest> {
+    validate_config(config)?;
+
+    let store = config
+        .extra
+        .as_ref()
+        .and_then(|e| e.get("store"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let (input, input_mode) = if let Some(extra) = &config.extra
+        && let Some(seeded) = extra.get("input")
+    {
+        let mode = extra.get("input_mode").and_then(Value::as_str).unwrap_or("silent").to_string();
+        (Some(seeded.clone()), Some(mode))
+    } else {
+        (None, None)
+    };
+
+    let tools = compile_interactions_tools(config.tools.as_deref())?;
+    let thinking_level = extract_thinking_level(config)?;
+
+    let language = config.language.as_ref().map(|l| l.as_str().to_string()).or_else(|| {
+        config
+            .extra
+            .as_ref()
+            .and_then(|e| e.get("language_code"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    });
+    let speech_config = if config.voice.is_some() || language.is_some() {
+        Some([SpeechConfigEntry { voice: config.voice.clone(), language }])
+    } else {
+        None
+    };
+
+    let audio_config = match &config.turn_detection {
+        Some(vad) => match vad.mode {
+            VadMode::None => AudioConfig {
+                input_stream: "audio/pcm;rate=16000",
+                vad_mode: "manual",
+                start_of_speech_sensitivity: None,
+                end_of_speech_sensitivity: None,
+                prefix_padding_ms: None,
+                silence_duration_ms: None,
+            },
+            VadMode::ServerVad | VadMode::SemanticVad => AudioConfig {
+                input_stream: "audio/pcm;rate=16000",
+                vad_mode: "auto",
+                start_of_speech_sensitivity: vad.start_of_speech_sensitivity.map(|s| match s {
+                    StartOfSpeechSensitivity::High => "high",
+                    StartOfSpeechSensitivity::Low => "low",
+                }),
+                end_of_speech_sensitivity: vad.end_of_speech_sensitivity.map(|s| match s {
+                    EndOfSpeechSensitivity::High => "high",
+                    EndOfSpeechSensitivity::Low => "low",
+                }),
+                prefix_padding_ms: vad.prefix_padding_ms,
+                silence_duration_ms: vad.silence_duration_ms,
+            },
+        },
+        None => AudioConfig {
+            input_stream: "audio/pcm;rate=16000",
+            vad_mode: "auto",
+            start_of_speech_sensitivity: None,
+            end_of_speech_sensitivity: None,
+            prefix_padding_ms: None,
+            silence_duration_ms: None,
+        },
+    };
+
+    let transcription_config =
+        config.input_audio_transcription.as_ref().map(|tc| WireTranscriptionConfig {
+            language_codes: tc
+                .language_codes
+                .iter()
+                .map(|code| code.as_str().to_string())
+                .collect(),
+            custom_vocabulary: tc.custom_vocabulary.clone().unwrap_or_default(),
+        });
+
+    Ok(CreateInteractionRequest {
+        model: normalize_model_id(model),
+        store,
+        system_instruction: config.instruction.clone(),
+        input,
+        input_mode,
+        tools,
+        generation_config: GenerationConfig {
+            temperature: config.temperature,
+            max_output_tokens: config.max_response_output_tokens,
+            thinking_level,
+            speech_config,
+            audio_config,
+            transcription_config,
+        },
+    })
+}
+
+/// Construct the JSON request body for `POST /v1beta/interactions`.
+#[cfg(test)]
+pub(crate) fn build_create_request(model: &str, config: &RealtimeConfig) -> Result<Value> {
+    let dto = build_create_request_dto(model, config)?;
+    serde_json::to_value(dto).map_err(Into::into)
+}
+
+pub(super) fn translate_user_parts<'a>(
+    parts: &'a [adk_core::types::Part],
+) -> Result<Vec<InputPart<'a>>> {
+    let mut items = Vec::with_capacity(parts.len());
+    for part in parts {
+        match part {
+            adk_core::types::Part::Text { text } => {
+                items.push(InputPart::Text { text: text.as_str() });
+            }
+            adk_core::types::Part::InlineData { mime_type, data, .. } => {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(data);
+                items.push(InputPart::Image {
+                    mime_type: mime_type.as_str(),
+                    data: Cow::Owned(b64),
+                });
+            }
+            _ => {
+                return Err(RealtimeError::config(
+                    "Live Interactions inline input supports only text and inline media parts",
+                ));
+            }
+        }
+    }
+    Ok(items)
+}
+
+pub(super) fn classify_wire_error(value: &Value) -> RealtimeError {
+    serde_json::from_value::<WireErrorEnvelope>(value.clone())
+        .map(WireErrorEnvelope::into_wire_error)
+        .unwrap_or_else(|_| WireError {
+            code: "unknown".to_string(),
+            message: "provider error".to_string(),
+        })
+        .into_realtime_error()
+}
+
+fn is_expired_wire_error(code: &str, message: &str) -> bool {
+    if code.eq_ignore_ascii_case("interaction_expired") || code.eq_ignore_ascii_case("not_found") {
+        return true;
+    }
+    is_expired_message(message)
+}
+
+pub(super) fn is_expired_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("invalid interaction_id")
+        || lower.contains("already ended")
+        || lower.contains("cannot be reconnected")
+        || lower.contains("interaction_expired")
+        || (lower.contains("interaction") && lower.contains("expired"))
+        || lower.contains("interaction not found")
+}
+
+/// Parse Live Interactions `usage` / `usage_update` JSON into provider-neutral [`Usage`].
+fn parse_interactions_usage(val: &Value, cumulative: bool) -> Option<Usage> {
+    if !val.is_object() {
+        return None;
+    }
+    serde_json::from_value::<WireUsage>(val.clone())
+        .ok()
+        .and_then(|wire| wire.into_usage(cumulative))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{LanguageCode, ToolBehavior, VadConfig};
+
+    #[test]
+    fn build_create_request_emits_verified_wire_shape_and_draft_2020_12_tools() {
+        let tool = ToolDefinition::new("submit_result")
+            .with_description("Submit structured intake")
+            .with_behavior(ToolBehavior::Blocking)
+            .with_parameters(json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "kind": { "type": "string", "enum": ["callback", "info"] },
+                    "phone": { "type": "string", "pattern": "^[0-9]{10}$", "minLength": 10, "maxLength": 10 }
+                },
+                "required": ["kind"],
+                "allOf": [{
+                    "if": { "properties": { "kind": { "const": "callback" } } },
+                    "then": { "required": ["phone"] }
+                }]
+            }));
+
+        let mut config = RealtimeConfig::default()
+            .with_instruction("Be concise.")
+            .with_voice("Puck")
+            .with_language(LanguageCode::parse("fr-CA").unwrap())
+            .with_vad(VadConfig {
+                mode: VadMode::ServerVad,
+                start_of_speech_sensitivity: Some(StartOfSpeechSensitivity::Low),
+                end_of_speech_sensitivity: Some(EndOfSpeechSensitivity::High),
+                prefix_padding_ms: Some(120),
+                silence_duration_ms: Some(500),
+                interrupt_response: Some(true),
+                ..Default::default()
+            })
+            .with_transcription_language_codes(vec![
+                LanguageCode::parse("fr-CA").unwrap(),
+                LanguageCode::parse("en-US").unwrap(),
+            ])
+            .with_transcription_custom_vocabulary(["Kubernetes", "BigQuery"])
+            .with_tool(tool);
+        config.extra = Some(json!({
+            "thinking_level": "MINIMAL",
+            "input": [{ "type": "user_input", "content": [{ "type": "text", "text": "seeded" }] }]
+        }));
+
+        let body = build_create_request("gemini-live-1", &config).expect("create request builds");
+        assert_eq!(body["model"], json!("models/gemini-live-1"));
+        assert_eq!(body["store"], json!(false));
+        assert_eq!(body["system_instruction"], json!("Be concise."));
+        assert_eq!(body["input_mode"], json!("silent"));
+        assert!(body["input"].is_array());
+
+        // Tools preserve Draft 2020-12 and omit legacy `behavior`.
+        let tools = body["tools"].as_array().expect("tools array");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["type"], json!("function"));
+        assert!(tools[0].get("behavior").is_none());
+        assert_eq!(tools[0]["parameters"]["additionalProperties"], json!(false));
+        assert!(tools[0]["parameters"]["allOf"].is_array());
+        assert_eq!(tools[0]["parameters"]["properties"]["phone"]["pattern"], json!("^[0-9]{10}$"));
+
+        let gen_cfg = &body["generation_config"];
+        assert_eq!(gen_cfg["thinking_level"], json!("minimal"));
+        // speech_config must be a 1-element array.
+        assert_eq!(gen_cfg["speech_config"], json!([{ "voice": "Puck", "language": "fr-CA" }]));
+        assert_eq!(gen_cfg["audio_config"]["input_stream"], json!("audio/pcm;rate=16000"));
+        assert_eq!(gen_cfg["audio_config"]["vad_mode"], json!("auto"));
+        assert_eq!(gen_cfg["audio_config"]["start_of_speech_sensitivity"], json!("low"));
+        assert_eq!(gen_cfg["audio_config"]["end_of_speech_sensitivity"], json!("high"));
+        assert_eq!(gen_cfg["audio_config"]["prefix_padding_ms"], json!(120));
+        assert_eq!(gen_cfg["audio_config"]["silence_duration_ms"], json!(500));
+        assert!(gen_cfg["audio_config"].get("activity_handling").is_none());
+        assert!(gen_cfg.get("enable_affective_dialog").is_none());
+        assert_eq!(
+            gen_cfg["transcription_config"],
+            json!({
+                "language_codes": ["fr-CA", "en-US"],
+                "custom_vocabulary": ["Kubernetes", "BigQuery"]
+            })
+        );
+    }
+
+    #[test]
+    fn build_create_request_rejects_affective_dialog_and_bad_thinking_level() {
+        let cfg = RealtimeConfig::default().with_affective_dialog(true);
+        let err = build_create_request("gemini-live-1", &cfg).unwrap_err();
+        assert!(matches!(err, RealtimeError::ConfigError(_)), "{err:?}");
+
+        let bad_thinking = RealtimeConfig {
+            extra: Some(json!({ "thinking_level": "ultra" })),
+            ..Default::default()
+        };
+        let err = build_create_request("gemini-live-1", &bad_thinking).unwrap_err();
+        assert!(matches!(err, RealtimeError::ConfigError(_)), "{err:?}");
+    }
+
+    #[test]
+    fn parse_interactions_usage_maps_cumulative_and_incremental_modality_splits() {
+        let raw = json!({
+            "total_input_tokens": 5216,
+            "total_cached_tokens": 3098,
+            "total_output_tokens": 170,
+            "total_thought_tokens": 12,
+            "total_tokens": 5386,
+            "input_tokens_by_modality": [
+                { "modality": "text", "tokens": 4176 },
+                { "modality": "audio", "tokens": 1040 }
+            ],
+            "cached_tokens_by_modality": [
+                { "modality": "text", "tokens": 2978 },
+                { "modality": "audio", "tokens": 120 }
+            ],
+            "output_tokens_by_modality": [
+                { "modality": "text", "tokens": 24 },
+                { "modality": "audio", "tokens": 146 }
+            ]
+        });
+
+        let cumulative = parse_interactions_usage(&raw, true).expect("cumulative usage");
+        assert!(cumulative.cumulative);
+        assert_eq!(cumulative.prompt_token_count, Some(5216));
+        assert_eq!(cumulative.cached_content_token_count, Some(3098));
+        assert_eq!(cumulative.thoughts_token_count, Some(12));
+        let metered = crate::metering::RealtimeUsage::from_event_usage(&cumulative).unwrap();
+        assert_eq!(metered.cached_text_input_tokens, Some(2978));
+        assert_eq!(metered.cached_audio_input_tokens, Some(120));
+
+        let incremental = parse_interactions_usage(&raw, false).expect("incremental usage");
+        assert!(!incremental.cumulative);
+    }
+
+    #[test]
+    fn expired_wire_error_maps_to_interaction_expired() {
+        let bogus = json!({
+            "event_type": "error",
+            "error": { "code": "invalid_request", "message": "Invalid interaction_id." }
+        });
+        assert!(matches!(classify_wire_error(&bogus), RealtimeError::InteractionExpired));
+
+        let ended = json!({
+            "event_type": "error",
+            "error": {
+                "code": "invalid_request",
+                "message": "Interaction has already ended and cannot be reconnected."
+            }
+        });
+        assert!(matches!(classify_wire_error(&ended), RealtimeError::InteractionExpired));
+    }
+
+    #[test]
+    fn translate_user_parts_always_emits_content_array() {
+        let parts = [adk_core::types::Part::Text { text: "hi".into() }];
+        let single = translate_user_parts(&parts).unwrap();
+        let serialized = serde_json::to_value(ClientFrame::Input { content: single }).unwrap();
+        assert_eq!(
+            serialized,
+            json!({
+                "event_type": "input",
+                "content": [{ "type": "text", "text": "hi" }]
+            })
+        );
+    }
+
+    #[test]
+    fn build_create_request_emits_empty_transcription_config_when_unpinned() {
+        let cfg = RealtimeConfig::default().with_transcription();
+        let body = build_create_request("gemini-live-1", &cfg).expect("create request builds");
+        assert_eq!(body["generation_config"]["transcription_config"], json!({}));
+    }
+
+    #[test]
+    fn client_and_server_frames_preserve_wire_invariants() {
+        let result_val = json!({"status": "accepted"});
+        let fn_res = serde_json::to_value(ClientFrame::FunctionResult {
+            call_id: "call-1",
+            name: "submit",
+            is_error: false,
+            result: &result_val,
+        })
+        .unwrap();
+        assert_eq!(fn_res["event_type"], json!("function_result"));
+        assert!(fn_res.get("scheduling").is_none());
+
+        assert!(matches!(
+            ServerFrame::parse(r#"{"event_type":"step.started","step_id":"s1"}"#).unwrap(),
+            ServerFrame::Ignored
+        ));
+        assert!(matches!(
+            ServerFrame::parse(r#"{"event_type":"interaction.canceled"}"#).unwrap(),
+            ServerFrame::Terminal { kind: ServerTerminalKind::Cancelled, .. }
+        ));
+    }
+}

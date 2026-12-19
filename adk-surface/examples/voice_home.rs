@@ -23,7 +23,7 @@ use adk_core::{
 use adk_harness::{Harness, HarnessAgent, HarnessMode, InstructionsConfig, Pack};
 use adk_model::{ScriptedLlm, ScriptedResponse};
 use adk_realtime::RealtimeModel;
-use adk_realtime::gemini::{GeminiLiveBackend, GeminiRealtimeModel};
+use adk_realtime::gemini::{GeminiInteractionsBackend, GeminiInteractionsModel};
 use adk_realtime::openai::OpenAIRealtimeModel;
 use adk_runner::Runner;
 use adk_server::auth_bridge::{RequestContextError, RequestContextExtractor};
@@ -126,8 +126,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut offered = 0;
     let gemini = std::env::var("GOOGLE_API_KEY").or_else(|_| std::env::var("GEMINI_API_KEY"));
     if let Ok(key) = gemini {
-        let model = GeminiRealtimeModel::new(
-            GeminiLiveBackend::studio(key),
+        let model = GeminiInteractionsModel::new(
+            GeminiInteractionsBackend::studio(key),
             adk_model::catalog::GEMINI_LIVE_DEFAULT,
         );
         let info = VoiceModel {
@@ -136,9 +136,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             input_rate: 16_000,
             output_rate: 24_000,
         };
-        hub = hub
-            .model(info, Arc::new(model), FramePolicy::GEMINI)
-            .context_window_compression("gemini");
+        hub = hub.model(info, Arc::new(model), FramePolicy::GEMINI);
         offered += 1;
     }
     if let Ok(key) = std::env::var("OPENAI_API_KEY") {

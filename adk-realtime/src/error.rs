@@ -46,6 +46,10 @@ pub enum RealtimeError {
     #[error("Session already closed")]
     SessionClosed,
 
+    /// Server-side stateful interaction expired or was not found on reconnect.
+    #[error("interaction session expired or not found")]
+    InteractionExpired,
+
     /// Context mutation requires turn quiescence (no in-flight tool
     /// call or speech). A precondition refusal, not a transport failure:
     /// nothing was sent and no state changed.
@@ -176,6 +180,7 @@ impl RealtimeError {
             Self::AuthError(_) => "auth",
             Self::NotConnected => "not_connected",
             Self::SessionClosed => "session_closed",
+            Self::InteractionExpired => "interaction_expired",
             Self::NotQuiescent => "not_quiescent",
             Self::ConfigError(_) => "config",
             Self::AudioFormatError(_) => "audio_format",
@@ -447,6 +452,15 @@ mod tests {
     }
 
     #[test]
+    fn interaction_expired_error_classification() {
+        let err = RealtimeError::InteractionExpired;
+        assert_eq!(err.kind(), "interaction_expired");
+        assert!(err.delivery_certainty().is_none());
+        assert!(!err.is_connection_reset());
+        assert!(err.to_string().contains("expired"), "{err}");
+    }
+
+    #[test]
     fn kind_returns_fixed_variant_names_without_payload() {
         let secret = "secret-payload";
         let serde_err = serde_json::from_str::<serde_json::Value>("{").unwrap_err();
@@ -458,6 +472,7 @@ mod tests {
             (RealtimeError::AuthError(secret.into()), "auth"),
             (RealtimeError::NotConnected, "not_connected"),
             (RealtimeError::SessionClosed, "session_closed"),
+            (RealtimeError::InteractionExpired, "interaction_expired"),
             (RealtimeError::NotQuiescent, "not_quiescent"),
             (RealtimeError::ConfigError(secret.into()), "config"),
             (RealtimeError::AudioFormatError(secret.into()), "audio_format"),

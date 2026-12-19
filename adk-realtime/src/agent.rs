@@ -1504,14 +1504,19 @@ impl Agent for RealtimeAgent {
                                         if let Some(current) =
                                             RealtimeUsage::from_event_usage(&usage)
                                         {
-                                            if let Some(delta) =
-                                                current.cumulative_delta(last_cumulative_usage)
-                                            {
+                                            let delta = if usage.cumulative {
+                                                let delta =
+                                                    current.cumulative_delta(last_cumulative_usage);
+                                                last_cumulative_usage = Some(current);
+                                                delta
+                                            } else {
+                                                (!current.is_zero()).then_some(current)
+                                            };
+                                            if let Some(delta) = delta {
                                                 metadata = Some(delta.to_usage_metadata(
                                                     pricing.map(|pricing| pricing.cost_usd(&delta)),
                                                 ));
                                             }
-                                            last_cumulative_usage = Some(current);
                                         }
                                         metadata
                                     }

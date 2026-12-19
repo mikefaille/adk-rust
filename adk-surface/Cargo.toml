@@ -55,7 +55,7 @@ voice = ["adk-harness/voice", "dep:adk-realtime", "adk-realtime/integration", "d
 website = ["web", "dep:adk-website", "dep:base64"]
 # Gemini Live and the OpenAI Realtime API, for the live voice test and the `voice_home`
 # example only: a host builds its own provider models.
-voice-live = ["voice", "adk-realtime/gemini", "adk-realtime/openai"]
+voice-live = ["voice", "adk-realtime/gemini", "adk-realtime/gemini-interactions", "adk-realtime/openai"]
 # Screen actions people and agents share (spec 3.3 §2 item 7, §5.6, §6.1 `verb-ui`;
 # Experimental): snoozing something in Coming up from the home, the terminal, voice and an
 # agent, always through the governed path. It adds no dependency; its web, terminal and voice

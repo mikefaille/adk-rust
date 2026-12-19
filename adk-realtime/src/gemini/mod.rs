@@ -39,19 +39,47 @@
 //! }
 //! ```
 
+#[cfg(feature = "gemini")]
 mod model;
+#[cfg(feature = "gemini")]
 mod session;
 
+#[cfg(feature = "gemini-interactions")]
+pub mod interactions;
+
+#[cfg(feature = "gemini")]
 pub use model::GeminiRealtimeModel;
+#[cfg(feature = "gemini")]
 pub use session::{
     ActivityDetection, ActivitySignalOutcome, ActivitySignaller, GeminiLiveBackend,
-    GeminiRealtimeSession, normalize_model_id,
+    GeminiRealtimeSession,
+};
+
+#[cfg(feature = "gemini-interactions")]
+pub use interactions::{
+    GEMINI_INTERACTIONS_DEFAULT_MODEL, GEMINI_INTERACTIONS_HTTP_BASE, GEMINI_INTERACTIONS_WS_URL,
+    GeminiInteractionsBackend, GeminiInteractionsModel, GeminiInteractionsSession,
 };
 
 #[cfg(feature = "vertex-live")]
 pub use session::build_vertex_live_url;
 
+/// Ensure the model ID is prefixed with `"models/"` unless it already carries a
+/// recognized Google resource prefix.
+pub fn normalize_model_id(model_id: &str) -> String {
+    if model_id.starts_with("models/")
+        || model_id.starts_with("tunedModels/")
+        || model_id.starts_with("projects/")
+        || model_id.starts_with("publishers/")
+    {
+        model_id.to_string()
+    } else {
+        format!("models/{model_id}")
+    }
+}
+
 /// Gemini Live API WebSocket URL template.
+#[cfg(feature = "gemini")]
 pub const GEMINI_LIVE_URL: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 
 /// URL template for Vertex AI Live WebSocket endpoint.
@@ -59,7 +87,8 @@ pub const GEMINI_LIVE_URL: &str = "wss://generativelanguage.googleapis.com/ws/go
 #[cfg(feature = "vertex-live")]
 pub const VERTEX_LIVE_URL_TEMPLATE: &str = "wss://{region}-aiplatform.googleapis.com/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent?project_id={project_id}";
 
-/// Default model for Gemini Live.
+/// Default model for Gemini Live (`BidiGenerateContent`).
+#[cfg(feature = "gemini")]
 pub const DEFAULT_MODEL: &str = "models/gemini-3.8-live";
 
 /// Available voices for Gemini Live (varies by model).

@@ -69,6 +69,15 @@ pub struct RealtimeUsage {
     /// Input tokens served from the provider's cache.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_input_tokens: Option<u32>,
+    /// Cached input text tokens, when the provider breaks cached input down by modality.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_text_input_tokens: Option<u32>,
+    /// Cached input audio tokens, when the provider breaks cached input down by modality.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_audio_input_tokens: Option<u32>,
+    /// Cached input image tokens, when the provider breaks cached input down by modality.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_image_input_tokens: Option<u32>,
     /// Output text tokens, when the provider breaks output down by modality.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_text_tokens: Option<u32>,
@@ -111,6 +120,9 @@ impl RealtimeUsage {
             input_text_tokens: count(input.and_then(|d| d.get("text_tokens"))),
             input_audio_tokens: count(input.and_then(|d| d.get("audio_tokens"))),
             cached_input_tokens: count(input.and_then(|d| d.get("cached_tokens"))),
+            cached_text_input_tokens: None,
+            cached_audio_input_tokens: None,
+            cached_image_input_tokens: None,
             output_text_tokens: count(output.and_then(|d| d.get("text_tokens"))),
             output_audio_tokens: count(output.and_then(|d| d.get("audio_tokens"))),
         })
@@ -133,6 +145,7 @@ impl RealtimeUsage {
             })
         };
         let input = usage.get("promptTokensDetails");
+        let cached = usage.get("cacheTokensDetails");
         let output = usage.get("responseTokensDetails");
         let input_tokens = input_tokens.unwrap_or(0);
         let output_tokens = output_tokens.unwrap_or(0);
@@ -143,6 +156,9 @@ impl RealtimeUsage {
             input_text_tokens: modality(input, "TEXT"),
             input_audio_tokens: modality(input, "AUDIO"),
             cached_input_tokens: count(usage.get("cachedContentTokenCount")),
+            cached_text_input_tokens: modality(cached, "TEXT"),
+            cached_audio_input_tokens: modality(cached, "AUDIO"),
+            cached_image_input_tokens: modality(cached, "IMAGE"),
             output_text_tokens: modality(output, "TEXT"),
             output_audio_tokens: modality(output, "AUDIO"),
         })
@@ -183,6 +199,9 @@ impl RealtimeUsage {
             input_text_tokens: modality(usage.prompt_tokens_details.as_ref(), "TEXT"),
             input_audio_tokens: modality(usage.prompt_tokens_details.as_ref(), "AUDIO"),
             cached_input_tokens: usage.cached_content_token_count,
+            cached_text_input_tokens: modality(usage.cache_tokens_details.as_ref(), "TEXT"),
+            cached_audio_input_tokens: modality(usage.cache_tokens_details.as_ref(), "AUDIO"),
+            cached_image_input_tokens: modality(usage.cache_tokens_details.as_ref(), "IMAGE"),
             output_text_tokens: modality(usage.response_tokens_details.as_ref(), "TEXT"),
             output_audio_tokens: modality(usage.response_tokens_details.as_ref(), "AUDIO"),
         })
@@ -217,6 +236,18 @@ impl RealtimeUsage {
                 self.cached_input_tokens,
                 previous.cached_input_tokens,
             ),
+            cached_text_input_tokens: optional_delta(
+                self.cached_text_input_tokens,
+                previous.cached_text_input_tokens,
+            ),
+            cached_audio_input_tokens: optional_delta(
+                self.cached_audio_input_tokens,
+                previous.cached_audio_input_tokens,
+            ),
+            cached_image_input_tokens: optional_delta(
+                self.cached_image_input_tokens,
+                previous.cached_image_input_tokens,
+            ),
             output_text_tokens: optional_delta(
                 self.output_text_tokens,
                 previous.output_text_tokens,
@@ -229,7 +260,38 @@ impl RealtimeUsage {
         (!delta.is_zero()).then_some(delta)
     }
 
-    fn is_zero(&self) -> bool {
+    pub(crate) fn saturating_add(self, other: Self) -> Self {
+        let add_opt = |a: Option<u32>, b: Option<u32>| match (a, b) {
+            (Some(a), Some(b)) => Some(a.saturating_add(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        Self {
+            input_tokens: self.input_tokens.saturating_add(other.input_tokens),
+            output_tokens: self.output_tokens.saturating_add(other.output_tokens),
+            total_tokens: self.total_tokens.saturating_add(other.total_tokens),
+            input_text_tokens: add_opt(self.input_text_tokens, other.input_text_tokens),
+            input_audio_tokens: add_opt(self.input_audio_tokens, other.input_audio_tokens),
+            cached_input_tokens: add_opt(self.cached_input_tokens, other.cached_input_tokens),
+            cached_text_input_tokens: add_opt(
+                self.cached_text_input_tokens,
+                other.cached_text_input_tokens,
+            ),
+            cached_audio_input_tokens: add_opt(
+                self.cached_audio_input_tokens,
+                other.cached_audio_input_tokens,
+            ),
+            cached_image_input_tokens: add_opt(
+                self.cached_image_input_tokens,
+                other.cached_image_input_tokens,
+            ),
+            output_text_tokens: add_opt(self.output_text_tokens, other.output_text_tokens),
+            output_audio_tokens: add_opt(self.output_audio_tokens, other.output_audio_tokens),
+        }
+    }
+
+    pub(crate) fn is_zero(&self) -> bool {
         self.input_tokens == 0
             && self.output_tokens == 0
             && self.total_tokens == 0
@@ -237,6 +299,9 @@ impl RealtimeUsage {
                 self.input_text_tokens,
                 self.input_audio_tokens,
                 self.cached_input_tokens,
+                self.cached_text_input_tokens,
+                self.cached_audio_input_tokens,
+                self.cached_image_input_tokens,
                 self.output_text_tokens,
                 self.output_audio_tokens,
             ]
@@ -303,7 +368,21 @@ impl RealtimePricing {
         let cached = usage.cached_input_tokens.unwrap_or(0);
         let (input_text, input_audio) = match (usage.input_text_tokens, usage.input_audio_tokens) {
             (None, None) => (usage.input_tokens.saturating_sub(cached), 0),
-            (text, audio) => (text.unwrap_or(0).saturating_sub(cached), audio.unwrap_or(0)),
+            (text, audio) => {
+                if usage.cached_text_input_tokens.is_some()
+                    || usage.cached_audio_input_tokens.is_some()
+                {
+                    (
+                        text.unwrap_or(0)
+                            .saturating_sub(usage.cached_text_input_tokens.unwrap_or(0)),
+                        audio
+                            .unwrap_or(0)
+                            .saturating_sub(usage.cached_audio_input_tokens.unwrap_or(0)),
+                    )
+                } else {
+                    (text.unwrap_or(0).saturating_sub(cached), audio.unwrap_or(0))
+                }
+            }
         };
         let (output_text, output_audio) =
             match (usage.output_text_tokens, usage.output_audio_tokens) {
@@ -323,10 +402,21 @@ impl RealtimePricing {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PendingIncrementalUsage {
+    usage: RealtimeUsage,
+    cost_micro_usd: Option<u64>,
+}
+
 #[derive(Debug, Default)]
 struct CumulativeBaselineState {
     last_reconnected_epoch: u64,
     last_usage: Option<RealtimeUsage>,
+    /// Unsettled incremental usage carried forward across a transient spend-ledger
+    /// commit failure so non-cumulative usage reports are never silently lost.
+    /// Each report's cost is computed before merging so optional modality
+    /// breakdowns cannot distort fallback pricing across retries.
+    pending_incremental: Option<PendingIncrementalUsage>,
 }
 
 /// Meters the responses of one session in the run's spend ledger.
@@ -423,7 +513,16 @@ impl ResponseMeter {
     /// [`RealtimeError::SpendRefused`] when a hold had to be opened here and the ledger
     /// refused it: the response already happened, so the caller ends the session.
     pub(crate) async fn end_response(&self, response: &Value) -> Result<Option<UsageMetadata>> {
-        self.settle_usage(RealtimeUsage::from_response(response)).await
+        if response.get("usageDeferred").and_then(Value::as_bool) == Some(true) {
+            // Live Interactions reports turn/session usage via standalone
+            // `ServerEvent::Usage` events; keep the open hold for `end_usage`
+            // (or `flush_and_abandon` on session close) instead of committing
+            // an estimate here and opening a second hold on the next `Usage`.
+            return Ok(None);
+        }
+        let is_cumulative =
+            response.get("usageMetadata").is_some() && self.provider.eq_ignore_ascii_case("gemini");
+        self.settle_usage(RealtimeUsage::from_response(response), is_cumulative).await
     }
 
     /// Settles a standalone usage event. Reports with no billable delta do not
@@ -434,21 +533,32 @@ impl ResponseMeter {
     /// [`RealtimeError::SpendRefused`] when a hold had to be opened here and the ledger
     /// refused it: the response already happened, so the caller ends the session.
     pub(crate) async fn end_usage(&self, usage: &EventUsage) -> Result<Option<UsageMetadata>> {
-        let Some(usage) = RealtimeUsage::from_event_usage(usage) else {
+        let Some(parsed) = RealtimeUsage::from_event_usage(usage) else {
             return Ok(None);
         };
-        self.settle_usage(Some(usage)).await
+        let is_cumulative = usage.cumulative && self.provider.eq_ignore_ascii_case("gemini");
+        self.settle_usage(Some(parsed), is_cumulative).await
     }
 
-    async fn settle_usage(&self, reported: Option<RealtimeUsage>) -> Result<Option<UsageMetadata>> {
-        let mut cumulative_guard: Option<tokio::sync::MutexGuard<'_, CumulativeBaselineState>> =
-            None;
+    async fn settle_usage(
+        &self,
+        reported: Option<RealtimeUsage>,
+        is_cumulative: bool,
+    ) -> Result<Option<UsageMetadata>> {
+        let mut state_guard: Option<tokio::sync::MutexGuard<'_, CumulativeBaselineState>> = None;
         let mut cumulative_to_store = None;
+        let mut incremental_to_retry = None;
+        let mut precomputed_cost_micro_usd: Option<u64> = None;
+        // Empirical wire contract: cumulative (`interaction.status_update` /
+        // `completed` / `cancelled`) and incremental (`usage_update` / OpenAI
+        // per-response usage) reports are mutually exclusive per session.
+        // Mixing both modes on one `ResponseMeter` is unsupported because
+        // `last_usage` only tracks cumulative watermarks.
         let usage = match reported {
-            Some(current) if self.provider.eq_ignore_ascii_case("gemini") => {
+            Some(current) if is_cumulative => {
                 let guard = self.cumulative_state.lock().await;
                 let delta = current.cumulative_delta(guard.last_usage);
-                cumulative_guard = Some(guard);
+                state_guard = Some(guard);
                 match delta {
                     Some(delta) => {
                         cumulative_to_store = Some(current);
@@ -457,14 +567,40 @@ impl ResponseMeter {
                     None => return Ok(None),
                 }
             }
-            other => other,
+            Some(current) => {
+                let guard = self.cumulative_state.lock().await;
+                let current_cost = self.pricing.map(|pricing| pricing.cost_micro_usd(&current));
+                let pending = match guard.pending_incremental {
+                    Some(prev) => PendingIncrementalUsage {
+                        usage: prev.usage.saturating_add(current),
+                        cost_micro_usd: prev
+                            .cost_micro_usd
+                            .zip(current_cost)
+                            .map(|(a, b)| a.saturating_add(b)),
+                    },
+                    None => {
+                        PendingIncrementalUsage { usage: current, cost_micro_usd: current_cost }
+                    }
+                };
+                if pending.usage.is_zero() {
+                    return Ok(None);
+                }
+                state_guard = Some(guard);
+                precomputed_cost_micro_usd = pending.cost_micro_usd;
+                incremental_to_retry = Some(pending);
+                Some(pending.usage)
+            }
+            None => None,
         };
         let mut hold = match self.hold.lock().await.take() {
             Some(hold) => hold,
             None => self.reserve().await?,
         };
         let metadata = usage.map(|usage| {
-            usage.to_usage_metadata(self.pricing.map(|pricing| pricing.cost_usd(&usage)))
+            let cost_usd = precomputed_cost_micro_usd
+                .map(|micro| micro as f64 / 1_000_000.0)
+                .or_else(|| self.pricing.map(|pricing| pricing.cost_usd(&usage)));
+            usage.to_usage_metadata(cost_usd)
         });
         let observed = LlmResponse {
             usage_metadata: metadata.clone(),
@@ -472,22 +608,29 @@ impl ResponseMeter {
             ..LlmResponse::default()
         };
         hold.observe(&observed);
-        // Hold `cumulative_guard` across `try_settle().await` so concurrent responses cannot race
-        // baseline updates. On ledger failure, retain `last_usage` and warn instead of failing the
-        // event stream: the next Gemini cumulative report re-includes the unsettled delta for retry,
-        // and returning `Ok(None)` avoids double-emitting usage metadata if the retry succeeds.
+        // Hold `state_guard` across `try_settle().await` so concurrent responses cannot race
+        // baseline or retry-buffer updates. On ledger failure, retain either the prior cumulative
+        // baseline or the merged incremental pending usage and warn instead of failing the stream:
+        // the next report retries the unsettled tokens without double-emitting usage metadata.
         match hold.try_settle().await {
             Ok(_) => {
-                if let (Some(guard), Some(current)) =
-                    (cumulative_guard.as_mut(), cumulative_to_store)
-                {
-                    guard.last_usage = Some(current);
+                if let Some(guard) = state_guard.as_mut() {
+                    if let Some(current) = cumulative_to_store {
+                        guard.last_usage = Some(current);
+                    }
+                    if incremental_to_retry.is_some() {
+                        guard.pending_incremental = None;
+                    }
                 }
             }
             Err(error) => {
+                if let (Some(guard), Some(pending)) = (state_guard.as_mut(), incremental_to_retry) {
+                    guard.pending_incremental = Some(pending);
+                }
                 tracing::warn!(
                     error = %error.diagnostics(),
-                    "spend ledger commit failed; retaining prior Gemini cumulative usage baseline for retry"
+                    cumulative = is_cumulative,
+                    "spend ledger commit failed; retaining unsettled realtime usage for retry"
                 );
                 return Ok(None);
             }
@@ -496,10 +639,63 @@ impl ResponseMeter {
     }
 
     /// Releases a hold left open when the session ends without a done event.
+    ///
+    /// Executes `hold.settle()` on a spawned task so cancelling the caller mid-await
+    /// cannot drop `ModelSpendHold` between taking the slot and completing release.
     pub(crate) async fn abandon(&self) {
         if let Some(hold) = self.hold.lock().await.take() {
-            hold.settle().await;
+            let _ = tokio::spawn(async move {
+                hold.settle().await;
+            })
+            .await;
         }
+    }
+
+    /// Retries any retained unsettled incremental usage on session close, then
+    /// releases any remaining open hold without billing an unused estimate.
+    ///
+    /// Intentionally separate from [`Self::abandon`] so `sync_reconnected_epoch`
+    /// only releases orphaned holds without flushing mid-session retry buffers.
+    pub(crate) async fn flush_and_abandon(&self) {
+        let pending = self.cumulative_state.lock().await.pending_incremental.take();
+        if let Some(pending) = pending
+            && !pending.usage.is_zero()
+        {
+            let hold = match self.hold.lock().await.take() {
+                Some(hold) => Some(hold),
+                None => self.reserve().await.ok(),
+            };
+            if let Some(mut hold) = hold {
+                let cost_usd = pending
+                    .cost_micro_usd
+                    .map(|micro| micro as f64 / 1_000_000.0)
+                    .or_else(|| self.pricing.map(|pricing| pricing.cost_usd(&pending.usage)));
+                let metadata = pending.usage.to_usage_metadata(cost_usd);
+                let observed = LlmResponse {
+                    usage_metadata: Some(metadata),
+                    provider: Some(self.provider.clone()),
+                    ..LlmResponse::default()
+                };
+                hold.observe(&observed);
+                match tokio::spawn(async move { hold.try_settle().await }).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => {
+                        tracing::warn!(
+                            error = %error.diagnostics(),
+                            "final spend ledger flush failed during session close"
+                        );
+                    }
+                    Err(join_err) => {
+                        tracing::warn!(
+                            cancelled = join_err.is_cancelled(),
+                            panicked = join_err.is_panic(),
+                            "final spend ledger flush task did not complete during session close"
+                        );
+                    }
+                }
+            }
+        }
+        self.abandon().await;
     }
 
     async fn reserve(&self) -> Result<ModelSpendHold> {
@@ -607,7 +803,72 @@ mod tests {
             response_tokens_details: None,
             cache_tokens_details: None,
             tool_use_prompt_tokens_details: None,
+            cumulative: true,
         }
+    }
+
+    #[tokio::test]
+    async fn gemini_incremental_usage_settles_without_baseline_subtraction() {
+        let ledger = Arc::new(InMemorySpendLedger::new(SpendLimits::new()));
+        let config = RunConfig::builder().spend_ledger(ledger.clone()).build();
+        let pricing = RealtimePricing {
+            input_text_micro_usd_per_million: 1_000_000,
+            input_audio_micro_usd_per_million: 2_000_000,
+            cached_input_micro_usd_per_million: 100_000,
+            output_text_micro_usd_per_million: 1_000_000,
+            output_audio_micro_usd_per_million: 1_000_000,
+        };
+        let meter =
+            ResponseMeter::for_run(&config, "voice", "agent", "gemini-live-1", Some(pricing))
+                .unwrap();
+        let key = SpendKey::org("voice").with_vendor("gemini");
+
+        let turn1 = crate::events::Usage {
+            prompt_token_count: Some(1_000_000),
+            response_token_count: Some(500_000),
+            total_token_count: Some(1_500_000),
+            cumulative: false,
+            ..Default::default()
+        };
+        let first = meter.end_usage(&turn1).await.unwrap().unwrap();
+        assert_eq!(first.total_token_count, 1_500_000);
+        assert_eq!(ledger.spent(&key, SpendPeriod::Day).await.unwrap(), 1_500_000);
+
+        // Second incremental turn has identical per-turn counts — must settle in full, not as 0 delta.
+        let second = meter.end_usage(&turn1).await.unwrap().unwrap();
+        assert_eq!(second.total_token_count, 1_500_000);
+        assert_eq!(ledger.spent(&key, SpendPeriod::Day).await.unwrap(), 3_000_000);
+    }
+
+    #[test]
+    fn event_usage_extracts_modality_split_cached_counts() {
+        use crate::events::ModalityTokenCount;
+
+        let ev = crate::events::Usage {
+            prompt_token_count: Some(5_216),
+            response_token_count: Some(170),
+            total_token_count: Some(5_386),
+            cached_content_token_count: Some(3_098),
+            prompt_tokens_details: Some(vec![
+                ModalityTokenCount { modality: Some("text".into()), token_count: Some(4_176) },
+                ModalityTokenCount { modality: Some("audio".into()), token_count: Some(1_040) },
+            ]),
+            cache_tokens_details: Some(vec![
+                ModalityTokenCount { modality: Some("text".into()), token_count: Some(2_978) },
+                ModalityTokenCount { modality: Some("audio".into()), token_count: Some(120) },
+            ]),
+            response_tokens_details: Some(vec![
+                ModalityTokenCount { modality: Some("text".into()), token_count: Some(24) },
+                ModalityTokenCount { modality: Some("audio".into()), token_count: Some(146) },
+            ]),
+            cumulative: true,
+            ..Default::default()
+        };
+        let parsed = RealtimeUsage::from_event_usage(&ev).expect("parsed usage");
+        assert_eq!(parsed.cached_input_tokens, Some(3_098));
+        assert_eq!(parsed.cached_text_input_tokens, Some(2_978));
+        assert_eq!(parsed.cached_audio_input_tokens, Some(120));
+        assert_eq!(parsed.cached_image_input_tokens, None);
     }
 
     #[test]
@@ -803,5 +1064,130 @@ mod tests {
         let third = meter.end_usage(&event_usage(450, 350, 800)).await.unwrap().unwrap();
         assert_eq!(third.total_token_count, 800);
         assert_eq!(ledger.spent(&key, SpendPeriod::Day).await.unwrap(), 150_000);
+    }
+
+    #[tokio::test]
+    async fn flaky_ledger_failure_retains_pending_incremental_across_reconnect_and_recovers() {
+        let ledger = Arc::new(FlakyCommitLedger {
+            inner: InMemorySpendLedger::new(SpendLimits::new()),
+            fail_commit: std::sync::atomic::AtomicBool::new(true),
+        });
+        let config = RunConfig::builder().spend_ledger(ledger.clone()).build();
+        let pricing = RealtimePricing {
+            input_text_micro_usd_per_million: 1_000_000,
+            output_text_micro_usd_per_million: 1_000_000,
+            ..RealtimePricing::default()
+        };
+        let meter =
+            ResponseMeter::for_run(&config, "voice", "agent", "gemini-live-1", Some(pricing))
+                .unwrap();
+        let key = SpendKey::org("voice").with_vendor("gemini");
+
+        let mut inc1 = event_usage(600_000, 400_000, 1_000_000);
+        inc1.cumulative = false;
+        assert!(meter.end_usage(&inc1).await.unwrap().is_none());
+        assert_eq!(ledger.spent(&key, SpendPeriod::Day).await.unwrap(), 0);
+
+        // Even if a non-resumed reconnect advances the epoch, unsettled incremental usage must
+        // NOT be wiped out (only cumulative baselines belong to the old provider session).
+        meter.sync_reconnected_epoch(1).await;
+
+        ledger.fail_commit.store(false, std::sync::atomic::Ordering::SeqCst);
+        let mut inc2 = event_usage(300_000, 200_000, 500_000);
+        inc2.cumulative = false;
+        let settled = meter.end_usage(&inc2).await.unwrap().unwrap();
+        assert_eq!(settled.total_token_count, 1_500_000);
+        assert_eq!(ledger.spent(&key, SpendPeriod::Day).await.unwrap(), 1_500_000);
+
+        // Once settled, pending_incremental is cleared so report 3 settles only its own 250k.
+        let mut inc3 = event_usage(150_000, 100_000, 250_000);
+        inc3.cumulative = false;
+        let third = meter.end_usage(&inc3).await.unwrap().unwrap();
+        assert_eq!(third.total_token_count, 250_000);
+        assert_eq!(ledger.spent(&key, SpendPeriod::Day).await.unwrap(), 1_750_000);
+    }
+
+    #[tokio::test]
+    async fn pending_incremental_preserves_per_report_pricing_with_mixed_cached_details() {
+        let ledger = Arc::new(FlakyCommitLedger {
+            inner: InMemorySpendLedger::new(SpendLimits::new()),
+            fail_commit: std::sync::atomic::AtomicBool::new(true),
+        });
+        let config = RunConfig::builder().spend_ledger(ledger.clone()).build();
+        let pricing = RealtimePricing {
+            input_text_micro_usd_per_million: 1_000_000,
+            cached_input_micro_usd_per_million: 100_000,
+            ..RealtimePricing::default()
+        };
+        let meter =
+            ResponseMeter::for_run(&config, "voice", "agent", "gemini-live-1", Some(pricing))
+                .unwrap();
+        let key = SpendKey::org("voice").with_vendor("gemini");
+
+        // Report A: 100_000 text tokens + 20_000 cached tokens, NO cached modality breakdown.
+        // True cost = 80_000 uncached (80_000 uUSD) + 20_000 cached (2_000 uUSD) = 82_000 uUSD.
+        let inc_a = EventUsage {
+            prompt_token_count: Some(100_000),
+            response_token_count: Some(0),
+            total_token_count: Some(100_000),
+            cached_content_token_count: Some(20_000),
+            prompt_tokens_details: Some(vec![crate::events::ModalityTokenCount {
+                modality: Some("TEXT".into()),
+                token_count: Some(100_000),
+            }]),
+            cache_tokens_details: None,
+            response_tokens_details: None,
+            tool_use_prompt_token_count: None,
+            tool_use_prompt_tokens_details: None,
+            thoughts_token_count: None,
+            cumulative: false,
+        };
+        assert!(meter.end_usage(&inc_a).await.unwrap().is_none());
+
+        // Report B: same token counts WITH cached TEXT breakdown (20_000).
+        // True combined cost = 2 * 82_000 = 164_000 uUSD (160k uncached + 40k cached),
+        // NOT 180_000 + 4_000 = 184_000 uUSD from merging optional breakdowns first.
+        ledger.fail_commit.store(false, std::sync::atomic::Ordering::SeqCst);
+        let inc_b = EventUsage {
+            cache_tokens_details: Some(vec![crate::events::ModalityTokenCount {
+                modality: Some("TEXT".into()),
+                token_count: Some(20_000),
+            }]),
+            ..inc_a
+        };
+        let settled = meter.end_usage(&inc_b).await.unwrap().unwrap();
+        assert_eq!(ledger.spent(&key, SpendPeriod::Day).await.unwrap(), 164_000);
+        assert_eq!(settled.cost, Some(0.164));
+    }
+
+    #[tokio::test]
+    async fn flush_and_abandon_retries_pending_incremental_usage_on_close() {
+        let ledger = Arc::new(FlakyCommitLedger {
+            inner: InMemorySpendLedger::new(SpendLimits::new()),
+            fail_commit: std::sync::atomic::AtomicBool::new(true),
+        });
+        let config = RunConfig::builder().spend_ledger(ledger.clone()).build();
+        let pricing = RealtimePricing {
+            input_text_micro_usd_per_million: 1_000_000,
+            output_text_micro_usd_per_million: 1_000_000,
+            ..RealtimePricing::default()
+        };
+        let meter =
+            ResponseMeter::for_run(&config, "voice", "agent", "gemini-live-1", Some(pricing))
+                .unwrap();
+        let key = SpendKey::org("voice").with_vendor("gemini");
+
+        let mut inc = event_usage(400_000, 100_000, 500_000);
+        inc.cumulative = false;
+        assert!(meter.end_usage(&inc).await.unwrap().is_none());
+        assert_eq!(ledger.spent(&key, SpendPeriod::Day).await.unwrap(), 0);
+
+        ledger.fail_commit.store(false, std::sync::atomic::Ordering::SeqCst);
+        meter.flush_and_abandon().await;
+        assert_eq!(ledger.spent(&key, SpendPeriod::Day).await.unwrap(), 500_000);
+
+        // Calling flush_and_abandon again must not double-commit the flushed usage.
+        meter.flush_and_abandon().await;
+        assert_eq!(ledger.spent(&key, SpendPeriod::Day).await.unwrap(), 500_000);
     }
 }

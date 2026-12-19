@@ -1,0 +1,2202 @@
+use super::*;
+use crate::audio::AudioChunk;
+use crate::events::{ClientEvent, ServerEvent, ToolResponse};
+use crate::recovery::{RealtimeRecovery, RecoveredSession, RecoveryContinuity};
+use async_trait::async_trait;
+use proptest::prelude::*;
+use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+#[derive(Clone, Copy)]
+enum DetachBehavior {
+    Unsupported,
+    DetachOk,
+    Hang,
+    FailExpired,
+}
+
+/// Unified configurable test double replacing repeated 15-method mock
+/// `RealtimeSession` boilerplate across supervisor unit and concurrency suites.
+struct StubSession {
+    id: String,
+    recovery: Option<Arc<dyn RealtimeRecovery>>,
+    detach_behavior: DetachBehavior,
+    complete_expired: bool,
+    gracefully_ended: AtomicBool,
+    closed: AtomicBool,
+    detached: AtomicBool,
+}
+
+impl StubSession {
+    fn new(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            recovery: None,
+            detach_behavior: DetachBehavior::Unsupported,
+            complete_expired: false,
+            gracefully_ended: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            detached: AtomicBool::new(false),
+        }
+    }
+
+    fn with_recovery(mut self, recovery: Arc<dyn RealtimeRecovery>) -> Self {
+        self.recovery = Some(recovery);
+        self
+    }
+
+    fn with_detach_behavior(mut self, detach_behavior: DetachBehavior) -> Self {
+        self.detach_behavior = detach_behavior;
+        self
+    }
+
+    fn with_complete_expired(mut self) -> Self {
+        self.complete_expired = true;
+        self
+    }
+
+    fn was_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    fn was_detached(&self) -> bool {
+        self.detached.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl RealtimeSession for StubSession {
+    fn session_id(&self) -> &str {
+        &self.id
+    }
+
+    fn is_connected(&self) -> bool {
+        !self.closed.load(Ordering::Acquire)
+    }
+
+    fn is_gracefully_ended(&self) -> bool {
+        self.gracefully_ended.load(Ordering::Acquire)
+    }
+
+    fn recovery(&self) -> Option<&dyn RealtimeRecovery> {
+        self.recovery.as_ref().map(|r| r.as_ref())
+    }
+
+    async fn send_audio(&self, _audio: &AudioChunk) -> Result<()> {
+        Ok(())
+    }
+
+    async fn send_audio_base64(&self, _audio_base64: &str) -> Result<()> {
+        Ok(())
+    }
+
+    async fn send_text(&self, _text: &str) -> Result<()> {
+        Ok(())
+    }
+
+    async fn send_tool_response(&self, _response: ToolResponse) -> Result<()> {
+        Ok(())
+    }
+
+    async fn commit_audio(&self) -> Result<()> {
+        Ok(())
+    }
+
+    async fn clear_audio(&self) -> Result<()> {
+        Ok(())
+    }
+
+    async fn create_response(&self) -> Result<()> {
+        Ok(())
+    }
+
+    async fn interrupt(&self) -> Result<()> {
+        Ok(())
+    }
+
+    async fn send_event(&self, _event: ClientEvent) -> Result<()> {
+        Ok(())
+    }
+
+    async fn next_event(&self) -> Option<Result<ServerEvent>> {
+        None
+    }
+
+    fn events(
+        &self,
+    ) -> std::pin::Pin<Box<dyn futures::Stream<Item = Result<ServerEvent>> + Send + '_>> {
+        Box::pin(futures::stream::empty())
+    }
+
+    async fn complete_silently(&self) -> Result<bool> {
+        if self.complete_expired { Err(RealtimeError::InteractionExpired) } else { Ok(false) }
+    }
+
+    async fn suspend_detached(&self) -> Result<bool> {
+        match self.detach_behavior {
+            DetachBehavior::Unsupported => Ok(false),
+            DetachBehavior::DetachOk => {
+                self.detached.store(true, Ordering::SeqCst);
+                Ok(true)
+            }
+            DetachBehavior::Hang => futures::future::pending().await,
+            DetachBehavior::FailExpired => Err(RealtimeError::InteractionExpired),
+        }
+    }
+
+    async fn close(&self) -> Result<()> {
+        self.closed.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn mutate_context(
+        &self,
+        _config: crate::config::RealtimeConfig,
+    ) -> Result<crate::session::ContextMutationOutcome> {
+        Ok(crate::session::ContextMutationOutcome::Applied)
+    }
+}
+
+#[test]
+fn not_quiescent_error_category() {
+    assert_eq!(error_category(&RealtimeError::NotQuiescent), "not-quiescent");
+    assert_eq!(error_category(&RealtimeError::InteractionExpired), "interaction-expired");
+}
+
+struct CoalescingRecovery {
+    recover_count: Arc<AtomicUsize>,
+    active_recoveries: Arc<AtomicUsize>,
+    max_active_recoveries: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl RealtimeRecovery for CoalescingRecovery {
+    fn classify(&self, _cause: &RecoveryCause) -> RecoveryDisposition {
+        RecoveryDisposition::Recoverable
+    }
+
+    async fn recover(&self, _context: RecoveryContext<'_>) -> Result<RecoveredSession> {
+        self.recover_count.fetch_add(1, Ordering::SeqCst);
+        let active = self.active_recoveries.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_active_recoveries.fetch_max(active, Ordering::SeqCst);
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        self.active_recoveries.fetch_sub(1, Ordering::SeqCst);
+        let session = Arc::new(StubSession::new("gen-1-recovered"));
+        Ok(RecoveredSession::new(session, RecoveryContinuity::Resumed))
+    }
+}
+
+#[tokio::test]
+async fn test_concurrent_coalescing() {
+    let recover_count = Arc::new(AtomicUsize::new(0));
+    let active_recoveries = Arc::new(AtomicUsize::new(0));
+    let max_active_recoveries = Arc::new(AtomicUsize::new(0));
+
+    let mock_rec = Arc::new(CoalescingRecovery {
+        recover_count: Arc::clone(&recover_count),
+        active_recoveries,
+        max_active_recoveries: Arc::clone(&max_active_recoveries),
+    });
+
+    let initial_session = Arc::new(StubSession::new("gen-0").with_recovery(mock_rec));
+
+    let policy = RecoveryPolicy::default()
+        .with_max_attempts(NonZeroU32::new(3).unwrap())
+        .with_deadline(Duration::from_secs(5));
+
+    let config = Arc::new(tokio::sync::RwLock::new(crate::config::RealtimeConfig::default()));
+    let supervisor = RecoverySupervisor::with_initial_session(policy, config, initial_session);
+
+    let mut join_handles = Vec::new();
+    let sup_arc = Arc::new(supervisor);
+    for _ in 0..3 {
+        let sup_clone = Arc::clone(&sup_arc);
+        let handle = tokio::spawn(async move {
+            let report = FailureReport { generation: 0, cause: RecoveryCause::UnexpectedEof };
+            sup_clone.report_failure(report).await
+        });
+        join_handles.push(handle);
+    }
+
+    let mut results = Vec::new();
+    for handle in join_handles {
+        results.push(handle.await.unwrap());
+    }
+
+    assert_eq!(recover_count.load(Ordering::SeqCst), 1);
+    assert_eq!(max_active_recoveries.load(Ordering::SeqCst), 1);
+
+    let mut success_count = 0;
+    for res in results {
+        match res.unwrap() {
+            RecoveryOutcome::Recovered { session, continuity } => {
+                success_count += 1;
+                assert_eq!(session.session_id(), "gen-1-recovered");
+                assert_eq!(continuity, RecoveryContinuity::Resumed);
+            }
+            RecoveryOutcome::Stale(session) => {
+                success_count += 1;
+                assert_eq!(session.session_id(), "gen-1-recovered");
+            }
+            RecoveryOutcome::Exhausted => {
+                panic!("Expected Recovered or Stale, got Exhausted");
+            }
+        }
+    }
+    assert_eq!(success_count, 3);
+}
+
+#[tokio::test]
+async fn test_delayed_report_after_publication() {
+    let recover_count = Arc::new(AtomicUsize::new(0));
+    let active_recoveries = Arc::new(AtomicUsize::new(0));
+    let max_active_recoveries = Arc::new(AtomicUsize::new(0));
+
+    let mock_rec = Arc::new(CoalescingRecovery {
+        recover_count: Arc::clone(&recover_count),
+        active_recoveries,
+        max_active_recoveries,
+    });
+
+    let initial_session = Arc::new(StubSession::new("gen-0").with_recovery(mock_rec));
+
+    let policy = RecoveryPolicy::default()
+        .with_max_attempts(NonZeroU32::new(3).unwrap())
+        .with_deadline(Duration::from_secs(5));
+
+    let config = Arc::new(tokio::sync::RwLock::new(crate::config::RealtimeConfig::default()));
+    let supervisor = RecoverySupervisor::with_initial_session(policy, config, initial_session);
+
+    let report0 = FailureReport { generation: 0, cause: RecoveryCause::UnexpectedEof };
+    let res0 = supervisor.report_failure(report0).await.unwrap();
+    match res0 {
+        RecoveryOutcome::Recovered { session, .. } => {
+            assert_eq!(session.session_id(), "gen-1-recovered");
+        }
+        _ => panic!("Expected Recovered"),
+    }
+
+    assert_eq!(recover_count.load(Ordering::SeqCst), 1);
+
+    let report_stale = FailureReport { generation: 0, cause: RecoveryCause::UnexpectedEof };
+    let res_stale = supervisor.report_failure(report_stale).await.unwrap();
+    match res_stale {
+        RecoveryOutcome::Stale(session) => {
+            assert_eq!(session.session_id(), "gen-1-recovered");
+        }
+        _ => panic!("Expected Stale"),
+    }
+}
+
+struct BarrierRecovery {
+    entered_notify: Arc<tokio::sync::Notify>,
+    unblock_notify: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl RealtimeRecovery for BarrierRecovery {
+    fn classify(&self, _cause: &RecoveryCause) -> RecoveryDisposition {
+        RecoveryDisposition::Recoverable
+    }
+
+    async fn recover(&self, _context: RecoveryContext<'_>) -> Result<RecoveredSession> {
+        self.entered_notify.notify_one();
+        self.unblock_notify.notified().await;
+        let session = Arc::new(StubSession::new("gen-1-recovered"));
+        Ok(RecoveredSession::new(session, RecoveryContinuity::Reconnected))
+    }
+}
+
+#[tokio::test]
+async fn test_monotonic_failure_prevents_write_resurrection() {
+    let entered_notify = Arc::new(tokio::sync::Notify::new());
+    let unblock_notify = Arc::new(tokio::sync::Notify::new());
+
+    let mock_rec = Arc::new(BarrierRecovery {
+        entered_notify: Arc::clone(&entered_notify),
+        unblock_notify: Arc::clone(&unblock_notify),
+    });
+
+    let initial_session = Arc::new(StubSession::new("gen-0").with_recovery(mock_rec));
+
+    let policy = RecoveryPolicy::default()
+        .with_max_attempts(NonZeroU32::new(3).unwrap())
+        .with_deadline(Duration::from_secs(5));
+
+    let config = Arc::new(tokio::sync::RwLock::new(crate::config::RealtimeConfig::default()));
+    let supervisor =
+        Arc::new(RecoverySupervisor::with_initial_session(policy, config, initial_session));
+
+    assert!(supervisor.admit_write().await.is_ok());
+
+    let sup_clone = Arc::clone(&supervisor);
+    let reporter_handle = tokio::spawn(async move {
+        let report = FailureReport { generation: 0, cause: RecoveryCause::UnexpectedEof };
+        sup_clone.report_failure(report).await
+    });
+
+    entered_notify.notified().await;
+
+    assert!(supervisor.admit_write().await.is_err(), "Dead generation 0 must be non-writable");
+
+    reporter_handle.abort();
+    let _ = reporter_handle.await;
+
+    assert!(supervisor.admit_write().await.is_err());
+
+    unblock_notify.notify_one();
+}
+
+#[tokio::test]
+async fn test_caller_drop_does_not_strand_recovery() {
+    let entered_notify = Arc::new(tokio::sync::Notify::new());
+    let unblock_notify = Arc::new(tokio::sync::Notify::new());
+
+    let mock_rec = Arc::new(BarrierRecovery {
+        entered_notify: Arc::clone(&entered_notify),
+        unblock_notify: Arc::clone(&unblock_notify),
+    });
+
+    let initial_session = Arc::new(StubSession::new("gen-0").with_recovery(mock_rec));
+
+    let policy = RecoveryPolicy::default()
+        .with_max_attempts(NonZeroU32::new(3).unwrap())
+        .with_deadline(Duration::from_secs(5));
+
+    let config = Arc::new(tokio::sync::RwLock::new(crate::config::RealtimeConfig::default()));
+    let supervisor =
+        Arc::new(RecoverySupervisor::with_initial_session(policy, config, initial_session));
+
+    let mut gen_rx = supervisor.subscribe_generation();
+
+    let sup_clone = Arc::clone(&supervisor);
+    let reporter_handle = tokio::spawn(async move {
+        let report = FailureReport { generation: 0, cause: RecoveryCause::UnexpectedEof };
+        sup_clone.report_failure(report).await
+    });
+
+    entered_notify.notified().await;
+
+    reporter_handle.abort();
+    let _ = reporter_handle.await;
+
+    unblock_notify.notify_one();
+
+    let timeout_res = tokio::time::timeout(Duration::from_secs(2), gen_rx.changed()).await;
+    assert!(timeout_res.is_ok(), "supervisor background recovery must not strand");
+    assert_eq!(*gen_rx.borrow(), 1);
+    assert_eq!(supervisor.status().await, TransportStatus::Healthy);
+}
+
+#[tokio::test]
+async fn test_authority_snapshot_during_recovery() {
+    let entered_notify = Arc::new(tokio::sync::Notify::new());
+    let unblock_notify = Arc::new(tokio::sync::Notify::new());
+
+    let mock_rec = Arc::new(BarrierRecovery {
+        entered_notify: Arc::clone(&entered_notify),
+        unblock_notify: Arc::clone(&unblock_notify),
+    });
+
+    let initial_session = Arc::new(StubSession::new("gen-0").with_recovery(mock_rec));
+
+    let policy = RecoveryPolicy::default()
+        .with_max_attempts(NonZeroU32::new(3).unwrap())
+        .with_deadline(Duration::from_secs(5));
+
+    let config = Arc::new(tokio::sync::RwLock::new(crate::config::RealtimeConfig::default()));
+    let supervisor =
+        Arc::new(RecoverySupervisor::with_initial_session(policy, config, initial_session));
+
+    let sup_clone = Arc::clone(&supervisor);
+    let _reporter_handle = tokio::spawn(async move {
+        let report = FailureReport { generation: 0, cause: RecoveryCause::UnexpectedEof };
+        sup_clone.report_failure(report).await
+    });
+
+    entered_notify.notified().await;
+
+    let auth_gen = supervisor.get_active_generation().await.unwrap();
+    assert_eq!(auth_gen.id, 0);
+    assert_eq!(auth_gen.session.session_id(), "gen-0");
+    assert!(supervisor.admit_write().await.is_err());
+
+    unblock_notify.notify_one();
+}
+
+struct MultiAttemptRecovery {
+    attempts: Arc<AtomicUsize>,
+    fail_first_k: usize,
+    entered_notify: Arc<tokio::sync::Notify>,
+    unblock_attempt_1: Option<Arc<tokio::sync::Notify>>,
+}
+
+#[async_trait]
+impl RealtimeRecovery for MultiAttemptRecovery {
+    fn classify(&self, _cause: &RecoveryCause) -> RecoveryDisposition {
+        RecoveryDisposition::Recoverable
+    }
+
+    fn classify_attempt_error(&self, _error: &RealtimeError) -> RecoveryDisposition {
+        RecoveryDisposition::Recoverable
+    }
+
+    async fn recover(&self, _context: RecoveryContext<'_>) -> Result<RecoveredSession> {
+        let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+        self.entered_notify.notify_one();
+        if attempt == 1
+            && let Some(ref unblock) = self.unblock_attempt_1
+        {
+            unblock.notified().await;
+        }
+        if attempt <= self.fail_first_k {
+            Err(RealtimeError::provider(format!("simulated failure on attempt {}", attempt)))
+        } else {
+            let session = Arc::new(StubSession::new("gen-1-recovered"));
+            Ok(RecoveredSession::new(session, RecoveryContinuity::Reconnected))
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_planned_rotation_promotion_candidate_fails_reactive_retry_succeeds() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let entered_notify = Arc::new(tokio::sync::Notify::new());
+    let unblock_attempt_1 = Arc::new(tokio::sync::Notify::new());
+
+    let mock_rec = Arc::new(MultiAttemptRecovery {
+        attempts: Arc::clone(&attempts),
+        fail_first_k: 1,
+        entered_notify: Arc::clone(&entered_notify),
+        unblock_attempt_1: Some(Arc::clone(&unblock_attempt_1)),
+    });
+
+    let initial_session = Arc::new(StubSession::new("gen-0").with_recovery(mock_rec));
+
+    let policy = RecoveryPolicy::default()
+        .with_max_attempts(NonZeroU32::new(3).unwrap())
+        .with_initial_delay(Duration::from_millis(10))
+        .with_deadline(Duration::from_secs(5));
+
+    let config = Arc::new(tokio::sync::RwLock::new(crate::config::RealtimeConfig::default()));
+    let supervisor =
+        Arc::new(RecoverySupervisor::with_initial_session(policy, config, initial_session));
+
+    let sup_clone = Arc::clone(&supervisor);
+    let planned_handle = tokio::spawn(async move {
+        sup_clone
+            .execute_planned_replacement(
+                0,
+                RecoveryCause::PlannedRotation { time_left: Some("30s".into()) },
+            )
+            .await
+    });
+
+    entered_notify.notified().await;
+
+    let sup_fail = Arc::clone(&supervisor);
+    let fail_handle = tokio::spawn(async move {
+        let report = FailureReport { generation: 0, cause: RecoveryCause::UnexpectedEof };
+        sup_fail.report_failure(report).await
+    });
+
+    while supervisor.status().await != TransportStatus::Recovering {
+        tokio::task::yield_now().await;
+    }
+
+    unblock_attempt_1.notify_one();
+
+    let fail_res = fail_handle.await.unwrap().unwrap();
+    match fail_res {
+        RecoveryOutcome::Recovered { session, .. } => {
+            assert_eq!(session.session_id(), "gen-1-recovered");
+        }
+        _ => panic!("Expected Recovered after attempt 2"),
+    }
+
+    let planned_res = planned_handle.await.unwrap().unwrap();
+    match planned_res {
+        RecoveryOutcome::Recovered { session, .. } => {
+            assert_eq!(session.session_id(), "gen-1-recovered");
+        }
+        _ => panic!("Expected Recovered"),
+    }
+
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(supervisor.status().await, TransportStatus::Healthy);
+}
+
+#[tokio::test]
+async fn test_planned_rotation_promotion_all_attempts_fail_exhausts() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let entered_notify = Arc::new(tokio::sync::Notify::new());
+    let unblock_attempt_1 = Arc::new(tokio::sync::Notify::new());
+
+    let mock_rec = Arc::new(MultiAttemptRecovery {
+        attempts: Arc::clone(&attempts),
+        fail_first_k: 10,
+        entered_notify: Arc::clone(&entered_notify),
+        unblock_attempt_1: Some(Arc::clone(&unblock_attempt_1)),
+    });
+
+    let initial_session = Arc::new(StubSession::new("gen-0").with_recovery(mock_rec));
+
+    let policy = RecoveryPolicy::default()
+        .with_max_attempts(NonZeroU32::new(2).unwrap())
+        .with_initial_delay(Duration::from_millis(10))
+        .with_deadline(Duration::from_secs(5));
+
+    let config = Arc::new(tokio::sync::RwLock::new(crate::config::RealtimeConfig::default()));
+    let supervisor =
+        Arc::new(RecoverySupervisor::with_initial_session(policy, config, initial_session));
+
+    let sup_clone = Arc::clone(&supervisor);
+    let planned_handle = tokio::spawn(async move {
+        sup_clone
+            .execute_planned_replacement(
+                0,
+                RecoveryCause::PlannedRotation { time_left: Some("30s".into()) },
+            )
+            .await
+    });
+
+    entered_notify.notified().await;
+
+    let sup_fail = Arc::clone(&supervisor);
+    let fail_handle = tokio::spawn(async move {
+        let report = FailureReport { generation: 0, cause: RecoveryCause::UnexpectedEof };
+        sup_fail.report_failure(report).await
+    });
+
+    while supervisor.status().await != TransportStatus::Recovering {
+        tokio::task::yield_now().await;
+    }
+
+    unblock_attempt_1.notify_one();
+
+    let fail_res = fail_handle.await.unwrap();
+    assert!(fail_res.is_err());
+    assert_eq!(supervisor.status().await, TransportStatus::Exhausted);
+    let _ = planned_handle.await;
+}
+
+#[tokio::test]
+async fn test_planned_candidate_failure_keeps_healthy_n() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let entered_notify = Arc::new(tokio::sync::Notify::new());
+
+    let mock_rec = Arc::new(MultiAttemptRecovery {
+        attempts: Arc::clone(&attempts),
+        fail_first_k: 1,
+        entered_notify: Arc::clone(&entered_notify),
+        unblock_attempt_1: None,
+    });
+
+    let initial_session = Arc::new(StubSession::new("gen-0").with_recovery(mock_rec));
+
+    let policy = RecoveryPolicy::default()
+        .with_max_attempts(NonZeroU32::new(3).unwrap())
+        .with_deadline(Duration::from_secs(5));
+
+    let config = Arc::new(tokio::sync::RwLock::new(crate::config::RealtimeConfig::default()));
+    let supervisor =
+        Arc::new(RecoverySupervisor::with_initial_session(policy, config, initial_session));
+
+    let res = supervisor
+        .execute_planned_replacement(
+            0,
+            RecoveryCause::PlannedRotation { time_left: Some("30s".into()) },
+        )
+        .await;
+
+    assert!(res.is_err(), "Planned candidate failure returns error");
+    assert_eq!(supervisor.status().await, TransportStatus::Healthy);
+    assert!(supervisor.admit_write().await.is_ok());
+}
+
+#[tokio::test]
+async fn test_returned_generation_shares_write_gate_identity() {
+    let mock_rec = Arc::new(CoalescingRecovery {
+        recover_count: Arc::new(AtomicUsize::new(0)),
+        active_recoveries: Arc::new(AtomicUsize::new(0)),
+        max_active_recoveries: Arc::new(AtomicUsize::new(0)),
+    });
+
+    let initial_session = Arc::new(StubSession::new("gen-0").with_recovery(mock_rec));
+
+    let policy = RecoveryPolicy::default();
+    let config = Arc::new(tokio::sync::RwLock::new(crate::config::RealtimeConfig::default()));
+    let supervisor = RecoverySupervisor::with_initial_session(policy, config, initial_session);
+
+    let gen_handle = supervisor.admit_write().await.unwrap();
+    assert_eq!(gen_handle.phase(), GenerationPhase::Open);
+    assert!(gen_handle.is_writable());
+
+    let report = FailureReport { generation: 0, cause: RecoveryCause::UnexpectedEof };
+    let _ = supervisor.report_failure(report).await;
+
+    assert_eq!(gen_handle.phase(), GenerationPhase::Failed);
+    assert!(!gen_handle.is_writable(), "Returned handle must see GenerationPhase::Failed");
+}
+
+#[tokio::test]
+async fn test_supreme_close_cancels_candidate() {
+    let entered_notify = Arc::new(tokio::sync::Notify::new());
+    let unblock_notify = Arc::new(tokio::sync::Notify::new());
+
+    let mock_rec = Arc::new(BarrierRecovery {
+        entered_notify: Arc::clone(&entered_notify),
+        unblock_notify: Arc::clone(&unblock_notify),
+    });
+
+    let initial_session = Arc::new(StubSession::new("gen-0").with_recovery(mock_rec));
+
+    let policy = RecoveryPolicy::default()
+        .with_max_attempts(NonZeroU32::new(3).unwrap())
+        .with_deadline(Duration::from_secs(5));
+
+    let config = Arc::new(tokio::sync::RwLock::new(crate::config::RealtimeConfig::default()));
+    let supervisor = RecoverySupervisor::with_initial_session(policy, config, initial_session);
+
+    let sup_arc = Arc::new(supervisor);
+    let sup_clone = Arc::clone(&sup_arc);
+    let planned_handle = tokio::spawn(async move {
+        sup_clone
+            .execute_planned_replacement(
+                0,
+                RecoveryCause::PlannedRotation { time_left: Some("30s".into()) },
+            )
+            .await
+    });
+
+    entered_notify.notified().await;
+
+    sup_arc.close().await.unwrap();
+
+    assert_eq!(sup_arc.status().await, TransportStatus::Closed);
+    assert!(!sup_arc.is_connected().await);
+
+    unblock_notify.notify_one();
+    let _ = planned_handle.await;
+}
+
+#[tokio::test]
+async fn test_planned_rotation_deadline_safety_margins() {
+    let test_cases = [
+        ("500ms", Duration::from_millis(100)),
+        ("1s", Duration::from_millis(100)),
+        ("2s", Duration::from_millis(100)),
+        ("5s", Duration::from_secs(3)),
+        ("30s", Duration::from_secs(5)),
+    ];
+
+    for (dur_str, expected_min_dur) in test_cases {
+        let parsed = parse_duration_string(dur_str).unwrap();
+        let safety_margin = Duration::from_secs(2);
+        let min_window = Duration::from_millis(100);
+        let capped_dur =
+            if parsed > safety_margin { parsed - safety_margin } else { parsed.min(min_window) };
+        assert!(capped_dur >= expected_min_dur);
+    }
+}
+
+#[tokio::test]
+async fn test_config_revision_change_rejects_stale_candidate() {
+    let entered_notify = Arc::new(tokio::sync::Notify::new());
+    let unblock_notify = Arc::new(tokio::sync::Notify::new());
+
+    let mock_rec = Arc::new(BarrierRecovery {
+        entered_notify: Arc::clone(&entered_notify),
+        unblock_notify: Arc::clone(&unblock_notify),
+    });
+
+    let initial_session = Arc::new(StubSession::new("gen-0").with_recovery(mock_rec));
+
+    let policy = RecoveryPolicy::default().with_deadline(Duration::from_secs(5));
+    let config = Arc::new(tokio::sync::RwLock::new(crate::config::RealtimeConfig::default()));
+    let supervisor =
+        Arc::new(RecoverySupervisor::with_initial_session(policy, config, initial_session));
+
+    let sup_clone = Arc::clone(&supervisor);
+    let planned_handle = tokio::spawn(async move {
+        sup_clone
+            .execute_planned_replacement(
+                0,
+                RecoveryCause::PlannedRotation { time_left: Some("30s".into()) },
+            )
+            .await
+    });
+
+    entered_notify.notified().await;
+    supervisor.update_config(|cfg| cfg.voice = Some("updated_voice".into())).await;
+    unblock_notify.notify_one();
+
+    let planned_res = planned_handle.await.unwrap();
+    assert!(planned_res.is_err(), "Stale candidate publication must be rejected");
+    assert_eq!(supervisor.status().await, TransportStatus::Healthy);
+    assert!(supervisor.admit_write().await.is_ok());
+
+    let sup_fail = Arc::clone(&supervisor);
+    let report = FailureReport { generation: 0, cause: RecoveryCause::UnexpectedEof };
+    let fail_handle = tokio::spawn(async move { sup_fail.report_failure(report).await });
+
+    entered_notify.notified().await;
+    unblock_notify.notify_one();
+
+    let fail_res = fail_handle.await.unwrap().unwrap();
+    match fail_res {
+        RecoveryOutcome::Recovered { session, .. } => {
+            assert_eq!(session.session_id(), "gen-1-recovered");
+        }
+        _ => panic!("Expected Recovered session on real failure after stale planned candidate"),
+    }
+}
+
+#[tokio::test]
+async fn test_reactive_stale_config_retries_and_succeeds() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let entered_notify = Arc::new(tokio::sync::Notify::new());
+    let unblock_notify = Arc::new(tokio::sync::Notify::new());
+
+    struct RevisionAwareRecovery {
+        attempts: Arc<AtomicUsize>,
+        entered_notify: Arc<tokio::sync::Notify>,
+        unblock_notify: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl RealtimeRecovery for RevisionAwareRecovery {
+        fn classify(&self, _cause: &RecoveryCause) -> RecoveryDisposition {
+            RecoveryDisposition::Recoverable
+        }
+
+        fn classify_attempt_error(&self, _error: &RealtimeError) -> RecoveryDisposition {
+            RecoveryDisposition::Recoverable
+        }
+
+        async fn recover(&self, context: RecoveryContext<'_>) -> Result<RecoveredSession> {
+            let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+            self.entered_notify.notify_one();
+            if attempt == 1 {
+                self.unblock_notify.notified().await;
+            }
+            let session = Arc::new(StubSession::new(format!(
+                "gen-1-recovered-rev-{}",
+                context.config.voice.as_deref().unwrap_or("default")
+            )));
+            Ok(RecoveredSession::new(session, RecoveryContinuity::Reconnected))
+        }
+    }
+
+    let mock_rec = Arc::new(RevisionAwareRecovery {
+        attempts: Arc::clone(&attempts),
+        entered_notify: Arc::clone(&entered_notify),
+        unblock_notify: Arc::clone(&unblock_notify),
+    });
+
+    let initial_session = Arc::new(StubSession::new("gen-0").with_recovery(mock_rec));
+
+    let policy = RecoveryPolicy::default()
+        .with_max_attempts(NonZeroU32::new(3).unwrap())
+        .with_initial_delay(Duration::from_millis(10))
+        .with_deadline(Duration::from_secs(5));
+
+    let config = Arc::new(tokio::sync::RwLock::new(crate::config::RealtimeConfig::default()));
+    let supervisor =
+        Arc::new(RecoverySupervisor::with_initial_session(policy, config, initial_session));
+
+    let sup_clone = Arc::clone(&supervisor);
+    let fail_handle = tokio::spawn(async move {
+        let report = FailureReport { generation: 0, cause: RecoveryCause::UnexpectedEof };
+        sup_clone.report_failure(report).await
+    });
+
+    entered_notify.notified().await;
+    supervisor.update_config(|cfg| cfg.voice = Some("rev2_voice".into())).await;
+    unblock_notify.notify_one();
+
+    let fail_res = fail_handle.await.unwrap().unwrap();
+    match fail_res {
+        RecoveryOutcome::Recovered { session, .. } => {
+            assert_eq!(session.session_id(), "gen-1-recovered-rev-rev2_voice");
+        }
+        _ => panic!("Expected Recovered session after retry with new config"),
+    }
+
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn test_planned_to_reactive_promotion_fatal_cause_aborts() {
+    let entered_notify = Arc::new(tokio::sync::Notify::new());
+    let unblock_notify = Arc::new(tokio::sync::Notify::new());
+
+    struct FatalCauseRecovery {
+        entered_notify: Arc<tokio::sync::Notify>,
+        unblock_notify: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl RealtimeRecovery for FatalCauseRecovery {
+        fn classify(&self, cause: &RecoveryCause) -> RecoveryDisposition {
+            match cause {
+                RecoveryCause::PlannedRotation { .. } => RecoveryDisposition::Recoverable,
+                RecoveryCause::ReadFailed(_) => RecoveryDisposition::Fatal,
+                _ => RecoveryDisposition::Recoverable,
+            }
+        }
+
+        fn classify_attempt_error(&self, _error: &RealtimeError) -> RecoveryDisposition {
+            RecoveryDisposition::Recoverable
+        }
+
+        async fn recover(&self, _context: RecoveryContext<'_>) -> Result<RecoveredSession> {
+            self.entered_notify.notify_one();
+            self.unblock_notify.notified().await;
+            Err(RealtimeError::provider("simulated connection failure"))
+        }
+    }
+
+    let mock_rec = Arc::new(FatalCauseRecovery {
+        entered_notify: Arc::clone(&entered_notify),
+        unblock_notify: Arc::clone(&unblock_notify),
+    });
+
+    let initial_session = Arc::new(StubSession::new("gen-0").with_recovery(mock_rec));
+
+    let policy = RecoveryPolicy::default()
+        .with_max_attempts(NonZeroU32::new(3).unwrap())
+        .with_initial_delay(Duration::from_millis(10))
+        .with_deadline(Duration::from_secs(5));
+
+    let config = Arc::new(tokio::sync::RwLock::new(crate::config::RealtimeConfig::default()));
+    let supervisor =
+        Arc::new(RecoverySupervisor::with_initial_session(policy, config, initial_session));
+
+    let sup_clone = Arc::clone(&supervisor);
+    let planned_handle = tokio::spawn(async move {
+        sup_clone
+            .execute_planned_replacement(
+                0,
+                RecoveryCause::PlannedRotation { time_left: Some("30s".into()) },
+            )
+            .await
+    });
+
+    entered_notify.notified().await;
+
+    let sup_fail = Arc::clone(&supervisor);
+    let fail_handle = tokio::spawn(async move {
+        let report = FailureReport {
+            generation: 0,
+            cause: RecoveryCause::ReadFailed(Arc::new(RealtimeError::provider(
+                "unrecoverable auth error",
+            ))),
+        };
+        sup_fail.report_failure(report).await
+    });
+
+    while supervisor.status().await != TransportStatus::Recovering {
+        tokio::task::yield_now().await;
+    }
+
+    unblock_notify.notify_one();
+
+    let fail_res = fail_handle.await.unwrap();
+    assert!(fail_res.is_err());
+    assert_eq!(supervisor.status().await, TransportStatus::Exhausted);
+    let _ = planned_handle.await;
+}
+
+#[tokio::test]
+async fn test_backoff_respects_max_delay() {
+    let policy = RecoveryPolicy::default()
+        .with_initial_delay(Duration::from_millis(100))
+        .with_max_delay(Duration::from_millis(200));
+
+    let base_delay = policy.initial_delay();
+    for attempt in 1..=5 {
+        let factor = 2u32.checked_pow(attempt - 1).unwrap_or(u32::MAX);
+        let backoff = base_delay.saturating_mul(factor).min(policy.max_delay());
+        assert!(backoff <= Duration::from_millis(200), "Backoff must not exceed max_delay");
+    }
+}
+
+#[tokio::test]
+async fn test_fresh_deadline_takeover_on_promoted_in_flight_attempt() {
+    tokio::time::pause();
+
+    let entered_notify = Arc::new(tokio::sync::Notify::new());
+    let unblock_notify = Arc::new(tokio::sync::Notify::new());
+
+    let mock_rec = Arc::new(BarrierRecovery {
+        entered_notify: Arc::clone(&entered_notify),
+        unblock_notify: Arc::clone(&unblock_notify),
+    });
+
+    let initial_session = Arc::new(StubSession::new("gen-0").with_recovery(mock_rec));
+
+    let policy = RecoveryPolicy::default()
+        .with_max_attempts(NonZeroU32::new(3).unwrap())
+        .with_deadline(Duration::from_secs(5));
+
+    let config = Arc::new(tokio::sync::RwLock::new(crate::config::RealtimeConfig::default()));
+    let supervisor =
+        Arc::new(RecoverySupervisor::with_initial_session(policy, config, initial_session));
+
+    let sup_planned = Arc::clone(&supervisor);
+    let planned_handle = tokio::spawn(async move {
+        sup_planned
+            .execute_planned_replacement(
+                0,
+                RecoveryCause::PlannedRotation { time_left: Some("2100ms".into()) },
+            )
+            .await
+    });
+
+    entered_notify.notified().await;
+
+    tokio::time::advance(Duration::from_millis(50)).await;
+    let sup_fail = Arc::clone(&supervisor);
+    let fail_handle = tokio::spawn(async move {
+        let report = FailureReport { generation: 0, cause: RecoveryCause::UnexpectedEof };
+        sup_fail.report_failure(report).await
+    });
+
+    while supervisor.status().await != TransportStatus::Recovering {
+        tokio::task::yield_now().await;
+    }
+
+    tokio::time::advance(Duration::from_millis(100)).await;
+    assert_eq!(supervisor.status().await, TransportStatus::Recovering);
+
+    unblock_notify.notify_one();
+
+    let fail_res = fail_handle.await.unwrap().unwrap();
+    match fail_res {
+        RecoveryOutcome::Recovered { session, .. } => {
+            assert_eq!(session.session_id(), "gen-1-recovered");
+        }
+        _ => panic!("Expected Recovered session under fresh deadline"),
+    }
+
+    let _ = planned_handle.await;
+}
+
+#[tokio::test]
+async fn test_error_promotion_atomic_transition_retries() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let entered_notify = Arc::new(tokio::sync::Notify::new());
+    let unblock_notify = Arc::new(tokio::sync::Notify::new());
+
+    struct AttemptControlledRecovery {
+        attempts: Arc<AtomicUsize>,
+        entered_notify: Arc<tokio::sync::Notify>,
+        unblock_notify: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl RealtimeRecovery for AttemptControlledRecovery {
+        fn classify(&self, _cause: &RecoveryCause) -> RecoveryDisposition {
+            RecoveryDisposition::Recoverable
+        }
+
+        fn classify_attempt_error(&self, _error: &RealtimeError) -> RecoveryDisposition {
+            RecoveryDisposition::Recoverable
+        }
+
+        async fn recover(&self, _context: RecoveryContext<'_>) -> Result<RecoveredSession> {
+            let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+            self.entered_notify.notify_one();
+            if attempt == 1 {
+                self.unblock_notify.notified().await;
+                Err(RealtimeError::provider("transient planned failure"))
+            } else {
+                let session = Arc::new(StubSession::new(format!("gen-1-attempt-{}", attempt)));
+                Ok(RecoveredSession::new(session, RecoveryContinuity::Reconnected))
+            }
+        }
+    }
+
+    let mock_rec = Arc::new(AttemptControlledRecovery {
+        attempts: Arc::clone(&attempts),
+        entered_notify: Arc::clone(&entered_notify),
+        unblock_notify: Arc::clone(&unblock_notify),
+    });
+
+    let initial_session = Arc::new(StubSession::new("gen-0").with_recovery(mock_rec));
+
+    let policy = RecoveryPolicy::default()
+        .with_max_attempts(NonZeroU32::new(3).unwrap())
+        .with_initial_delay(Duration::from_millis(10))
+        .with_deadline(Duration::from_secs(5));
+
+    let config = Arc::new(tokio::sync::RwLock::new(crate::config::RealtimeConfig::default()));
+    let supervisor =
+        Arc::new(RecoverySupervisor::with_initial_session(policy, config, initial_session));
+
+    let sup_clone = Arc::clone(&supervisor);
+    let planned_handle = tokio::spawn(async move {
+        sup_clone
+            .execute_planned_replacement(
+                0,
+                RecoveryCause::PlannedRotation { time_left: Some("30s".into()) },
+            )
+            .await
+    });
+
+    entered_notify.notified().await;
+
+    let sup_fail = Arc::clone(&supervisor);
+    let fail_handle = tokio::spawn(async move {
+        let report = FailureReport { generation: 0, cause: RecoveryCause::UnexpectedEof };
+        sup_fail.report_failure(report).await
+    });
+
+    while supervisor.status().await != TransportStatus::Recovering {
+        tokio::task::yield_now().await;
+    }
+
+    unblock_notify.notify_one();
+
+    let fail_res = fail_handle.await.unwrap().unwrap();
+    match fail_res {
+        RecoveryOutcome::Recovered { session, .. } => {
+            assert_eq!(session.session_id(), "gen-1-attempt-2");
+        }
+        _ => panic!("Expected Recovered session on retry after atomic error promotion transition"),
+    }
+
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    let _ = planned_handle.await;
+}
+
+#[tokio::test]
+async fn test_backoff_respects_max_delay_with_paused_time() {
+    tokio::time::pause();
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let timestamps = Arc::new(parking_lot::Mutex::new(Vec::new()));
+
+    struct TimingRecovery {
+        attempts: Arc<AtomicUsize>,
+        timestamps: Arc<parking_lot::Mutex<Vec<tokio::time::Instant>>>,
+    }
+
+    #[async_trait]
+    impl RealtimeRecovery for TimingRecovery {
+        fn classify(&self, _cause: &RecoveryCause) -> RecoveryDisposition {
+            RecoveryDisposition::Recoverable
+        }
+
+        fn classify_attempt_error(&self, _error: &RealtimeError) -> RecoveryDisposition {
+            RecoveryDisposition::Recoverable
+        }
+
+        async fn recover(&self, _context: RecoveryContext<'_>) -> Result<RecoveredSession> {
+            let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+            self.timestamps.lock().push(tokio::time::Instant::now());
+            if attempt < 3 {
+                Err(RealtimeError::provider("transient failure"))
+            } else {
+                let session = Arc::new(StubSession::new(format!("gen-1-attempt-{}", attempt)));
+                Ok(RecoveredSession::new(session, RecoveryContinuity::Reconnected))
+            }
+        }
+    }
+
+    let mock_rec = Arc::new(TimingRecovery {
+        attempts: Arc::clone(&attempts),
+        timestamps: Arc::clone(&timestamps),
+    });
+
+    let initial_session = Arc::new(StubSession::new("gen-0").with_recovery(mock_rec));
+
+    let policy = RecoveryPolicy::default()
+        .with_max_attempts(NonZeroU32::new(3).unwrap())
+        .with_initial_delay(Duration::from_millis(50))
+        .with_max_delay(Duration::from_millis(60))
+        .with_deadline(Duration::from_secs(5));
+
+    let config = Arc::new(tokio::sync::RwLock::new(crate::config::RealtimeConfig::default()));
+    let supervisor =
+        Arc::new(RecoverySupervisor::with_initial_session(policy, config, initial_session));
+
+    let sup_clone = Arc::clone(&supervisor);
+    let fail_handle = tokio::spawn(async move {
+        let report = FailureReport { generation: 0, cause: RecoveryCause::UnexpectedEof };
+        sup_clone.report_failure(report).await
+    });
+
+    let fail_res = fail_handle.await.unwrap().unwrap();
+    assert!(matches!(fail_res, RecoveryOutcome::Recovered { .. }));
+
+    let recorded = timestamps.lock().clone();
+    assert_eq!(recorded.len(), 3);
+
+    let delay_1_2 = recorded[1].duration_since(recorded[0]);
+    assert!(
+        delay_1_2 >= Duration::from_millis(50) && delay_1_2 <= Duration::from_millis(55),
+        "Expected ~50ms delay, got {:?}",
+        delay_1_2
+    );
+
+    let delay_2_3 = recorded[2].duration_since(recorded[1]);
+    assert!(
+        delay_2_3 >= Duration::from_millis(60) && delay_2_3 <= Duration::from_millis(65),
+        "Expected ~60ms delay (clamped by max_delay), got {:?}",
+        delay_2_3
+    );
+}
+
+#[tokio::test]
+async fn test_promoted_in_flight_timeout_with_max_attempts_one_gets_reactive_attempt() {
+    tokio::time::pause();
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let entered_notify = Arc::new(tokio::sync::Notify::new());
+
+    struct SlowThenSucceedRecovery {
+        attempts: Arc<AtomicUsize>,
+        entered_notify: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl RealtimeRecovery for SlowThenSucceedRecovery {
+        fn classify(&self, _cause: &RecoveryCause) -> RecoveryDisposition {
+            RecoveryDisposition::Recoverable
+        }
+
+        fn classify_attempt_error(&self, _error: &RealtimeError) -> RecoveryDisposition {
+            RecoveryDisposition::Recoverable
+        }
+
+        async fn recover(&self, _context: RecoveryContext<'_>) -> Result<RecoveredSession> {
+            let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+            self.entered_notify.notify_one();
+            if attempt == 1 {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                Err(RealtimeError::provider("should not reach here"))
+            } else {
+                let session =
+                    Arc::new(StubSession::new(format!("reactive-gen-1-attempt-{}", attempt)));
+                Ok(RecoveredSession::new(session, RecoveryContinuity::Reconnected))
+            }
+        }
+    }
+
+    let mock_rec = Arc::new(SlowThenSucceedRecovery {
+        attempts: Arc::clone(&attempts),
+        entered_notify: Arc::clone(&entered_notify),
+    });
+
+    let initial_session = Arc::new(StubSession::new("gen-0").with_recovery(mock_rec));
+
+    let policy = RecoveryPolicy::default()
+        .with_max_attempts(NonZeroU32::new(1).unwrap())
+        .with_deadline(Duration::from_secs(10));
+
+    let config = Arc::new(tokio::sync::RwLock::new(crate::config::RealtimeConfig::default()));
+    let supervisor =
+        Arc::new(RecoverySupervisor::with_initial_session(policy, config, initial_session));
+
+    let sup_planned = Arc::clone(&supervisor);
+    let planned_handle = tokio::spawn(async move {
+        sup_planned
+            .execute_planned_replacement(
+                0,
+                RecoveryCause::PlannedRotation { time_left: Some("2100ms".into()) },
+            )
+            .await
+    });
+
+    entered_notify.notified().await;
+    tokio::time::advance(Duration::from_millis(50)).await;
+
+    let sup_fail = Arc::clone(&supervisor);
+    let fail_handle = tokio::spawn(async move {
+        let report = FailureReport { generation: 0, cause: RecoveryCause::UnexpectedEof };
+        sup_fail.report_failure(report).await
+    });
+
+    while supervisor.status().await != TransportStatus::Recovering {
+        tokio::task::yield_now().await;
+    }
+
+    tokio::time::advance(Duration::from_millis(60)).await;
+    assert_ne!(
+        supervisor.status().await,
+        TransportStatus::Exhausted,
+        "max_attempts=1 promoted to Recovering must get fresh reactive attempt, not exhaust"
+    );
+
+    let fail_res = fail_handle.await.unwrap().unwrap();
+    match fail_res {
+        RecoveryOutcome::Recovered { session, .. } => {
+            assert!(
+                session.session_id().starts_with("reactive-gen-1-attempt-"),
+                "Expected reactive recovery session, got {}",
+                session.session_id()
+            );
+        }
+        _ => panic!("Expected Recovered under reactive budget, got {:?}", fail_res),
+    }
+
+    assert!(attempts.load(Ordering::SeqCst) >= 2);
+    let _ = planned_handle.await;
+}
+
+#[tokio::test]
+async fn test_stale_config_on_final_attempt_atomically_exhausts() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let entered_notify = Arc::new(tokio::sync::Notify::new());
+    let unblock_notify = Arc::new(tokio::sync::Notify::new());
+
+    struct BarrierSucceedRecovery {
+        attempts: Arc<AtomicUsize>,
+        entered_notify: Arc<tokio::sync::Notify>,
+        unblock_notify: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl RealtimeRecovery for BarrierSucceedRecovery {
+        fn classify(&self, _cause: &RecoveryCause) -> RecoveryDisposition {
+            RecoveryDisposition::Recoverable
+        }
+
+        fn classify_attempt_error(&self, _error: &RealtimeError) -> RecoveryDisposition {
+            RecoveryDisposition::Recoverable
+        }
+
+        async fn recover(&self, _context: RecoveryContext<'_>) -> Result<RecoveredSession> {
+            let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+            self.entered_notify.notify_one();
+            self.unblock_notify.notified().await;
+            let session = Arc::new(StubSession::new(format!("candidate-attempt-{}", attempt)));
+            Ok(RecoveredSession::new(session, RecoveryContinuity::Reconnected))
+        }
+    }
+
+    let mock_rec = Arc::new(BarrierSucceedRecovery {
+        attempts: Arc::clone(&attempts),
+        entered_notify: Arc::clone(&entered_notify),
+        unblock_notify: Arc::clone(&unblock_notify),
+    });
+
+    let initial_session = Arc::new(StubSession::new("gen-0").with_recovery(mock_rec));
+
+    let policy = RecoveryPolicy::default()
+        .with_max_attempts(NonZeroU32::new(1).unwrap())
+        .with_deadline(Duration::from_secs(5));
+
+    let config = Arc::new(tokio::sync::RwLock::new(crate::config::RealtimeConfig::default()));
+    let supervisor =
+        Arc::new(RecoverySupervisor::with_initial_session(policy, config, initial_session));
+
+    let sup_clone = Arc::clone(&supervisor);
+    let fail_handle = tokio::spawn(async move {
+        let report = FailureReport { generation: 0, cause: RecoveryCause::UnexpectedEof };
+        sup_clone.report_failure(report).await
+    });
+
+    entered_notify.notified().await;
+    {
+        let mut core = supervisor.core.write().await;
+        core.config.revision += 1;
+    }
+
+    unblock_notify.notify_one();
+
+    let fail_res = fail_handle.await.unwrap();
+    assert_eq!(
+        supervisor.status().await,
+        TransportStatus::Exhausted,
+        "stale config on final recovery attempt must terminalize to Exhausted"
+    );
+    assert!(fail_res.is_err());
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn test_promoted_in_flight_planned_error_with_max_attempts_one_gets_reactive_attempt() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let entered_notify = Arc::new(tokio::sync::Notify::new());
+    let unblock_notify = Arc::new(tokio::sync::Notify::new());
+
+    struct PromotedErrorRecovery {
+        attempts: Arc<AtomicUsize>,
+        entered_notify: Arc<tokio::sync::Notify>,
+        unblock_notify: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl RealtimeRecovery for PromotedErrorRecovery {
+        fn classify(&self, _cause: &RecoveryCause) -> RecoveryDisposition {
+            RecoveryDisposition::Recoverable
+        }
+
+        fn classify_attempt_error(&self, _error: &RealtimeError) -> RecoveryDisposition {
+            RecoveryDisposition::Recoverable
+        }
+
+        async fn recover(&self, _context: RecoveryContext<'_>) -> Result<RecoveredSession> {
+            let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+            if attempt == 1 {
+                self.entered_notify.notify_one();
+                self.unblock_notify.notified().await;
+                Err(RealtimeError::provider("transient planned connection failure"))
+            } else {
+                let session =
+                    Arc::new(StubSession::new(format!("reactive-gen-1-attempt-{}", attempt)));
+                Ok(RecoveredSession::new(session, RecoveryContinuity::Reconnected))
+            }
+        }
+    }
+
+    let mock_rec = Arc::new(PromotedErrorRecovery {
+        attempts: Arc::clone(&attempts),
+        entered_notify: Arc::clone(&entered_notify),
+        unblock_notify: Arc::clone(&unblock_notify),
+    });
+
+    let initial_session = Arc::new(StubSession::new("gen-0").with_recovery(mock_rec));
+
+    let policy = RecoveryPolicy::default()
+        .with_max_attempts(NonZeroU32::new(1).unwrap())
+        .with_deadline(Duration::from_secs(5));
+
+    let config = Arc::new(tokio::sync::RwLock::new(crate::config::RealtimeConfig::default()));
+    let supervisor =
+        Arc::new(RecoverySupervisor::with_initial_session(policy, config, initial_session));
+
+    let sup_planned = Arc::clone(&supervisor);
+    let planned_handle = tokio::spawn(async move {
+        sup_planned
+            .execute_planned_replacement(
+                0,
+                RecoveryCause::PlannedRotation { time_left: Some("30s".into()) },
+            )
+            .await
+    });
+
+    entered_notify.notified().await;
+
+    let sup_fail = Arc::clone(&supervisor);
+    let fail_handle = tokio::spawn(async move {
+        let report = FailureReport { generation: 0, cause: RecoveryCause::UnexpectedEof };
+        sup_fail.report_failure(report).await
+    });
+
+    while supervisor.status().await != TransportStatus::Recovering {
+        tokio::task::yield_now().await;
+    }
+
+    unblock_notify.notify_one();
+
+    let fail_res = fail_handle.await.unwrap().unwrap();
+    match fail_res {
+        RecoveryOutcome::Recovered { session, .. } => {
+            assert_eq!(session.session_id(), "reactive-gen-1-attempt-2");
+        }
+        _ => panic!("Expected Recovered session on reactive attempt, got {:?}", fail_res),
+    }
+
+    assert_eq!(supervisor.status().await, TransportStatus::Healthy);
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    let _ = planned_handle.await;
+}
+
+#[tokio::test]
+async fn test_promoted_in_flight_planned_stale_config_with_max_attempts_one_gets_reactive_attempt()
+{
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let entered_notify = Arc::new(tokio::sync::Notify::new());
+    let unblock_notify = Arc::new(tokio::sync::Notify::new());
+
+    struct PromotedStaleRecovery {
+        attempts: Arc<AtomicUsize>,
+        entered_notify: Arc<tokio::sync::Notify>,
+        unblock_notify: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl RealtimeRecovery for PromotedStaleRecovery {
+        fn classify(&self, _cause: &RecoveryCause) -> RecoveryDisposition {
+            RecoveryDisposition::Recoverable
+        }
+
+        fn classify_attempt_error(&self, _error: &RealtimeError) -> RecoveryDisposition {
+            RecoveryDisposition::Recoverable
+        }
+
+        async fn recover(&self, _context: RecoveryContext<'_>) -> Result<RecoveredSession> {
+            let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+            if attempt == 1 {
+                self.entered_notify.notify_one();
+                self.unblock_notify.notified().await;
+            }
+            let session = Arc::new(StubSession::new(format!("gen-1-attempt-{}", attempt)));
+            Ok(RecoveredSession::new(session, RecoveryContinuity::Reconnected))
+        }
+    }
+
+    let mock_rec = Arc::new(PromotedStaleRecovery {
+        attempts: Arc::clone(&attempts),
+        entered_notify: Arc::clone(&entered_notify),
+        unblock_notify: Arc::clone(&unblock_notify),
+    });
+
+    let initial_session = Arc::new(StubSession::new("gen-0").with_recovery(mock_rec));
+
+    let policy = RecoveryPolicy::default()
+        .with_max_attempts(NonZeroU32::new(1).unwrap())
+        .with_deadline(Duration::from_secs(5));
+
+    let config = Arc::new(tokio::sync::RwLock::new(crate::config::RealtimeConfig::default()));
+    let supervisor =
+        Arc::new(RecoverySupervisor::with_initial_session(policy, config, initial_session));
+
+    let sup_planned = Arc::clone(&supervisor);
+    let planned_handle = tokio::spawn(async move {
+        sup_planned
+            .execute_planned_replacement(
+                0,
+                RecoveryCause::PlannedRotation { time_left: Some("30s".into()) },
+            )
+            .await
+    });
+
+    entered_notify.notified().await;
+
+    {
+        let mut core = supervisor.core.write().await;
+        core.config.revision += 1;
+    }
+
+    let sup_fail = Arc::clone(&supervisor);
+    let fail_handle = tokio::spawn(async move {
+        let report = FailureReport { generation: 0, cause: RecoveryCause::UnexpectedEof };
+        sup_fail.report_failure(report).await
+    });
+
+    while supervisor.status().await != TransportStatus::Recovering {
+        tokio::task::yield_now().await;
+    }
+
+    unblock_notify.notify_one();
+
+    let fail_res = fail_handle.await.unwrap().unwrap();
+    match fail_res {
+        RecoveryOutcome::Recovered { session, .. } => {
+            assert_eq!(session.session_id(), "gen-1-attempt-2");
+        }
+        _ => panic!("Expected Recovered session on reactive attempt, got {:?}", fail_res),
+    }
+
+    assert_eq!(supervisor.status().await, TransportStatus::Healthy);
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    let _ = planned_handle.await;
+}
+
+#[test]
+fn test_attempt_budget_planned_advancement_and_limit() {
+    let mut budget = AttemptBudget::new(AttemptKind::Planned, 2);
+    assert_eq!(budget.kind(), AttemptKind::Planned);
+    assert_eq!(budget.max_attempts(), 2);
+    assert!(!budget.is_at_limit());
+
+    let att1 = budget.next_attempt();
+    assert_eq!(att1.map(|n| n.get()), Some(1));
+    assert!(!budget.is_at_limit());
+
+    let att2 = budget.next_attempt();
+    assert_eq!(att2.map(|n| n.get()), Some(2));
+    assert!(budget.is_at_limit());
+
+    let att3 = budget.next_attempt();
+    assert_eq!(att3, None);
+}
+
+#[test]
+fn test_attempt_budget_promotion_to_recovering() {
+    let mut budget = AttemptBudget::new(AttemptKind::Planned, 1);
+    let att1 = budget.next_attempt();
+    assert_eq!(att1.map(|n| n.get()), Some(1));
+    assert!(budget.is_at_limit());
+
+    budget.promote_to_recovering(3);
+    assert_eq!(budget.kind(), AttemptKind::Recovering);
+    assert_eq!(budget.max_attempts(), 3);
+    assert!(!budget.is_at_limit());
+
+    assert_eq!(budget.next_attempt().map(|n| n.get()), Some(1));
+    assert_eq!(budget.next_attempt().map(|n| n.get()), Some(2));
+    assert_eq!(budget.next_attempt().map(|n| n.get()), Some(3));
+    assert!(budget.is_at_limit());
+    assert_eq!(budget.next_attempt(), None);
+}
+
+#[test]
+fn test_attempt_budget_exponential_backoff_calculation() {
+    let policy = RecoveryPolicy::default()
+        .with_initial_delay(Duration::from_millis(100))
+        .with_max_delay(Duration::from_millis(1000));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+
+    let mut budget = AttemptBudget::new(AttemptKind::Recovering, 5);
+
+    let _ = budget.next_attempt();
+    assert_eq!(budget.compute_backoff(&policy, deadline), Duration::from_millis(100));
+
+    let _ = budget.next_attempt();
+    assert_eq!(budget.compute_backoff(&policy, deadline), Duration::from_millis(200));
+
+    let _ = budget.next_attempt();
+    assert_eq!(budget.compute_backoff(&policy, deadline), Duration::from_millis(400));
+
+    let _ = budget.next_attempt();
+    assert_eq!(budget.compute_backoff(&policy, deadline), Duration::from_millis(800));
+
+    let _ = budget.next_attempt();
+    assert_eq!(budget.compute_backoff(&policy, deadline), Duration::from_millis(1000));
+}
+
+#[test]
+fn test_replacement_phase_methods() {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let cause = RecoveryCause::UnexpectedEof;
+    let phase = ReplacementPhase::Recovering { cause, deadline };
+
+    assert!(phase.is_recovering());
+    assert!(matches!(phase.cause(), RecoveryCause::UnexpectedEof));
+    assert_eq!(phase.deadline(), deadline);
+    assert!(phase.remaining_duration() <= Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn test_resumption_and_planned_replacement_serialization() {
+    let policy = RecoveryPolicy::default();
+    let config = Arc::new(tokio::sync::RwLock::new(crate::config::RealtimeConfig::default()));
+    let recover_count = Arc::new(AtomicUsize::new(0));
+    let mock_rec = Arc::new(CoalescingRecovery {
+        recover_count: Arc::clone(&recover_count),
+        active_recoveries: Arc::new(AtomicUsize::new(0)),
+        max_active_recoveries: Arc::new(AtomicUsize::new(0)),
+    });
+    let initial_session = Arc::new(StubSession::new("gen-0").with_recovery(mock_rec));
+    let supervisor =
+        Arc::new(RecoverySupervisor::with_initial_session(policy, config, initial_session));
+
+    let barrier = Arc::new(crate::recovery::TestRecoveryBarrier::new());
+    supervisor.set_recovery_barrier_for_testing(Arc::clone(&barrier));
+
+    let unblock_resumption = Arc::new(tokio::sync::Notify::new());
+    let unblock_resumption_clone = Arc::clone(&unblock_resumption);
+
+    let resumption_started = Arc::new(tokio::sync::Notify::new());
+    let resumption_started_clone = Arc::clone(&resumption_started);
+
+    let sup = Arc::clone(&supervisor);
+    let resumption_task = tokio::spawn(async move {
+        let snapshot = sup.get_config().await;
+        sup.execute_resumption_with(snapshot, move || async move {
+            resumption_started_clone.notify_one();
+            unblock_resumption_clone.notified().await;
+            Ok(Arc::new(StubSession::new("gen-1-resumed")) as Arc<dyn RealtimeSession>)
+        })
+        .await
+    });
+
+    resumption_started.notified().await;
+
+    let sup_planned = Arc::clone(&supervisor);
+    let planned_task = tokio::spawn(async move {
+        sup_planned
+            .execute_planned_replacement(
+                0,
+                RecoveryCause::PlannedRotation { time_left: Some("30s".to_string()) },
+            )
+            .await
+    });
+
+    barrier.wait_until_recovery_flight_entering().await;
+
+    assert_eq!(
+        recover_count.load(Ordering::SeqCst),
+        0,
+        "planned candidate producer must not enter recover() while resumption holds the flight permit"
+    );
+
+    unblock_resumption.notify_one();
+
+    let resumption_res = resumption_task.await.unwrap();
+    assert!(resumption_res.is_ok(), "resumption should succeed");
+    assert_eq!(resumption_res.unwrap().id, 1);
+
+    let _ = planned_task.await;
+
+    let active = supervisor.get_active_generation().await.unwrap();
+    assert_eq!(active.id, 1);
+}
+
+#[tokio::test]
+async fn test_planned_replacement_and_resumption_serialization() {
+    let policy = RecoveryPolicy::default();
+    let config = Arc::new(tokio::sync::RwLock::new(crate::config::RealtimeConfig::default()));
+    let recover_count = Arc::new(AtomicUsize::new(0));
+    let mock_rec = Arc::new(CoalescingRecovery {
+        recover_count: Arc::clone(&recover_count),
+        active_recoveries: Arc::new(AtomicUsize::new(0)),
+        max_active_recoveries: Arc::new(AtomicUsize::new(0)),
+    });
+    let initial_session = Arc::new(StubSession::new("gen-0").with_recovery(mock_rec));
+    let supervisor =
+        Arc::new(RecoverySupervisor::with_initial_session(policy, config, initial_session));
+
+    let barrier = Arc::new(crate::recovery::TestRecoveryBarrier::new());
+    supervisor.set_recovery_barrier_for_testing(Arc::clone(&barrier));
+
+    let sup_planned = Arc::clone(&supervisor);
+    let planned_task = tokio::spawn(async move {
+        sup_planned
+            .execute_planned_replacement(
+                0,
+                RecoveryCause::PlannedRotation { time_left: Some("30s".to_string()) },
+            )
+            .await
+    });
+
+    barrier.wait_until_planned_entered().await;
+
+    let resumption_attempted = Arc::new(AtomicBool::new(false));
+    let resumption_attempted_clone = Arc::clone(&resumption_attempted);
+
+    let sup_resumption = Arc::clone(&supervisor);
+    let resumption_task = tokio::spawn(async move {
+        let snapshot = sup_resumption.get_config().await;
+        sup_resumption
+            .execute_resumption_with(snapshot, move || async move {
+                resumption_attempted_clone.store(true, Ordering::SeqCst);
+                Ok(Arc::new(StubSession::new("gen-2-resumed")) as Arc<dyn RealtimeSession>)
+            })
+            .await
+    });
+
+    barrier.wait_until_resumption_flight_entering().await;
+
+    assert!(
+        !resumption_attempted.load(Ordering::SeqCst),
+        "resumption connect must not start while planned replacement holds the flight permit"
+    );
+
+    barrier.release();
+    let _ = planned_task.await;
+    let _ = resumption_task.await;
+}
+
+#[tokio::test]
+async fn test_reactive_recovery_and_resumption_serialization() {
+    let policy = RecoveryPolicy::default();
+    let config = Arc::new(tokio::sync::RwLock::new(crate::config::RealtimeConfig::default()));
+    let recover_count = Arc::new(AtomicUsize::new(0));
+    let mock_rec = Arc::new(CoalescingRecovery {
+        recover_count: Arc::clone(&recover_count),
+        active_recoveries: Arc::new(AtomicUsize::new(0)),
+        max_active_recoveries: Arc::new(AtomicUsize::new(0)),
+    });
+    let initial_session = Arc::new(StubSession::new("gen-0").with_recovery(mock_rec));
+    let supervisor =
+        Arc::new(RecoverySupervisor::with_initial_session(policy, config, initial_session));
+
+    let barrier = Arc::new(crate::recovery::TestRecoveryBarrier::new());
+    supervisor.set_recovery_barrier_for_testing(Arc::clone(&barrier));
+
+    let sup_reactive = Arc::clone(&supervisor);
+    let reactive_task = tokio::spawn(async move {
+        sup_reactive
+            .report_failure(FailureReport { generation: 0, cause: RecoveryCause::UnexpectedEof })
+            .await
+    });
+
+    barrier.wait_until_recovering_entered().await;
+
+    let resumption_attempted = Arc::new(AtomicBool::new(false));
+    let resumption_attempted_clone = Arc::clone(&resumption_attempted);
+
+    let sup_resumption = Arc::clone(&supervisor);
+    let resumption_task = tokio::spawn(async move {
+        let snapshot = sup_resumption.get_config().await;
+        sup_resumption
+            .execute_resumption_with(snapshot, move || async move {
+                resumption_attempted_clone.store(true, Ordering::SeqCst);
+                Ok(Arc::new(StubSession::new("gen-2-resumed")) as Arc<dyn RealtimeSession>)
+            })
+            .await
+    });
+
+    barrier.wait_until_resumption_flight_entering().await;
+
+    assert!(
+        !resumption_attempted.load(Ordering::SeqCst),
+        "resumption connect must not start while reactive recovery holds the flight permit"
+    );
+
+    barrier.release();
+    let _ = reactive_task.await;
+    let _ = resumption_task.await;
+}
+
+#[tokio::test]
+async fn planned_replacement_after_graceful_end_returns_stale_without_recovering() {
+    struct DetachRecovery;
+    #[async_trait]
+    impl RealtimeRecovery for DetachRecovery {
+        fn classify(&self, _cause: &RecoveryCause) -> RecoveryDisposition {
+            RecoveryDisposition::Recoverable
+        }
+        fn requires_detach_before_attach(&self) -> bool {
+            true
+        }
+        async fn recover(&self, _ctx: RecoveryContext<'_>) -> Result<RecoveredSession> {
+            panic!("recover must not be called on a gracefully ended generation");
+        }
+    }
+
+    let policy = RecoveryPolicy::default();
+    let config = Arc::new(tokio::sync::RwLock::new(crate::config::RealtimeConfig::default()));
+    let initial_session =
+        Arc::new(StubSession::new("gen-0").with_recovery(Arc::new(DetachRecovery)));
+    let supervisor = RecoverySupervisor::with_initial_session(policy, config, initial_session);
+    let gen0 = supervisor.get_active_generation().await.unwrap();
+    gen0.commit_graceful_end();
+
+    let outcome = supervisor
+        .execute_planned_replacement(
+            0,
+            RecoveryCause::PlannedRotation { time_left: Some("30s".to_string()) },
+        )
+        .await
+        .expect("planned rotation after graceful end must return Stale");
+    assert!(matches!(outcome, RecoveryOutcome::Stale(_)));
+    assert!(matches!(supervisor.core.read().await.state, ManagedState::Serving { .. }));
+}
+
+#[tokio::test]
+async fn unsupported_complete_silently_preserves_inflight_planned_rotation() {
+    let policy = RecoveryPolicy::default();
+    let config = Arc::new(tokio::sync::RwLock::new(crate::config::RealtimeConfig::default()));
+    let initial_session = Arc::new(StubSession::new("gen-0"));
+    let supervisor = RecoverySupervisor::with_initial_session(policy, config, initial_session);
+    let txn = Arc::new(ReplacementTxn::new(
+        1,
+        1,
+        ReplacementPhase::Planned {
+            cause: RecoveryCause::PlannedRotation { time_left: Some("30s".to_string()) },
+            deadline: tokio::time::Instant::now() + Duration::from_secs(10),
+        },
+    ));
+    {
+        let mut core = supervisor.core.write().await;
+        if let ManagedState::Serving { planned, .. } = &mut core.state {
+            *planned = Some(Arc::clone(&txn));
+        }
+    }
+
+    assert!(!supervisor.complete_silently().await.unwrap());
+    assert!(
+        !txn.cancel_token.is_cancelled(),
+        "Ok(false) must not cancel an in-flight planned rotation"
+    );
+    let core = supervisor.core.read().await;
+    assert!(matches!(&core.state, ManagedState::Serving { planned: Some(p), .. } if p.id == 1));
+}
+
+#[tokio::test]
+async fn retire_rejected_candidate_falls_back_to_close_on_detach_timeout() {
+    tokio::time::pause();
+    let candidate = Arc::new(StubSession::new("hang").with_detach_behavior(DetachBehavior::Hang));
+    let candidate_dyn: Arc<dyn RealtimeSession> = Arc::clone(&candidate) as _;
+    retire_rejected_candidate(candidate_dyn).await;
+    assert!(candidate.was_closed(), "timeout in suspend_detached must still invoke close()");
+}
+
+#[tokio::test]
+async fn apply_attempt_result_waits_for_graceful_end_pending_and_refuses_premature_cutover() {
+    let active_session =
+        Arc::new(StubSession::new("gen-n").with_detach_behavior(DetachBehavior::DetachOk));
+    let candidate_session =
+        Arc::new(StubSession::new("gen-n-plus-1").with_detach_behavior(DetachBehavior::DetachOk));
+    let active_gen = Arc::new(SessionGeneration::new(1, active_session.clone()));
+    assert!(active_gen.begin_graceful_end_pending());
+    let txn = Arc::new(ReplacementTxn::new(
+        10,
+        1,
+        ReplacementPhase::Planned {
+            cause: RecoveryCause::PlannedRotation { time_left: None },
+            deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+        },
+    ));
+    let core_lock = Arc::new(tokio::sync::RwLock::new(SupervisorCore {
+        state: ManagedState::Serving {
+            active: Arc::clone(&active_gen),
+            planned: Some(Arc::clone(&txn)),
+        },
+        config: ConfigSnapshot::default(),
+        next_generation_id: 2,
+        next_txn_id: 11,
+        reconnected_epoch: Arc::new(AtomicU64::new(0)),
+    }));
+    let (generation_tx, generation_rx) = tokio::sync::watch::channel(1u64);
+
+    let core_task = Arc::clone(&core_lock);
+    let txn_task = Arc::clone(&txn);
+    let cand_dyn: Arc<dyn RealtimeSession> = candidate_session.clone();
+    let publish_task = tokio::spawn(async move {
+        let ctx = AttemptContext {
+            originating_gen_id: 1,
+            kind: AttemptKind::Planned,
+            attempt_idx: 1,
+            max_attempts: 1,
+            expected_revision: Some(0),
+            recovery_impl: None,
+        };
+        RecoverySupervisor::apply_attempt_result(
+            &core_task,
+            &generation_tx,
+            &txn_task,
+            ctx,
+            Ok(RecoveredSession::new(cand_dyn, RecoveryContinuity::Resumed)),
+        )
+        .await
+    });
+
+    tokio::task::yield_now().await;
+    assert!(!publish_task.is_finished(), "must wait for graceful_end_pending before publishing");
+
+    active_gen.commit_graceful_end();
+    let transition = tokio::time::timeout(Duration::from_secs(2), publish_task)
+        .await
+        .expect("apply_attempt_result must wake when graceful_end commits")
+        .unwrap();
+    assert_eq!(transition, AttemptTransition::KeepServing);
+    assert_eq!(*generation_rx.borrow(), 1, "must not publish generation N+1");
+    assert!(!active_session.was_closed(), "must not close generation N");
+    assert!(candidate_session.was_detached(), "rejected candidate must be retired cleanly");
+}
+
+#[tokio::test]
+async fn execute_graceful_end_and_promoted_fatal_preserve_unwrapped_interaction_expired() {
+    // 1. Direct `complete_silently` / `suspend_detached` failure with `InteractionExpired`
+    // surfaces `RealtimeError::InteractionExpired` directly (not buried inside `WriteFailed`).
+    let policy = RecoveryPolicy::default();
+    let config = Arc::new(tokio::sync::RwLock::new(crate::config::RealtimeConfig::default()));
+    let expired_session = Arc::new(
+        StubSession::new("gen-exp")
+            .with_complete_expired()
+            .with_detach_behavior(DetachBehavior::FailExpired),
+    );
+    let supervisor =
+        RecoverySupervisor::with_initial_session(policy.clone(), config, expired_session);
+
+    let err = supervisor.complete_silently().await.unwrap_err();
+    assert!(matches!(err, RealtimeError::InteractionExpired), "got {err:?}");
+    assert_eq!(err.kind(), "interaction_expired");
+
+    let err = supervisor.suspend_detached().await.unwrap_err();
+    assert!(matches!(err, RealtimeError::InteractionExpired), "got {err:?}");
+
+    // 2. Terminal `Exhausted { terminal_error: Some(InteractionExpired) }` also surfaces
+    // bare `InteractionExpired` on `admit_write`, `complete_silently`, and `suspend_detached`.
+    supervisor
+        .core
+        .write()
+        .await
+        .terminate_exhausted(None, Some(RealtimeError::InteractionExpired));
+    assert!(matches!(supervisor.admit_write().await, Err(RealtimeError::InteractionExpired)));
+    assert!(matches!(supervisor.complete_silently().await, Err(RealtimeError::InteractionExpired)));
+    assert!(matches!(supervisor.suspend_detached().await, Err(RealtimeError::InteractionExpired)));
+}
+
+#[tokio::test]
+async fn promoted_planned_rotation_with_expired_cause_preserves_interaction_expired() {
+    let entered_notify = Arc::new(tokio::sync::Notify::new());
+    let unblock_notify = Arc::new(tokio::sync::Notify::new());
+
+    struct PromotedExpiredRecovery {
+        entered_notify: Arc<tokio::sync::Notify>,
+        unblock_notify: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl RealtimeRecovery for PromotedExpiredRecovery {
+        fn classify(&self, cause: &RecoveryCause) -> RecoveryDisposition {
+            match cause {
+                RecoveryCause::ReadFailed(e) | RecoveryCause::WriteFailed(e)
+                    if matches!(e.as_ref(), RealtimeError::InteractionExpired) =>
+                {
+                    RecoveryDisposition::Fatal
+                }
+                _ => RecoveryDisposition::Recoverable,
+            }
+        }
+
+        fn classify_attempt_error(&self, _err: &RealtimeError) -> RecoveryDisposition {
+            RecoveryDisposition::Recoverable
+        }
+
+        async fn recover(&self, _ctx: RecoveryContext<'_>) -> Result<RecoveredSession> {
+            self.entered_notify.notify_one();
+            self.unblock_notify.notified().await;
+            Err(RealtimeError::connection("transient attach error"))
+        }
+    }
+
+    let rec = Arc::new(PromotedExpiredRecovery {
+        entered_notify: Arc::clone(&entered_notify),
+        unblock_notify: Arc::clone(&unblock_notify),
+    });
+    let initial = Arc::new(StubSession::new("gen-0").with_recovery(rec));
+    let policy = RecoveryPolicy::default()
+        .with_max_attempts(NonZeroU32::new(3).unwrap())
+        .with_initial_delay(Duration::from_millis(5))
+        .with_deadline(Duration::from_secs(5));
+    let config = Arc::new(tokio::sync::RwLock::new(crate::config::RealtimeConfig::default()));
+    let supervisor = Arc::new(RecoverySupervisor::with_initial_session(policy, config, initial));
+
+    let sup_planned = Arc::clone(&supervisor);
+    let planned_task = tokio::spawn(async move {
+        sup_planned
+            .execute_planned_replacement(
+                0,
+                RecoveryCause::PlannedRotation { time_left: Some("30s".into()) },
+            )
+            .await
+    });
+    entered_notify.notified().await;
+
+    let sup_fail = Arc::clone(&supervisor);
+    let fail_task = tokio::spawn(async move {
+        sup_fail
+            .report_failure(FailureReport {
+                generation: 0,
+                cause: RecoveryCause::ReadFailed(Arc::new(RealtimeError::InteractionExpired)),
+            })
+            .await
+    });
+
+    while supervisor.status().await != TransportStatus::Recovering {
+        tokio::task::yield_now().await;
+    }
+    unblock_notify.notify_one();
+
+    let err = fail_task.await.unwrap().unwrap_err();
+    assert!(
+        matches!(err, RealtimeError::InteractionExpired),
+        "expected InteractionExpired, got {err:?}"
+    );
+    assert!(matches!(supervisor.admit_write().await, Err(RealtimeError::InteractionExpired)));
+    let _ = planned_task.await;
+}
+
+// --- Proptest algebraic state-machine law suites ---
+
+fn arb_gen_event() -> impl Strategy<Value = GenerationEvent> {
+    prop_oneof![
+        Just(GenerationEvent::BeginGracefulEnd),
+        Just(GenerationEvent::AbortGracefulEnd),
+        Just(GenerationEvent::CommitGracefulEnd),
+        Just(GenerationEvent::Fail),
+    ]
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CoreCmd {
+    SetInitial,
+    BumpConfig,
+    BeginGracefulPending,
+    AbortGracefulPending,
+    CommitGracefulEnd,
+    FinalizeGracefulEnd,
+    PublishReplacement { stale_rev: bool },
+    TerminateExpired,
+    CloseAll,
+}
+
+fn arb_core_cmd() -> impl Strategy<Value = CoreCmd> {
+    prop_oneof![
+        Just(CoreCmd::SetInitial),
+        Just(CoreCmd::BumpConfig),
+        Just(CoreCmd::BeginGracefulPending),
+        Just(CoreCmd::AbortGracefulPending),
+        Just(CoreCmd::CommitGracefulEnd),
+        Just(CoreCmd::FinalizeGracefulEnd),
+        any::<bool>().prop_map(|stale_rev| CoreCmd::PublishReplacement { stale_rev }),
+        Just(CoreCmd::TerminateExpired),
+        Just(CoreCmd::CloseAll),
+    ]
+}
+
+proptest! {
+    #[test]
+    fn prop_generation_phase_laws(
+        events in prop::collection::vec(arb_gen_event(), 1..40),
+        session_ended_at in prop::option::of(0usize..40),
+    ) {
+        let stub = Arc::new(StubSession::new("prop-gen"));
+        let generation = SessionGeneration::new(0, stub.clone());
+        let mut saw_terminal: Option<GenerationPhase> = None;
+
+        for (idx, ev) in events.into_iter().enumerate() {
+            if session_ended_at == Some(idx) {
+                stub.gracefully_ended.store(true, Ordering::Release);
+            }
+
+            let before = generation.phase();
+            match ev {
+                GenerationEvent::BeginGracefulEnd => {
+                    let _ = generation.begin_graceful_end_pending();
+                }
+                GenerationEvent::AbortGracefulEnd => {
+                    generation.clear_graceful_end_pending();
+                }
+                GenerationEvent::CommitGracefulEnd => {
+                    generation.commit_graceful_end();
+                }
+                GenerationEvent::Fail => {
+                    let _ = generation.fail();
+                }
+            }
+            let after = generation.phase();
+
+            // Law 1 (Absorbing terminals): once GracefulEnded or Failed is reached,
+            // no event sequence ever escapes it.
+            if let Some(term) = saw_terminal {
+                prop_assert_eq!(after, term);
+            }
+            if matches!(after, GenerationPhase::GracefulEnded | GenerationPhase::Failed) {
+                saw_terminal = Some(after);
+            }
+
+            // Law 2 (`GracefulEndPending` always resolves on any resolution event):
+            if before == GenerationPhase::GracefulEndPending {
+                match ev {
+                    GenerationEvent::AbortGracefulEnd => prop_assert_eq!(after, GenerationPhase::Open),
+                    GenerationEvent::CommitGracefulEnd => prop_assert_eq!(after, GenerationPhase::GracefulEnded),
+                    GenerationEvent::Fail => prop_assert_eq!(after, GenerationPhase::Failed),
+                    GenerationEvent::BeginGracefulEnd => prop_assert_eq!(after, GenerationPhase::GracefulEndPending),
+                }
+            }
+
+            // Law 3 (Writes admitted strictly in `Open` with non-ended session):
+            let expected_writable =
+                after == GenerationPhase::Open && !stub.is_gracefully_ended();
+            prop_assert_eq!(generation.is_writable(), expected_writable);
+        }
+    }
+
+    #[test]
+    fn prop_supervisor_core_monotonicity_and_terminal_laws(
+        cmds in prop::collection::vec(arb_core_cmd(), 1..50),
+    ) {
+        let epoch = Arc::new(AtomicU64::new(0));
+        let mut core = SupervisorCore {
+            state: ManagedState::Uninitialized,
+            config: ConfigSnapshot::default(),
+            next_generation_id: 0,
+            next_txn_id: 1,
+            reconnected_epoch: Arc::clone(&epoch),
+        };
+
+        let mut terminal_locked = false;
+        let mut prev_next_gen = core.next_generation_id;
+        let mut prev_epoch = epoch.load(Ordering::Acquire);
+
+        for cmd in cmds {
+            match cmd {
+                CoreCmd::SetInitial => {
+                    if let Ok((_, effects)) =
+                        core.set_initial_session(Arc::new(StubSession::new("g0")))
+                    {
+                        let _ = effects;
+                    }
+                }
+                CoreCmd::BumpConfig => {
+                    core.config.revision = core.config.revision.wrapping_add(1);
+                }
+                CoreCmd::BeginGracefulPending => {
+                    if let Some(active) = core.state.active_generation() {
+                        let _ = active.begin_graceful_end_pending();
+                    }
+                }
+                CoreCmd::AbortGracefulPending => {
+                    if let Some(active) = core.state.active_generation() {
+                        active.clear_graceful_end_pending();
+                    }
+                }
+                CoreCmd::CommitGracefulEnd => {
+                    if let Some(active) = core.state.active_generation() {
+                        active.commit_graceful_end();
+                    }
+                }
+                CoreCmd::FinalizeGracefulEnd => {
+                    if let Some(id) = core.state.active_generation().map(|g| g.id) {
+                        let (_, effects) = core.finalize_graceful_end(id);
+                        let _ = effects;
+                    }
+                }
+                CoreCmd::PublishReplacement { stale_rev } => {
+                    let rev = if stale_rev {
+                        core.config.revision.wrapping_add(1)
+                    } else {
+                        core.config.revision
+                    };
+                    if let Ok((_, effects)) =
+                        core.publish_replacement(Arc::new(StubSession::new("gn")), rev)
+                    {
+                        let _ = effects;
+                    }
+                }
+                CoreCmd::TerminateExpired => {
+                    if !core.state.is_terminal() {
+                        core.terminate_exhausted(None, Some(RealtimeError::InteractionExpired));
+                    }
+                }
+                CoreCmd::CloseAll => {
+                    if !core.state.is_terminal() {
+                        let effects = core.close_all();
+                        let _ = effects;
+                    }
+                }
+            }
+
+            // Law 1: Once terminal, never leaves Terminal and never admits writes.
+            if terminal_locked {
+                prop_assert!(core.state.is_terminal());
+                prop_assert!(core.admit_write().is_err());
+            }
+            if core.state.is_terminal() {
+                terminal_locked = true;
+                prop_assert!(core.admit_write().is_err());
+            }
+
+            // Law 2: Generation IDs and reconnected epochs are monotonically non-decreasing.
+            let cur_next_gen = core.next_generation_id;
+            let cur_epoch = epoch.load(Ordering::Acquire);
+            prop_assert!(cur_next_gen >= prev_next_gen);
+            prop_assert!(cur_epoch >= prev_epoch);
+            prev_next_gen = cur_next_gen;
+            prev_epoch = cur_epoch;
+
+            // Law 3: `admit_write()` succeeds iff `Serving` with `active.phase() == Open`.
+            let expected_admit = matches!(
+                &core.state,
+                ManagedState::Serving { active, .. }
+                    if active.phase() == GenerationPhase::Open && !active.session.is_gracefully_ended()
+            );
+            prop_assert_eq!(core.admit_write().is_ok(), expected_admit);
+        }
+    }
+}
