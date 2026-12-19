@@ -1550,3 +1550,52 @@ async fn active_session_close_frame_with_expired_reason_surfaces_interaction_exp
         "expired active Close frame must fail fast without doomed reconnects"
     );
 }
+
+#[tokio::test]
+async fn send_text_emits_content_array_on_live_interactions_wire() {
+    let seen_input: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let seen_clone = Arc::clone(&seen_input);
+    let server = MockInteractionsServer::start(
+        "int-send-text-array",
+        Arc::new(move |mut ws, _| {
+            let seen = Arc::clone(&seen_clone);
+            Box::pin(async move {
+                let _ = read_client_json(&mut ws).await;
+                send_server_json(&mut ws, json!({ "event_type": "interaction.connected" })).await;
+                if let Some(frame) = read_client_json(&mut ws).await {
+                    *seen.lock() = Some(frame);
+                }
+                let _ = read_client_json(&mut ws).await;
+            })
+        }),
+    )
+    .await;
+
+    let model =
+        Arc::new(GeminiInteractionsModel::with_default_model(server.backend())) as BoxedModel;
+    let runner = RealtimeRunner::builder().model(model).build().unwrap();
+    runner.connect().await.unwrap();
+    assert!(matches!(runner.next_event().await, Some(Ok(ServerEvent::SessionCreated { .. }))));
+
+    runner.send_text("nudge").await.unwrap();
+    runner.close().await.unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(frame) = seen_input.lock().clone() {
+            assert_eq!(
+                frame,
+                json!({
+                    "event_type": "input",
+                    "content": [{ "type": "text", "text": "nudge" }],
+                })
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for server to receive input frame"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}

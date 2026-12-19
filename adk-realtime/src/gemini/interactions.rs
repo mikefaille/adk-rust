@@ -1571,7 +1571,7 @@ impl RealtimeSession for GeminiInteractionsSession {
     async fn send_text(&self, text: &str) -> Result<()> {
         self.send_json(&json!({
             "event_type": "input",
-            "content": text,
+            "content": [{ "type": "text", "text": text }],
         }))
         .await
     }
@@ -2143,9 +2143,7 @@ pub(crate) fn build_create_request(model: &str, config: &RealtimeConfig) -> Resu
                 Value::Array(vocab.iter().cloned().map(Value::String).collect()),
             );
         }
-        if !tc_obj.is_empty() {
-            gen_cfg.insert("transcription_config".to_string(), Value::Object(tc_obj));
-        }
+        gen_cfg.insert("transcription_config".to_string(), Value::Object(tc_obj));
     }
 
     if !gen_cfg.is_empty() {
@@ -2233,11 +2231,6 @@ async fn create_interaction(backend: &GeminiInteractionsBackend, body: &Value) -
 }
 
 fn translate_user_parts(parts: &[adk_core::types::Part]) -> Result<Value> {
-    if parts.len() == 1
-        && let adk_core::types::Part::Text { text } = &parts[0]
-    {
-        return Ok(Value::String(text.clone()));
-    }
     let mut items = Vec::with_capacity(parts.len());
     for part in parts {
         match part {
@@ -2528,5 +2521,19 @@ mod tests {
             }
         });
         assert!(matches!(classify_wire_error(&ended), RealtimeError::InteractionExpired));
+    }
+
+    #[test]
+    fn translate_user_parts_always_emits_content_array() {
+        let single =
+            translate_user_parts(&[adk_core::types::Part::Text { text: "hi".into() }]).unwrap();
+        assert_eq!(single, json!([{ "type": "text", "text": "hi" }]));
+    }
+
+    #[test]
+    fn build_create_request_emits_empty_transcription_config_when_unpinned() {
+        let cfg = RealtimeConfig::default().with_transcription();
+        let body = build_create_request("gemini-live-1", &cfg).expect("create request builds");
+        assert_eq!(body["generation_config"]["transcription_config"], json!({}));
     }
 }
