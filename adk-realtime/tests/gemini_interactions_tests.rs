@@ -1653,12 +1653,24 @@ async fn complete_silently_returns_interaction_expired_on_drain_error_frame() {
 
 #[tokio::test]
 async fn complete_silently_drain_error_propagates_with_concurrent_reader() {
+    let reader_holding_lock = Arc::new(Notify::new());
+    let reader_holding_lock_srv = Arc::clone(&reader_holding_lock);
     let server = MockInteractionsServer::start(
         "int-complete-drain-concurrent-expired",
         Arc::new(move |mut ws, _| {
+            let reader_holding_lock = Arc::clone(&reader_holding_lock_srv);
             Box::pin(async move {
                 let _ = read_client_json(&mut ws).await;
                 send_server_json(&mut ws, json!({ "event_type": "interaction.connected" })).await;
+                // Wait until the client's `receive_raw()` has locked `self.receiver`
+                // and answered our Ping with Pong (deterministic barrier, no sleep).
+                ws.send(Message::Ping(b"lock".to_vec().into())).await.unwrap();
+                while let Some(Ok(frame)) = ws.next().await {
+                    if matches!(frame, Message::Pong(_)) {
+                        reader_holding_lock.notify_one();
+                        break;
+                    }
+                }
                 while let Some(frame) = read_client_json(&mut ws).await {
                     if frame["event_type"] == "interaction.complete" {
                         send_server_json(
@@ -1688,7 +1700,9 @@ async fn complete_silently_drain_error_propagates_with_concurrent_reader() {
 
     let reader_session = Arc::clone(&session);
     let reader_task = tokio::spawn(async move { reader_session.next_event().await });
-    tokio::time::sleep(Duration::from_millis(25)).await;
+    tokio::time::timeout(Duration::from_secs(2), reader_holding_lock.notified())
+        .await
+        .expect("concurrent reader must acquire receiver and answer Ping before complete_silently");
 
     let complete_res = session.complete_silently().await;
     let read_res = reader_task.await.unwrap();
@@ -2037,4 +2051,89 @@ async fn close_during_complete_silently_drain_aborts_completion_as_cancelled() {
     );
     assert!(!session.is_gracefully_ended());
     assert!(!session.is_connected());
+}
+
+#[tokio::test]
+async fn audio_turn_with_status_usage_does_not_double_bill_estimate_and_actual() {
+    let server = MockInteractionsServer::start(
+        "int-no-double-bill",
+        Arc::new(move |mut ws, _| {
+            Box::pin(async move {
+                let _ = read_client_json(&mut ws).await;
+                send_server_json(&mut ws, json!({ "event_type": "interaction.connected" })).await;
+                send_server_json(
+                    &mut ws,
+                    json!({ "event_type": "output.audio.start", "stream_id": "s1" }),
+                )
+                .await;
+                send_server_json(
+                    &mut ws,
+                    json!({
+                        "event_type": "output.audio.append",
+                        "stream_id": "s1",
+                        "data": base64::engine::general_purpose::STANDARD.encode([1u8; 32])
+                    }),
+                )
+                .await;
+                send_server_json(
+                    &mut ws,
+                    json!({ "event_type": "output.audio.stop", "stream_id": "s1" }),
+                )
+                .await;
+                send_server_json(
+                    &mut ws,
+                    json!({
+                        "event_type": "interaction.status_update",
+                        "status": "idle",
+                        "usage": {
+                            "total_input_tokens": 1_000_000,
+                            "total_output_tokens": 0,
+                            "total_tokens": 1_000_000
+                        }
+                    }),
+                )
+                .await;
+                send_server_json(&mut ws, json!({ "event_type": "interaction.completed" })).await;
+            })
+        }),
+    )
+    .await;
+
+    let ledger = Arc::new(InMemorySpendLedger::new(SpendLimits::new()));
+    let run_cfg = RunConfig::builder()
+        .spend_ledger(ledger.clone())
+        .llm_spend_estimate(adk_core::LlmSpendEstimate::per_call(50_000))
+        .build();
+    let pricing = RealtimePricing {
+        input_text_micro_usd_per_million: 1_000_000,
+        ..RealtimePricing::default()
+    };
+    let model =
+        Arc::new(GeminiInteractionsModel::with_default_model(server.backend())) as BoxedModel;
+    let runner = RealtimeRunner::builder()
+        .model(model)
+        .tool_governance(run_cfg, ApprovalScope::new("voice", "u1", "c1"))
+        .realtime_pricing(pricing)
+        .build()
+        .unwrap();
+
+    runner.connect().await.unwrap();
+    let mut saw_response_done = false;
+    let mut saw_usage = false;
+    while let Some(ev) = tokio::time::timeout(Duration::from_secs(3), runner.next_event())
+        .await
+        .expect("timed out draining turn events")
+    {
+        match ev.expect("unexpected stream error") {
+            ServerEvent::ResponseDone { .. } => saw_response_done = true,
+            ServerEvent::Usage { .. } => saw_usage = true,
+            _ => {}
+        }
+    }
+    assert!(saw_response_done, "ResponseDone must still close the turn");
+    assert!(saw_usage, "Usage must still be emitted");
+
+    let key = SpendKey::org("voice").with_vendor("gemini");
+    // Exact actual cost ($1.00 = 1_000_000 micro-USD), NOT estimate + actual (1_050_000).
+    assert_eq!(ledger.spent(&key, SpendPeriod::Day).await.unwrap(), 1_000_000);
 }

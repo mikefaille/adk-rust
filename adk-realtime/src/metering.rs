@@ -513,6 +513,13 @@ impl ResponseMeter {
     /// [`RealtimeError::SpendRefused`] when a hold had to be opened here and the ledger
     /// refused it: the response already happened, so the caller ends the session.
     pub(crate) async fn end_response(&self, response: &Value) -> Result<Option<UsageMetadata>> {
+        if response.get("usageDeferred").and_then(Value::as_bool) == Some(true) {
+            // Live Interactions reports turn/session usage via standalone
+            // `ServerEvent::Usage` events; keep the open hold for `end_usage`
+            // (or `flush_and_abandon` on session close) instead of committing
+            // an estimate here and opening a second hold on the next `Usage`.
+            return Ok(None);
+        }
         let is_cumulative =
             response.get("usageMetadata").is_some() && self.provider.eq_ignore_ascii_case("gemini");
         self.settle_usage(RealtimeUsage::from_response(response), is_cumulative).await
@@ -632,10 +639,62 @@ impl ResponseMeter {
     }
 
     /// Releases a hold left open when the session ends without a done event.
+    ///
+    /// Executes `hold.settle()` on a spawned task so cancelling the caller mid-await
+    /// cannot drop `ModelSpendHold` between taking the slot and completing release.
     pub(crate) async fn abandon(&self) {
         if let Some(hold) = self.hold.lock().await.take() {
-            hold.settle().await;
+            let _ = tokio::spawn(async move {
+                hold.settle().await;
+            })
+            .await;
         }
+    }
+
+    /// Retries any retained unsettled incremental usage on session close, then
+    /// releases any remaining open hold without billing an unused estimate.
+    ///
+    /// Intentionally separate from [`Self::abandon`] so `sync_reconnected_epoch`
+    /// only releases orphaned holds without flushing mid-session retry buffers.
+    pub(crate) async fn flush_and_abandon(&self) {
+        let pending = self.cumulative_state.lock().await.pending_incremental.take();
+        if let Some(pending) = pending
+            && !pending.usage.is_zero()
+        {
+            let hold = match self.hold.lock().await.take() {
+                Some(hold) => Some(hold),
+                None => self.reserve().await.ok(),
+            };
+            if let Some(mut hold) = hold {
+                let cost_usd = pending
+                    .cost_micro_usd
+                    .map(|micro| micro as f64 / 1_000_000.0)
+                    .or_else(|| self.pricing.map(|pricing| pricing.cost_usd(&pending.usage)));
+                let metadata = pending.usage.to_usage_metadata(cost_usd);
+                let observed = LlmResponse {
+                    usage_metadata: Some(metadata),
+                    provider: Some(self.provider.clone()),
+                    ..LlmResponse::default()
+                };
+                hold.observe(&observed);
+                match tokio::spawn(async move { hold.try_settle().await }).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => {
+                        tracing::warn!(
+                            error = %error.diagnostics(),
+                            "final spend ledger flush failed during session close"
+                        );
+                    }
+                    Err(join_err) => {
+                        tracing::warn!(
+                            error = %join_err,
+                            "final spend ledger flush task panicked during session close"
+                        );
+                    }
+                }
+            }
+        }
+        self.abandon().await;
     }
 
     async fn reserve(&self) -> Result<ModelSpendHold> {
@@ -1098,5 +1157,36 @@ mod tests {
         let settled = meter.end_usage(&inc_b).await.unwrap().unwrap();
         assert_eq!(ledger.spent(&key, SpendPeriod::Day).await.unwrap(), 164_000);
         assert_eq!(settled.cost, Some(0.164));
+    }
+
+    #[tokio::test]
+    async fn flush_and_abandon_retries_pending_incremental_usage_on_close() {
+        let ledger = Arc::new(FlakyCommitLedger {
+            inner: InMemorySpendLedger::new(SpendLimits::new()),
+            fail_commit: std::sync::atomic::AtomicBool::new(true),
+        });
+        let config = RunConfig::builder().spend_ledger(ledger.clone()).build();
+        let pricing = RealtimePricing {
+            input_text_micro_usd_per_million: 1_000_000,
+            output_text_micro_usd_per_million: 1_000_000,
+            ..RealtimePricing::default()
+        };
+        let meter =
+            ResponseMeter::for_run(&config, "voice", "agent", "gemini-live-1", Some(pricing))
+                .unwrap();
+        let key = SpendKey::org("voice").with_vendor("gemini");
+
+        let mut inc = event_usage(400_000, 100_000, 500_000);
+        inc.cumulative = false;
+        assert!(meter.end_usage(&inc).await.unwrap().is_none());
+        assert_eq!(ledger.spent(&key, SpendPeriod::Day).await.unwrap(), 0);
+
+        ledger.fail_commit.store(false, std::sync::atomic::Ordering::SeqCst);
+        meter.flush_and_abandon().await;
+        assert_eq!(ledger.spent(&key, SpendPeriod::Day).await.unwrap(), 500_000);
+
+        // Calling flush_and_abandon again must not double-commit the flushed usage.
+        meter.flush_and_abandon().await;
+        assert_eq!(ledger.spent(&key, SpendPeriod::Day).await.unwrap(), 500_000);
     }
 }

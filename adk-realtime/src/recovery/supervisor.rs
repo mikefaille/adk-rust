@@ -132,6 +132,8 @@ impl SessionGeneration {
     pub async fn wait_graceful_end_pending(&self) {
         loop {
             let notified = self.graceful_end_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if !self.graceful_end_pending.load(Ordering::Acquire) {
                 return;
             }
@@ -965,7 +967,7 @@ impl RecoverySupervisor {
 
         let mut candidate_guard = CandidateCleanupGuard::new(new_session_arc.clone());
 
-        let (new_gen, old_session) = {
+        let (new_gen, old_session) = loop {
             let mut core_guard = self.core.write().await;
             let SupervisorCore { state, config, next_generation_id, reconnected_epoch, .. } =
                 &mut *core_guard;
@@ -980,6 +982,15 @@ impl RecoverySupervisor {
                         return Err(RealtimeError::provider(
                             "active generation changed during resumption",
                         ));
+                    }
+                    if active.is_graceful_end_pending() {
+                        let pending_active = Arc::clone(active);
+                        drop(core_guard);
+                        pending_active.wait_graceful_end_pending().await;
+                        continue;
+                    }
+                    if active.is_graceful_end() || active.session.is_gracefully_ended() {
+                        return Err(RealtimeError::SessionClosed);
                     }
                     if let Some(p) = planned.take() {
                         p.cancel_token.cancel();
@@ -1003,7 +1014,7 @@ impl RecoverySupervisor {
                     // config, even for one scheduling window.
                     config.config = queued_snapshot.config.clone();
                     config.revision = config.revision.wrapping_add(1);
-                    (gen_item, old)
+                    break (gen_item, old);
                 }
                 _ => return Err(RealtimeError::NotConnected),
             }
@@ -1665,9 +1676,7 @@ impl RecoverySupervisor {
         let mut old_session_to_close = None;
         let mut final_outcome_to_send = None;
         let mut published_next_gen = None;
-        let transition;
-
-        {
+        let transition = loop {
             let mut core_guard = core_lock.write().await;
             let SupervisorCore { state, config, .. } = &mut *core_guard;
 
@@ -1675,12 +1684,12 @@ impl RecoverySupervisor {
                 ManagedState::Terminal { .. } => {
                     let err = RealtimeError::SessionClosed;
                     final_outcome_to_send = Some(Err(err));
-                    transition = AttemptTransition::Terminal;
+                    break AttemptTransition::Terminal;
                 }
                 ManagedState::Uninitialized => {
                     let err = RealtimeError::NotConnected;
                     final_outcome_to_send = Some(Err(err));
-                    transition = AttemptTransition::Terminal;
+                    break AttemptTransition::Terminal;
                 }
                 ManagedState::Serving { active, planned } => {
                     if active.id != ctx.originating_gen_id {
@@ -1688,12 +1697,22 @@ impl RecoverySupervisor {
                             "originating generation changed during replacement",
                         );
                         final_outcome_to_send = Some(Err(err));
-                        transition = AttemptTransition::Terminal;
+                        break AttemptTransition::Terminal;
                     } else if let Some(p) = planned
                         && p.id == txn.id
                     {
-                        match result {
+                        match &result {
                             Ok(recovered) => {
+                                if active.is_graceful_end_pending() {
+                                    // Keep `candidate_guard` armed while awaiting completion
+                                    // of the in-flight graceful end, then re-lock and
+                                    // re-validate `state`, `active.id`, `txn.id`, and
+                                    // `config.revision`.
+                                    let pending_active = Arc::clone(active);
+                                    drop(core_guard);
+                                    pending_active.wait_graceful_end_pending().await;
+                                    continue;
+                                }
                                 if active.is_graceful_end() || active.session.is_gracefully_ended()
                                 {
                                     *planned = None;
@@ -1702,7 +1721,7 @@ impl RecoverySupervisor {
                                     }
                                     candidate_to_detach_for_retry = Some(recovered.session.clone());
                                     final_outcome_to_send = Some(Err(RealtimeError::SessionClosed));
-                                    transition = AttemptTransition::KeepServing;
+                                    break AttemptTransition::KeepServing;
                                 } else if let Some(expected_rev) = ctx.expected_revision
                                     && config.revision != expected_rev
                                 {
@@ -1720,7 +1739,7 @@ impl RecoverySupervisor {
                                         "candidate publication rejected: stale config revision",
                                     );
                                     final_outcome_to_send = Some(Err(err));
-                                    transition = AttemptTransition::KeepServing;
+                                    break AttemptTransition::KeepServing;
                                 } else {
                                     let session = recovered.session.clone();
                                     let continuity = recovered.continuity;
@@ -1738,29 +1757,29 @@ impl RecoverySupervisor {
                                         session,
                                         continuity,
                                     }));
-                                    transition = AttemptTransition::Published;
+                                    break AttemptTransition::Published;
                                 }
                             }
                             Err(err) => {
                                 *planned = None;
-                                final_outcome_to_send = Some(Err(err));
-                                transition = AttemptTransition::KeepServing;
+                                final_outcome_to_send = Some(Err(err.clone()));
+                                break AttemptTransition::KeepServing;
                             }
                         }
                     } else {
                         let err =
                             RealtimeError::config("planned transaction missing or superseded");
                         final_outcome_to_send = Some(Err(err));
-                        transition = AttemptTransition::Terminal;
+                        break AttemptTransition::Terminal;
                     }
                 }
                 ManagedState::Recovering { failed, txn: cur_txn } => {
                     if cur_txn.id != txn.id {
                         let err = RealtimeError::config("recovery transaction superseded");
                         final_outcome_to_send = Some(Err(err));
-                        transition = AttemptTransition::Terminal;
+                        break AttemptTransition::Terminal;
                     } else {
-                        match result {
+                        match &result {
                             Ok(recovered) => {
                                 if let Some(expected_rev) = ctx.expected_revision
                                     && config.revision != expected_rev
@@ -1779,14 +1798,14 @@ impl RecoverySupervisor {
                                             "recovery exhausted: stale config revision on final attempt",
                                         );
                                         final_outcome_to_send = Some(Err(err));
-                                        transition = AttemptTransition::Terminal;
+                                        break AttemptTransition::Terminal;
                                     } else {
                                         if let Some(ref mut cg) = candidate_guard {
                                             cg.mark_detach_first();
                                         }
                                         candidate_to_detach_for_retry =
                                             Some(recovered.session.clone());
-                                        transition = AttemptTransition::RetryRecovering;
+                                        break AttemptTransition::RetryRecovering;
                                     }
                                 } else {
                                     let session = recovered.session.clone();
@@ -1805,7 +1824,7 @@ impl RecoverySupervisor {
                                         session,
                                         continuity,
                                     }));
-                                    transition = AttemptTransition::Published;
+                                    break AttemptTransition::Published;
                                 }
                             }
                             Err(err) => {
@@ -1815,7 +1834,7 @@ impl RecoverySupervisor {
                                         let current_cause = txn.snapshot_phase().cause().clone();
                                         (
                                             impl_.classify(&current_cause),
-                                            impl_.classify_attempt_error(&err),
+                                            impl_.classify_attempt_error(err),
                                         )
                                     }
                                     None => {
@@ -1838,24 +1857,24 @@ impl RecoverySupervisor {
                                         cause_disposition = ?cause_disposition,
                                         error_disposition = ?error_disposition,
                                         exhausted = ctx.is_exhausted(),
-                                        error_category = error_category(&err),
-                                        server_code = error_server_code(&err),
+                                        error_category = error_category(err),
+                                        server_code = error_server_code(err),
                                         "managed recovery going terminal"
                                     );
                                     let last_gen = Arc::clone(failed);
                                     core_guard
                                         .terminate_exhausted(Some(last_gen), Some(err.clone()));
-                                    final_outcome_to_send = Some(Err(err));
-                                    transition = AttemptTransition::Terminal;
+                                    final_outcome_to_send = Some(Err(err.clone()));
+                                    break AttemptTransition::Terminal;
                                 } else {
-                                    transition = AttemptTransition::RetryRecovering;
+                                    break AttemptTransition::RetryRecovering;
                                 }
                             }
                         }
                     }
                 }
             }
-        }
+        };
 
         if let Some(candidate) = candidate_to_detach_for_retry {
             // Keep `candidate_guard` armed with `detach_first = true` while
@@ -4147,6 +4166,149 @@ mod tests {
         assert!(
             closed.load(Ordering::SeqCst),
             "timeout in suspend_detached must still invoke close()"
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_attempt_result_waits_for_graceful_end_pending_and_refuses_premature_cutover() {
+        struct SimpleSession {
+            id: &'static str,
+            closed: AtomicBool,
+            detached: AtomicBool,
+        }
+
+        #[async_trait]
+        impl RealtimeSession for SimpleSession {
+            fn session_id(&self) -> &str {
+                self.id
+            }
+            fn is_connected(&self) -> bool {
+                !self.closed.load(Ordering::Acquire)
+            }
+            async fn send_audio(&self, _audio: &AudioChunk) -> Result<()> {
+                Ok(())
+            }
+            async fn send_audio_base64(&self, _audio_base64: &str) -> Result<()> {
+                Ok(())
+            }
+            async fn send_text(&self, _text: &str) -> Result<()> {
+                Ok(())
+            }
+            async fn send_tool_response(&self, _response: ToolResponse) -> Result<()> {
+                Ok(())
+            }
+            async fn commit_audio(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn clear_audio(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn create_response(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn interrupt(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn send_event(&self, _event: ClientEvent) -> Result<()> {
+                Ok(())
+            }
+            async fn next_event(&self) -> Option<Result<ServerEvent>> {
+                None
+            }
+            fn events(
+                &self,
+            ) -> std::pin::Pin<Box<dyn futures::Stream<Item = Result<ServerEvent>> + Send + '_>>
+            {
+                Box::pin(futures::stream::empty())
+            }
+            async fn suspend_detached(&self) -> Result<bool> {
+                self.detached.store(true, Ordering::SeqCst);
+                Ok(true)
+            }
+            async fn close(&self) -> Result<()> {
+                self.closed.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            async fn mutate_context(
+                &self,
+                config: crate::config::RealtimeConfig,
+            ) -> Result<crate::session::ContextMutationOutcome> {
+                Ok(crate::session::ContextMutationOutcome::RequiresResumption(Box::new(config)))
+            }
+        }
+
+        let active_session = Arc::new(SimpleSession {
+            id: "gen-n",
+            closed: AtomicBool::new(false),
+            detached: AtomicBool::new(false),
+        });
+        let candidate_session = Arc::new(SimpleSession {
+            id: "gen-n-plus-1",
+            closed: AtomicBool::new(false),
+            detached: AtomicBool::new(false),
+        });
+        let active_gen = Arc::new(SessionGeneration::new(1, active_session.clone()));
+        assert!(active_gen.begin_graceful_end_pending());
+        let txn = Arc::new(ReplacementTxn::new(
+            10,
+            1,
+            ReplacementPhase::Planned {
+                cause: RecoveryCause::PlannedRotation { time_left: None },
+                deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+            },
+        ));
+        let core_lock = Arc::new(tokio::sync::RwLock::new(SupervisorCore {
+            state: ManagedState::Serving {
+                active: Arc::clone(&active_gen),
+                planned: Some(Arc::clone(&txn)),
+            },
+            config: ConfigSnapshot::default(),
+            next_generation_id: 2,
+            next_txn_id: 11,
+            reconnected_epoch: Arc::new(AtomicU64::new(0)),
+        }));
+        let (generation_tx, generation_rx) = tokio::sync::watch::channel(1u64);
+
+        let core_task = Arc::clone(&core_lock);
+        let txn_task = Arc::clone(&txn);
+        let cand_dyn: Arc<dyn RealtimeSession> = candidate_session.clone();
+        let publish_task = tokio::spawn(async move {
+            let ctx = AttemptContext {
+                originating_gen_id: 1,
+                kind: AttemptKind::Planned,
+                attempt_idx: 1,
+                max_attempts: 1,
+                expected_revision: Some(0),
+                recovery_impl: None,
+            };
+            RecoverySupervisor::apply_attempt_result(
+                &core_task,
+                &generation_tx,
+                &txn_task,
+                ctx,
+                Ok(RecoveredSession::new(cand_dyn, RecoveryContinuity::Resumed)),
+            )
+            .await
+        });
+
+        // Give the task a chance to park on `wait_graceful_end_pending()`.
+        tokio::task::yield_now().await;
+        assert!(
+            !publish_task.is_finished(),
+            "must wait for graceful_end_pending before publishing"
+        );
+
+        active_gen.commit_graceful_end();
+        let transition = tokio::time::timeout(Duration::from_secs(2), publish_task)
+            .await
+            .expect("apply_attempt_result must wake when graceful_end commits")
+            .unwrap();
+        assert!(matches!(transition, AttemptTransition::KeepServing));
+        assert_eq!(*generation_rx.borrow(), 1, "must not publish generation N+1");
+        assert!(!active_session.closed.load(Ordering::SeqCst), "must not close generation N");
+        assert!(
+            candidate_session.detached.load(Ordering::SeqCst),
+            "rejected candidate must be retired cleanly"
         );
     }
 }

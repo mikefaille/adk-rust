@@ -710,6 +710,7 @@ impl RealtimeRunner {
             Ok(res) => Ok(res),
             Err(err) => {
                 let err_arc = Arc::new(err);
+                gen_item.wait_graceful_end_pending().await;
                 if !(gen_item.is_graceful_end() || gen_item.session.is_gracefully_ended()) {
                     let report = FailureReport {
                         generation: gen_item.id,
@@ -1372,7 +1373,7 @@ impl RealtimeRunner {
                         if self.supervisor.finalize_graceful_end(current_gen_id).await
                             && let Some(meter) = &self.meter
                         {
-                            meter.abandon().await;
+                            meter.flush_and_abandon().await;
                         }
                         return None;
                     }
@@ -1555,7 +1556,7 @@ impl RealtimeRunner {
                                 if self.supervisor.finalize_graceful_end(current_gen_id).await
                                     && let Some(meter) = &self.meter
                                 {
-                                    meter.abandon().await;
+                                    meter.flush_and_abandon().await;
                                 }
                                 self.event_handler.on_disconnect().await?;
                                 break;
@@ -2342,7 +2343,7 @@ impl RealtimeRunner {
     /// Close the session.
     pub async fn close(&self) -> Result<()> {
         if let Some(meter) = &self.meter {
-            meter.abandon().await;
+            meter.flush_and_abandon().await;
         }
         self.supervisor.close().await
     }
@@ -5039,5 +5040,108 @@ mod runner_tests {
         let total = run_continuity_usage_case(crate::recovery::RecoveryContinuity::Resumed).await;
         // Resumed session cumulative total 200_000 minus prior baseline 150_000 = 50_000 delta (200_000 total).
         assert_eq!(total, 200_000);
+    }
+
+    #[tokio::test]
+    async fn invoke_write_waits_for_graceful_end_pending_without_false_exhaustion() {
+        struct ClosingSession {
+            entered_send: tokio::sync::Notify,
+            allow_fail: tokio::sync::Notify,
+            graceful: AtomicBool,
+        }
+
+        #[async_trait]
+        impl RealtimeSession for ClosingSession {
+            fn session_id(&self) -> &str {
+                "closing-pending"
+            }
+            fn is_connected(&self) -> bool {
+                !self.graceful.load(Ordering::Acquire)
+            }
+            fn is_gracefully_ended(&self) -> bool {
+                self.graceful.load(Ordering::Acquire)
+            }
+            async fn send_audio(&self, _audio: &AudioChunk) -> Result<()> {
+                Ok(())
+            }
+            async fn send_audio_base64(&self, _audio_base64: &str) -> Result<()> {
+                Ok(())
+            }
+            async fn send_text(&self, _text: &str) -> Result<()> {
+                self.entered_send.notify_one();
+                self.allow_fail.notified().await;
+                Err(RealtimeError::SessionClosed)
+            }
+            async fn send_tool_response(&self, _response: ToolResponse) -> Result<()> {
+                Ok(())
+            }
+            async fn commit_audio(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn clear_audio(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn create_response(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn interrupt(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn send_event(&self, _event: ClientEvent) -> Result<()> {
+                Ok(())
+            }
+            async fn next_event(&self) -> Option<Result<ServerEvent>> {
+                None
+            }
+            fn events(
+                &self,
+            ) -> Pin<Box<dyn futures::Stream<Item = Result<ServerEvent>> + Send + '_>> {
+                Box::pin(futures::stream::empty())
+            }
+            async fn close(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn mutate_context(
+                &self,
+                config: RealtimeConfig,
+            ) -> Result<ContextMutationOutcome> {
+                Ok(ContextMutationOutcome::RequiresResumption(Box::new(config)))
+            }
+        }
+
+        let session = Arc::new(ClosingSession {
+            entered_send: tokio::sync::Notify::new(),
+            allow_fail: tokio::sync::Notify::new(),
+            graceful: AtomicBool::new(false),
+        });
+        let runner =
+            Arc::new(RealtimeRunner::builder().model(Arc::new(MockModel)).build().unwrap());
+        let gen_id = runner.set_initial_session(session.clone()).await.unwrap();
+        let gen_item = runner.supervisor.admit_write().await.unwrap();
+        assert_eq!(gen_item.id, gen_id);
+
+        let writer_runner = Arc::clone(&runner);
+        let write_task = tokio::spawn(async move { writer_runner.send_text("late").await });
+        tokio::time::timeout(Duration::from_secs(2), session.entered_send.notified())
+            .await
+            .expect("write must enter session.send_text before graceful end begins");
+
+        // Graceful end enters pending, then the admitted write fails with SessionClosed.
+        assert!(gen_item.begin_graceful_end_pending());
+        session.allow_fail.notify_one();
+        tokio::task::yield_now().await;
+
+        // Commit graceful end; invoke_write must wake and NOT report WriteFailed/Exhausted.
+        session.graceful.store(true, Ordering::Release);
+        gen_item.commit_graceful_end();
+        let write_res = tokio::time::timeout(Duration::from_secs(2), write_task)
+            .await
+            .expect("invoke_write must finish once graceful end commits")
+            .unwrap();
+        assert!(write_res.is_err());
+        assert!(
+            runner.next_event().await.is_none(),
+            "runner must close cleanly instead of reporting TerminalReason::Exhausted"
+        );
     }
 }

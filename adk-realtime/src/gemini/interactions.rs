@@ -1095,39 +1095,52 @@ impl GeminiInteractionsSession {
     }
 
     async fn shutdown_writer(&self) {
-        self.lifecycle.mark_transport_closed();
-        let enqueued_close =
-            self.outbound_tx.try_send(OutboundCommand::unacked(Message::Close(None))).is_ok();
+        // Spawn cleanup onto an owned task so dropping the caller mid-await
+        // (e.g. cancelling `complete_silently()` or `suspend_detached()` after
+        // `LifecycleSendGuard::disarm()`) still cancels readers, stops the
+        // writer task, and drops both `BiLock` socket halves deterministically.
+        let lifecycle = Arc::clone(&self.lifecycle);
+        let outbound_tx = self.outbound_tx.clone();
+        let reader_cancel = self.reader_cancel.clone();
+        let writer_task = Arc::clone(&self.writer_task);
+        let cancel_token = Arc::clone(&self.cancel_token);
+        let receiver = Arc::clone(&self.receiver);
+        let handle = tokio::spawn(async move {
+            lifecycle.mark_transport_closed();
+            let enqueued_close =
+                outbound_tx.try_send(OutboundCommand::unacked(Message::Close(None))).is_ok();
 
-        // Wake any blocked `receive_raw()` reader before locking `self.receiver`
-        // below so shutting down can never stall behind a reader holding the lock.
-        self.reader_cancel.cancel();
+            // Wake any blocked `receive_raw()` reader before locking `receiver`
+            // below so shutting down can never stall behind a reader holding the lock.
+            reader_cancel.cancel();
 
-        // Let the writer task flush any queued control frame (`interaction.disconnect` /
-        // `interaction.cancel`) followed by `Message::Close` before cancelling its select!.
-        let mut writer_task = self.writer_task.lock().await;
-        if let Some(mut handle) = writer_task.take() {
-            if !(enqueued_close
-                && tokio::time::timeout(WRITER_JOIN_TIMEOUT, &mut handle).await.is_ok())
-            {
-                self.cancel_token.lock().await.cancel();
-                if tokio::time::timeout(WRITER_ENQUEUE_TIMEOUT, &mut handle).await.is_err() {
-                    tracing::warn!(
-                        "Gemini Live Interactions writer task stalled during shutdown; aborting"
-                    );
-                    handle.abort();
-                    let _ = handle.await;
+            // Let the writer task flush any queued control frame (`interaction.disconnect` /
+            // `interaction.cancel`) followed by `Message::Close` before cancelling its select!.
+            let mut writer_guard = writer_task.lock().await;
+            if let Some(mut handle) = writer_guard.take() {
+                if !(enqueued_close
+                    && tokio::time::timeout(WRITER_JOIN_TIMEOUT, &mut handle).await.is_ok())
+                {
+                    cancel_token.lock().await.cancel();
+                    if tokio::time::timeout(WRITER_ENQUEUE_TIMEOUT, &mut handle).await.is_err() {
+                        tracing::warn!(
+                            "Gemini Live Interactions writer task stalled during shutdown; aborting"
+                        );
+                        handle.abort();
+                        let _ = handle.await;
+                    }
                 }
+            } else {
+                cancel_token.lock().await.cancel();
             }
-        } else {
-            self.cancel_token.lock().await.cancel();
-        }
-        drop(writer_task);
+            drop(writer_guard);
 
-        // Drop the `SplitStream` half deterministically once the writer task has
-        // stopped so both `BiLock` halves release the underlying TLS/TCP socket
-        // even if `ManagedState::Terminal` retains this session struct.
-        *self.receiver.lock().await = None;
+            // Drop the `SplitStream` half deterministically once the writer task has
+            // stopped so both `BiLock` halves release the underlying TLS/TCP socket
+            // even if `ManagedState::Terminal` retains this session struct.
+            *receiver.lock().await = None;
+        });
+        let _ = handle.await;
     }
 
     /// Detach the current transport cleanly before handing the same
@@ -1657,7 +1670,7 @@ impl GeminiInteractionsSession {
                             });
                             events.push(ServerEvent::ResponseDone {
                                 event_id: uuid::Uuid::new_v4().to_string(),
-                                response: json!({}),
+                                response: json!({ "usageDeferred": true }),
                             });
                         }
                         events.push(ServerEvent::InteractionStatus {
