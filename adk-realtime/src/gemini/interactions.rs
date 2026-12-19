@@ -46,7 +46,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -105,32 +105,344 @@ const COMPLETE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITER_ENQUEUE_TIMEOUT: Duration = Duration::from_millis(500);
 const WRITER_JOIN_TIMEOUT: Duration = Duration::from_secs(1);
 
-#[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LifecyclePhase {
-    Active = 0,
-    CompletingPending = 1,
-    Completed = 2,
-    DetachingPending = 3,
-    Detached = 4,
-    /// Transport detached transiently during single-client recovery handoff:
-    /// `close()` skips `interaction.cancel` (protecting the shared `interaction.id`),
-    /// while `RealtimeRecovery::classify()` remains eligible for retries if the
-    /// replacement `attach` attempt fails transiently.
-    Handoff = 5,
-    Cancelled = 6,
+enum PendingEnd {
+    Complete,
+    Detach,
 }
 
-impl LifecyclePhase {
-    fn from_u8(raw: u8) -> Self {
-        match raw {
-            0 => Self::Active,
-            1 => Self::CompletingPending,
-            2 => Self::Completed,
-            3 => Self::DetachingPending,
-            4 => Self::Detached,
-            5 => Self::Handoff,
-            _ => Self::Cancelled,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EndingPhase {
+    /// Won `Active -> Ending`, not yet in writer queue (cancel rolls back to `Active`).
+    Claimed(PendingEnd),
+    /// Enqueued to writer, awaiting sink flush ack (cancel aborts transport).
+    Flushing(PendingEnd),
+    /// `interaction.complete`/`cancel` flushed; draining trailing frames for final `Usage`.
+    DrainingComplete,
+}
+
+#[derive(Debug, Clone)]
+enum EndOutcome {
+    /// Clean completion (`interaction.completed` / `complete_silently` flushed + drained).
+    Completed,
+    /// Clean warm detach (`suspend_detached` flushed `interaction.disconnect`).
+    Detached,
+    /// Server-initiated clean cancellation (`interaction.cancelled` while `Active`).
+    ServerCancelled,
+    /// Server reported interaction expiry (always fatal; surfaces `InteractionExpired`).
+    Expired,
+    /// Aborted by `close()`, post-enqueue cancellation, or wire/transport error.
+    Aborted(Option<RealtimeError>),
+}
+
+#[derive(Debug, Clone)]
+enum SessionLifecycle {
+    Active,
+    Ending(EndingPhase),
+    /// Break-before-make single-client recovery handoff: writes rejected,
+    /// `close()` skips `interaction.cancel`, recovery retries stay eligible.
+    Handoff,
+    /// Monotonic absorbing terminal state — once entered, never transitions out.
+    Ended(EndOutcome),
+}
+
+enum LifecycleEvent {
+    BeginEnd(PendingEnd),
+    WriterEnqueued,
+    WriterFlushed,
+    WriterFailed,
+    GuardDropped,
+    BeginHandoff,
+    CloseRequested,
+    ServerCompleted,
+    ServerCancelled,
+    ServerExpired,
+    DrainError(RealtimeError),
+    DrainTimedOut,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LifecycleEffect {
+    None,
+    /// Caller won the `Active -> Ending` transition and owns sending the wire frame.
+    Proceed,
+    /// Idempotent hit on an already-committed matching end (`Completed` / `Detached`).
+    AlreadyDone,
+    /// Transition refused (another lifecycle op already owns the session).
+    Rejected,
+    /// `close()` / `detach_for_handoff()` should send a best-effort control frame.
+    SendBestEffort(&'static str),
+    /// Post-enqueue cancel or aborted pending op: mark transport closed & wake readers.
+    AbortTransport,
+}
+
+/// Pure total Mealy transition function governing [`GeminiInteractionsSession`] lifecycle.
+fn step(state: SessionLifecycle, event: LifecycleEvent) -> (SessionLifecycle, LifecycleEffect) {
+    use EndOutcome::*;
+    use EndingPhase::*;
+    use LifecycleEffect::*;
+    use LifecycleEvent::*;
+    use PendingEnd::*;
+    use SessionLifecycle::*;
+
+    match state {
+        Active => match event {
+            BeginEnd(kind) => (Ending(Claimed(kind)), Proceed),
+            BeginHandoff => (Handoff, SendBestEffort("interaction.disconnect")),
+            CloseRequested => (Ended(Aborted(Option::None)), SendBestEffort("interaction.cancel")),
+            ServerCompleted => (Ended(Completed), None),
+            LifecycleEvent::ServerCancelled => (Ended(EndOutcome::ServerCancelled), None),
+            ServerExpired => (Ended(Expired), None),
+            WriterEnqueued | WriterFlushed | WriterFailed | GuardDropped | DrainError(_)
+            | DrainTimedOut => (Active, None),
+        },
+
+        Ending(ending) => match (ending, event) {
+            (_, BeginEnd(_)) => (Ending(ending), Rejected),
+            (_, BeginHandoff) => (Ending(ending), None),
+            (_, CloseRequested) => {
+                (Ended(Aborted(Some(RealtimeError::SessionClosed))), AbortTransport)
+            }
+            (_, ServerExpired) => (Ended(Expired), AbortTransport),
+            (_, WriterFailed) => (Ended(Aborted(Option::None)), AbortTransport),
+            (_, DrainError(err)) => (Ended(Aborted(Some(err))), AbortTransport),
+
+            (Claimed(kind), WriterEnqueued) => (Ending(Flushing(kind)), None),
+            (Claimed(_), GuardDropped) => (Active, None),
+
+            // Detach finishes the instant the writer flushes `interaction.disconnect`;
+            // Complete advances into bounded usage drain.
+            (Flushing(Detach), WriterFlushed) => (Ended(Detached), None),
+            (Flushing(Complete), WriterFlushed) => (Ending(DrainingComplete), None),
+            (Flushing(_) | DrainingComplete, GuardDropped) => {
+                (Ended(Aborted(Option::None)), AbortTransport)
+            }
+
+            (Claimed(Complete) | Flushing(Complete) | DrainingComplete, ServerCompleted)
+            | (
+                Claimed(Complete) | Flushing(Complete) | DrainingComplete,
+                LifecycleEvent::ServerCancelled,
+            ) => (Ended(Completed), None),
+            (Claimed(Detach) | Flushing(Detach), ServerCompleted) => (Ended(Completed), None),
+            (Claimed(Detach) | Flushing(Detach), LifecycleEvent::ServerCancelled) => {
+                (Ended(Aborted(Option::None)), None)
+            }
+
+            (DrainingComplete, DrainTimedOut) => (Ended(Completed), None),
+            (Claimed(_) | Flushing(_), DrainTimedOut)
+            | (Flushing(_) | DrainingComplete, WriterEnqueued)
+            | (Claimed(_) | DrainingComplete, WriterFlushed) => (Ending(ending), None),
+        },
+
+        Handoff => match event {
+            BeginEnd(_) => (Handoff, Rejected),
+            ServerExpired => (Ended(Expired), None),
+            WriterEnqueued
+            | WriterFlushed
+            | WriterFailed
+            | GuardDropped
+            | BeginHandoff
+            | CloseRequested
+            | ServerCompleted
+            | LifecycleEvent::ServerCancelled
+            | DrainError(_)
+            | DrainTimedOut => (Handoff, None),
+        },
+
+        Ended(outcome) => {
+            let effect = match (&outcome, event) {
+                (Completed, BeginEnd(Complete)) | (Detached, BeginEnd(Detach)) => AlreadyDone,
+                (_, BeginEnd(_)) => Rejected,
+                (
+                    _,
+                    WriterEnqueued
+                    | WriterFlushed
+                    | WriterFailed
+                    | GuardDropped
+                    | BeginHandoff
+                    | CloseRequested
+                    | ServerCompleted
+                    | LifecycleEvent::ServerCancelled
+                    | ServerExpired
+                    | DrainError(_)
+                    | DrainTimedOut,
+                ) => None,
+            };
+            (Ended(outcome), effect)
+        }
+    }
+}
+
+struct LifecycleState {
+    phase: SessionLifecycle,
+    transport_open: bool,
+    event_queue: VecDeque<ServerEvent>,
+}
+
+enum PollLifecycle {
+    Event(ServerEvent),
+    Error(RealtimeError),
+    Closed,
+    ReadTransport,
+}
+
+struct LifecycleCell {
+    state: ParkingMutex<LifecycleState>,
+    changed: tokio::sync::Notify,
+}
+
+impl LifecycleCell {
+    fn new() -> Self {
+        Self {
+            state: ParkingMutex::new(LifecycleState {
+                phase: SessionLifecycle::Active,
+                transport_open: true,
+                event_queue: VecDeque::new(),
+            }),
+            changed: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn apply(&self, event: LifecycleEvent) -> LifecycleEffect {
+        self.apply_with_events(event, std::iter::empty())
+    }
+
+    fn apply_with_events(
+        &self,
+        event: LifecycleEvent,
+        events: impl IntoIterator<Item = ServerEvent>,
+    ) -> LifecycleEffect {
+        let mut s = self.state.lock();
+        let was_open = s.transport_open;
+        s.event_queue.extend(events);
+        let prev = std::mem::replace(&mut s.phase, SessionLifecycle::Active);
+        let (next, mut effect) = step(prev, event);
+        if matches!(next, SessionLifecycle::Handoff | SessionLifecycle::Ended(_)) {
+            s.transport_open = false;
+        }
+        if matches!(effect, LifecycleEffect::SendBestEffort(_)) && !was_open {
+            effect = LifecycleEffect::None;
+        }
+        s.phase = next;
+        drop(s);
+        self.changed.notify_waiters();
+        effect
+    }
+
+    fn push_event(&self, event: ServerEvent) {
+        self.state.lock().event_queue.push_back(event);
+    }
+
+    fn push_events(&self, events: impl IntoIterator<Item = ServerEvent>) {
+        self.state.lock().event_queue.extend(events);
+    }
+
+    fn pop_event(&self) -> Option<ServerEvent> {
+        self.state.lock().event_queue.pop_front()
+    }
+
+    fn mark_transport_closed(&self) {
+        self.state.lock().transport_open = false;
+        self.changed.notify_waiters();
+    }
+
+    fn is_transport_open(&self) -> bool {
+        self.state.lock().transport_open
+    }
+
+    fn is_connected(&self) -> bool {
+        let s = self.state.lock();
+        s.transport_open
+            && !matches!(s.phase, SessionLifecycle::Handoff | SessionLifecycle::Ended(_))
+    }
+
+    fn is_gracefully_ended(&self) -> bool {
+        matches!(
+            self.state.lock().phase,
+            SessionLifecycle::Ended(
+                EndOutcome::Completed | EndOutcome::Detached | EndOutcome::ServerCancelled
+            )
+        )
+    }
+
+    fn is_recovery_eligible(&self) -> bool {
+        matches!(self.state.lock().phase, SessionLifecycle::Active | SessionLifecycle::Handoff)
+    }
+
+    fn is_expired(&self) -> bool {
+        matches!(self.state.lock().phase, SessionLifecycle::Ended(EndOutcome::Expired))
+    }
+
+    fn is_suppressing_output(&self) -> bool {
+        matches!(
+            self.state.lock().phase,
+            SessionLifecycle::Ending(
+                EndingPhase::Claimed(PendingEnd::Complete)
+                    | EndingPhase::Flushing(PendingEnd::Complete)
+                    | EndingPhase::DrainingComplete
+            ) | SessionLifecycle::Ended(EndOutcome::Completed)
+        )
+    }
+
+    fn is_drain_done(&self) -> bool {
+        let s = self.state.lock();
+        !s.transport_open || matches!(s.phase, SessionLifecycle::Ended(_))
+    }
+
+    fn ensure_writable(&self) -> Result<()> {
+        let s = self.state.lock();
+        if !matches!(s.phase, SessionLifecycle::Active) {
+            return Err(RealtimeError::SessionClosed);
+        }
+        if !s.transport_open {
+            return Err(RealtimeError::NotConnected);
+        }
+        Ok(())
+    }
+
+    fn poll_lifecycle(&self) -> PollLifecycle {
+        let mut s = self.state.lock();
+        if let Some(ev) = s.event_queue.pop_front() {
+            return PollLifecycle::Event(ev);
+        }
+        match s.phase {
+            SessionLifecycle::Ended(EndOutcome::Expired) => {
+                s.transport_open = false;
+                PollLifecycle::Error(RealtimeError::InteractionExpired)
+            }
+            SessionLifecycle::Ended(_) | SessionLifecycle::Handoff => {
+                s.transport_open = false;
+                PollLifecycle::Closed
+            }
+            SessionLifecycle::Active | SessionLifecycle::Ending { .. } => {
+                if s.transport_open {
+                    PollLifecycle::ReadTransport
+                } else {
+                    PollLifecycle::Closed
+                }
+            }
+        }
+    }
+
+    fn complete_outcome(&self) -> Result<bool> {
+        let s = self.state.lock();
+        match &s.phase {
+            SessionLifecycle::Ended(EndOutcome::Completed) => Ok(true),
+            SessionLifecycle::Ended(EndOutcome::Expired) => Err(RealtimeError::InteractionExpired),
+            SessionLifecycle::Ended(EndOutcome::Aborted(Some(err))) => Err(err.clone()),
+            SessionLifecycle::Ended(EndOutcome::Aborted(None)) => Err(RealtimeError::SessionClosed),
+            _ => Ok(false),
+        }
+    }
+
+    fn detach_outcome(&self) -> Result<bool> {
+        let s = self.state.lock();
+        match &s.phase {
+            SessionLifecycle::Ended(EndOutcome::Detached) => Ok(true),
+            SessionLifecycle::Ended(EndOutcome::Expired) => Err(RealtimeError::InteractionExpired),
+            SessionLifecycle::Ended(EndOutcome::Aborted(Some(err))) => Err(err.clone()),
+            SessionLifecycle::Ended(EndOutcome::Aborted(None)) => Err(RealtimeError::SessionClosed),
+            _ => Ok(false),
         }
     }
 }
@@ -148,35 +460,28 @@ impl OutboundCommand {
 
 /// Cancel-safe guard for `complete_silently()` and `suspend_detached()`.
 ///
-/// If dropped before disarming:
-/// - before enqueue (`enqueued == false`): rolls `pending -> Active` so a
-///   cancelled call before anything reached the writer stays reusable;
-/// - after enqueue (`enqueued == true`): transitions `pending -> Cancelled`,
-///   marks the transport disconnected, and wakes blocked readers so no
-///   uncertain command is replayed or falsely reported as gracefully ended.
+/// Delegates cancellation policy directly to [`step`] via
+/// [`LifecycleEvent::GuardDropped`]:
+/// - before enqueue (`enqueued == false`): rolls `Ending -> Active`;
+/// - after enqueue (`enqueued == true`): transitions `Ending -> Ended(Aborted(None))`,
+///   closes transport, and wakes blocked readers.
 struct LifecycleSendGuard {
-    phase: Arc<AtomicU8>,
-    connected: Arc<AtomicBool>,
+    lifecycle: Arc<LifecycleCell>,
     reader_cancel: CancellationToken,
-    pending: LifecyclePhase,
-    enqueued: bool,
     armed: bool,
 }
 
 impl LifecycleSendGuard {
-    fn new(session: &GeminiInteractionsSession, pending: LifecyclePhase) -> Self {
+    fn new(session: &GeminiInteractionsSession) -> Self {
         Self {
-            phase: Arc::clone(&session.close_disposition),
-            connected: Arc::clone(&session.connected),
+            lifecycle: Arc::clone(&session.lifecycle),
             reader_cancel: session.reader_cancel.clone(),
-            pending,
-            enqueued: false,
             armed: true,
         }
     }
 
-    fn mark_enqueued(&mut self) {
-        self.enqueued = true;
+    fn mark_enqueued(&self) {
+        let _ = self.lifecycle.apply(LifecycleEvent::WriterEnqueued);
     }
 
     fn disarm(&mut self) {
@@ -186,27 +491,9 @@ impl LifecycleSendGuard {
 
 impl Drop for LifecycleSendGuard {
     fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        if !self.enqueued {
-            let _ = self.phase.compare_exchange(
-                self.pending as u8,
-                LifecyclePhase::Active as u8,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
-        } else if self
-            .phase
-            .compare_exchange(
-                self.pending as u8,
-                LifecyclePhase::Cancelled as u8,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
+        if self.armed
+            && self.lifecycle.apply(LifecycleEvent::GuardDropped) == LifecycleEffect::AbortTransport
         {
-            self.connected.store(false, Ordering::SeqCst);
             self.reader_cancel.cancel();
         }
     }
@@ -468,19 +755,13 @@ impl StreamState {
 /// Active Gemini Live Interactions session over WebSocket.
 pub struct GeminiInteractionsSession {
     interaction_id: String,
-    connected: Arc<AtomicBool>,
     connected_ack_seen: Arc<AtomicBool>,
-    expired: Arc<AtomicBool>,
-    close_disposition: Arc<AtomicU8>,
-    server_ended_cleanly: Arc<AtomicBool>,
+    lifecycle: Arc<LifecycleCell>,
     cancel_token: Arc<Mutex<CancellationToken>>,
     reader_cancel: CancellationToken,
     outbound_tx: mpsc::Sender<OutboundCommand>,
     writer_task: Arc<Mutex<Option<JoinHandle<()>>>>,
     receiver: Arc<Mutex<Option<WsSource>>>,
-    event_queue: Arc<ParkingMutex<VecDeque<ServerEvent>>>,
-    drain_error: Arc<ParkingMutex<Option<RealtimeError>>>,
-    terminal_clean: Arc<AtomicBool>,
     last_disconnect: Arc<ParkingMutex<Option<DisconnectReason>>>,
     stream_state: Arc<ParkingMutex<StreamState>>,
     call_names: Arc<ParkingMutex<CallNamesMap>>,
@@ -493,8 +774,6 @@ pub struct GeminiInteractionsSession {
     active_config: Arc<ParkingMutex<RealtimeConfig>>,
     replacement_deadline_tx: watch::Sender<Option<Instant>>,
     replacement_deadline_rx: watch::Receiver<Option<Instant>>,
-    drain_done_tx: watch::Sender<bool>,
-    drain_done_rx: watch::Receiver<bool>,
     complete_drain_timeout: Duration,
 }
 
@@ -681,33 +960,26 @@ impl GeminiInteractionsSession {
             }
         };
 
-        let connected = Arc::new(AtomicBool::new(true));
+        let lifecycle = Arc::new(LifecycleCell::new());
         let cancel_token = CancellationToken::new();
         let (outbound_tx, outbound_rx) = mpsc::channel(WRITER_CHANNEL_CAPACITY);
         let writer_task =
-            spawn_writer_task(sink, outbound_rx, cancel_token.clone(), Arc::clone(&connected));
+            spawn_writer_task(sink, outbound_rx, cancel_token.clone(), Arc::clone(&lifecycle));
 
         let vad_manual =
             config.turn_detection.as_ref().is_some_and(|vad| vad.mode == VadMode::None);
         let thinking_active = is_thinking_active(&config);
         let (replacement_deadline_tx, replacement_deadline_rx) = watch::channel(None);
-        let (drain_done_tx, drain_done_rx) = watch::channel(false);
 
         let session = Self {
             interaction_id: interaction_id.clone(),
-            connected,
             connected_ack_seen: Arc::new(AtomicBool::new(true)),
-            expired: Arc::new(AtomicBool::new(false)),
-            close_disposition: Arc::new(AtomicU8::new(LifecyclePhase::Active as u8)),
-            server_ended_cleanly: Arc::new(AtomicBool::new(false)),
+            lifecycle,
             cancel_token: Arc::new(Mutex::new(cancel_token)),
             reader_cancel: CancellationToken::new(),
             outbound_tx,
             writer_task: Arc::new(Mutex::new(Some(writer_task))),
             receiver: Arc::new(Mutex::new(Some(source))),
-            event_queue: Arc::new(ParkingMutex::new(VecDeque::new())),
-            drain_error: Arc::new(ParkingMutex::new(None)),
-            terminal_clean: Arc::new(AtomicBool::new(false)),
             last_disconnect: Arc::new(ParkingMutex::new(None)),
             stream_state: Arc::new(ParkingMutex::new(StreamState::default())),
             call_names: Arc::new(ParkingMutex::new(CallNamesMap::default())),
@@ -720,8 +992,6 @@ impl GeminiInteractionsSession {
             active_config: Arc::new(ParkingMutex::new(config)),
             replacement_deadline_tx,
             replacement_deadline_rx,
-            drain_done_tx,
-            drain_done_rx,
             complete_drain_timeout: COMPLETE_DRAIN_TIMEOUT,
         };
 
@@ -730,17 +1000,14 @@ impl GeminiInteractionsSession {
             if let Some(obj) = session_payload.as_object_mut() {
                 obj.entry("id".to_string()).or_insert_with(|| Value::String(interaction_id));
             }
-            session.event_queue.lock().push_back(ServerEvent::SessionCreated {
+            session.lifecycle.push_event(ServerEvent::SessionCreated {
                 event_id: uuid::Uuid::new_v4().to_string(),
                 session: session_payload,
             });
         }
         for early in pre_queue {
             if let Ok(events) = session.translate_value(early) {
-                let mut queue = session.event_queue.lock();
-                for event in events {
-                    queue.push_back(event);
-                }
+                session.lifecycle.push_events(events);
             }
         }
 
@@ -768,28 +1035,8 @@ impl GeminiInteractionsSession {
             && !state.has_open_user_transcript()
     }
 
-    fn lifecycle_phase(&self) -> LifecyclePhase {
-        LifecyclePhase::from_u8(self.close_disposition.load(Ordering::Acquire))
-    }
-
-    fn cas_lifecycle_phase(
-        &self,
-        from: LifecyclePhase,
-        to: LifecyclePhase,
-    ) -> std::result::Result<(), LifecyclePhase> {
-        self.close_disposition
-            .compare_exchange(from as u8, to as u8, Ordering::AcqRel, Ordering::Acquire)
-            .map(|_| ())
-            .map_err(LifecyclePhase::from_u8)
-    }
-
     async fn send_json(&self, payload: &Value) -> Result<()> {
-        if self.lifecycle_phase() != LifecyclePhase::Active {
-            return Err(RealtimeError::SessionClosed);
-        }
-        if !self.connected.load(Ordering::Acquire) {
-            return Err(RealtimeError::NotConnected);
-        }
+        self.lifecycle.ensure_writable()?;
         let text = serde_json::to_string(payload)?;
         self.outbound_tx
             .send(OutboundCommand::unacked(Message::Text(text.into())))
@@ -799,10 +1046,10 @@ impl GeminiInteractionsSession {
 
     async fn send_confirmed_control_frame(
         &self,
-        guard: &mut LifecycleSendGuard,
+        guard: &LifecycleSendGuard,
         event_type: &str,
     ) -> Result<()> {
-        if !self.connected.load(Ordering::Acquire) {
+        if !self.lifecycle.is_transport_open() {
             return Err(RealtimeError::NotConnected);
         }
         let payload = json!({ "event_type": event_type });
@@ -848,7 +1095,7 @@ impl GeminiInteractionsSession {
     }
 
     async fn shutdown_writer(&self) {
-        self.connected.store(false, Ordering::SeqCst);
+        self.lifecycle.mark_transport_closed();
         let enqueued_close =
             self.outbound_tx.try_send(OutboundCommand::unacked(Message::Close(None))).is_ok();
 
@@ -887,41 +1134,35 @@ impl GeminiInteractionsSession {
     /// `interaction_id` over to a replacement WebSocket (Live Interactions
     /// enforces a single active client per interaction).
     async fn detach_for_handoff(&self) {
-        let transitioned =
-            self.cas_lifecycle_phase(LifecyclePhase::Active, LifecyclePhase::Handoff).is_ok();
-        if transitioned && self.connected.load(Ordering::Acquire) {
-            self.send_control_best_effort("interaction.disconnect").await;
+        if let LifecycleEffect::SendBestEffort(event_type) =
+            self.lifecycle.apply(LifecycleEvent::BeginHandoff)
+        {
+            self.send_control_best_effort(event_type).await;
         }
         self.shutdown_writer().await;
     }
 
-    fn mark_drain_terminal(&self) {
-        let _ = self.drain_done_tx.send_replace(true);
-    }
-
     /// Parses one raw text frame received during [`RealtimeSession::complete_silently`]
-    /// drain, buffering any usage payload and returning `Ok(true)` once the server
-    /// confirms terminal completion or cancellation, or `Err(err)` when the server
-    /// rejects completion with a JSON `error` frame.
-    fn handle_complete_drain_frame(&self, text: &str) -> Result<bool> {
+    /// drain, atomically buffering any usage payload alongside the resulting
+    /// [`LifecycleEvent`] transition.
+    fn handle_complete_drain_frame(&self, text: &str) -> Result<()> {
         let Ok(value) = serde_json::from_str::<Value>(text) else {
-            return Ok(false);
+            return Ok(());
         };
         let etype = value.get("event_type").and_then(Value::as_str).unwrap_or_default();
         if etype == "error" {
             let err = classify_wire_error(&value);
-            if matches!(err, RealtimeError::InteractionExpired) {
-                self.expired.store(true, Ordering::Release);
+            let event = if matches!(err, RealtimeError::InteractionExpired) {
+                LifecycleEvent::ServerExpired
+            } else {
+                LifecycleEvent::DrainError(err.clone())
+            };
+            if self.lifecycle.apply(event) == LifecycleEffect::AbortTransport {
+                self.reader_cancel.cancel();
             }
-            let mut slot = self.drain_error.lock();
-            if slot.is_none() {
-                *slot = Some(err.clone());
-            }
-            drop(slot);
-            self.mark_drain_terminal();
             return Err(err);
         }
-        if matches!(
+        let usage_ev = if matches!(
             etype,
             "interaction.completed"
                 | "interaction.cancelled"
@@ -935,42 +1176,36 @@ impl GeminiInteractionsSession {
             } else {
                 value.get("usage").unwrap_or(&Value::Null)
             };
-            if let Some(usage) = parse_interactions_usage(usage_src, is_cumulative) {
-                self.event_queue.lock().push_back(ServerEvent::Usage {
-                    event_id: uuid::Uuid::new_v4().to_string(),
-                    usage,
-                });
+            parse_interactions_usage(usage_src, is_cumulative).map(|usage| ServerEvent::Usage {
+                event_id: uuid::Uuid::new_v4().to_string(),
+                usage,
+            })
+        } else {
+            None
+        };
+        match etype {
+            "interaction.completed" => {
+                let _ = self.lifecycle.apply_with_events(LifecycleEvent::ServerCompleted, usage_ev);
+            }
+            "interaction.cancelled" | "interaction.canceled" => {
+                let _ = self.lifecycle.apply_with_events(LifecycleEvent::ServerCancelled, usage_ev);
+            }
+            _ => {
+                if let Some(ev) = usage_ev {
+                    self.lifecycle.push_event(ev);
+                }
             }
         }
-        let is_terminal = matches!(
-            etype,
-            "interaction.completed" | "interaction.cancelled" | "interaction.canceled"
-        );
-        if is_terminal {
-            let terminal_phase = if etype == "interaction.completed" {
-                LifecyclePhase::Completed
-            } else if self.lifecycle_phase() == LifecyclePhase::CompletingPending {
-                // Under low+ thinking, `complete_silently()` sends `interaction.cancel`
-                // and expects `interaction.cancelled` as its clean terminal confirmation.
-                LifecyclePhase::Completed
-            } else {
-                LifecyclePhase::Cancelled
-            };
-            let _ = self.cas_lifecycle_phase(LifecyclePhase::CompletingPending, terminal_phase);
-            let _ = self.cas_lifecycle_phase(LifecyclePhase::Active, terminal_phase);
-            self.server_ended_cleanly.store(true, Ordering::Release);
-            self.mark_drain_terminal();
-        }
-        Ok(is_terminal)
+        Ok(())
     }
 
     /// Processes one decoded JSON text frame inside [`Self::receive_raw`].
     ///
-    /// When `complete_silently()` has transitioned `close_disposition` into
-    /// `CompletingPending` or `Completed`, routes frames through
-    /// [`Self::handle_complete_drain_frame`] so in-flight `AudioDelta`/`TranscriptDelta`
-    /// frames are dropped immediately while usage, errors, and terminal completion
-    /// still propagate cleanly.
+    /// When `complete_silently()` has transitioned `lifecycle` into
+    /// `Ending { kind: Complete, .. }` or `Ended(Completed)`, routes frames
+    /// through [`Self::handle_complete_drain_frame`] so in-flight
+    /// `AudioDelta`/`TranscriptDelta` frames are dropped immediately while
+    /// usage, errors, and terminal completion still propagate cleanly.
     ///
     /// Returns:
     /// - `Ok(Some(Some(event)))` -> deliver `event` to caller;
@@ -978,66 +1213,43 @@ impl GeminiInteractionsSession {
     /// - `Ok(None)` -> frame produced no immediate output, continue reading;
     /// - `Err(err)` -> deliver protocol/expired error to caller.
     fn process_incoming_text(&self, text: &str) -> Result<Option<Option<ServerEvent>>> {
-        if matches!(
-            self.lifecycle_phase(),
-            LifecyclePhase::CompletingPending | LifecyclePhase::Completed
-        ) {
-            let is_terminal = self.handle_complete_drain_frame(text)?;
-            if is_terminal {
-                self.terminal_clean.store(true, Ordering::Release);
-            }
-            if let Some(event) = self.event_queue.lock().pop_front() {
-                return Ok(Some(Some(event)));
-            }
-            if is_terminal {
-                self.terminal_clean.store(false, Ordering::Release);
-                self.connected.store(false, Ordering::SeqCst);
-                return Ok(Some(None));
-            }
-            return Ok(None);
+        if self.lifecycle.is_suppressing_output() {
+            self.handle_complete_drain_frame(text)?;
+        } else {
+            let events = self.translate_raw(text)?;
+            self.lifecycle.push_events(events);
         }
-
-        let events = self.translate_raw(text)?;
-        let mut iter = events.into_iter();
-        if let Some(first) = iter.next() {
-            let mut queue = self.event_queue.lock();
-            for event in iter {
-                queue.push_back(event);
-            }
-            return Ok(Some(Some(first)));
+        match self.lifecycle.poll_lifecycle() {
+            PollLifecycle::Event(event) => Ok(Some(Some(event))),
+            PollLifecycle::Error(err) => Err(err),
+            PollLifecycle::Closed => Ok(Some(None)),
+            PollLifecycle::ReadTransport => Ok(None),
         }
-        if self.terminal_clean.swap(false, Ordering::AcqRel) {
-            self.connected.store(false, Ordering::SeqCst);
-            return Ok(Some(None));
-        }
-        Ok(None)
     }
 
     async fn receive_raw(&self) -> Option<Result<ServerEvent>> {
-        if let Some(event) = self.event_queue.lock().pop_front() {
-            return Some(Ok(event));
-        }
-
-        if self.terminal_clean.swap(false, Ordering::AcqRel) {
-            self.connected.store(false, Ordering::SeqCst);
-            return None;
-        }
-
-        if !self.connected.load(Ordering::Acquire) {
-            return None;
+        match self.lifecycle.poll_lifecycle() {
+            PollLifecycle::Event(event) => return Some(Ok(event)),
+            PollLifecycle::Error(err) => return Some(Err(err)),
+            PollLifecycle::Closed => return None,
+            PollLifecycle::ReadTransport => {}
         }
 
         let mut rx_guard = self.receiver.lock().await;
         // Recheck buffered usage and terminal state after acquiring the receiver:
         // `complete_silently()` may have drained final `Usage` and released the
         // lock while this reader was waiting.
-        if let Some(event) = self.event_queue.lock().pop_front() {
-            return Some(Ok(event));
-        }
-        if self.terminal_clean.swap(false, Ordering::AcqRel) {
-            *rx_guard = None;
-            self.connected.store(false, Ordering::SeqCst);
-            return None;
+        match self.lifecycle.poll_lifecycle() {
+            PollLifecycle::Event(event) => return Some(Ok(event)),
+            PollLifecycle::Error(err) => {
+                *rx_guard = None;
+                return Some(Err(err));
+            }
+            PollLifecycle::Closed => {
+                *rx_guard = None;
+                return None;
+            }
+            PollLifecycle::ReadTransport => {}
         }
         let rx = rx_guard.as_mut()?;
         loop {
@@ -1045,9 +1257,8 @@ impl GeminiInteractionsSession {
                 biased;
                 () = self.reader_cancel.cancelled() => {
                     *rx_guard = None;
-                    self.connected.store(false, Ordering::SeqCst);
-                    self.mark_drain_terminal();
-                    if let Some(event) = self.event_queue.lock().pop_front() {
+                    self.lifecycle.mark_transport_closed();
+                    if let Some(event) = self.lifecycle.pop_event() {
                         return Some(Ok(event));
                     }
                     return None;
@@ -1102,25 +1313,22 @@ impl GeminiInteractionsSession {
                     );
                     *self.last_disconnect.lock() = Some(DisconnectReason { code, reason });
                     *rx_guard = None;
-                    self.connected.store(false, Ordering::SeqCst);
-                    self.mark_drain_terminal();
                     if expired {
-                        self.expired.store(true, Ordering::Release);
+                        let _ = self.lifecycle.apply(LifecycleEvent::ServerExpired);
                         return Some(Err(RealtimeError::InteractionExpired));
                     }
+                    self.lifecycle.mark_transport_closed();
                     return None;
                 }
                 Some(Ok(_)) => {}
                 Some(Err(e)) => {
                     *rx_guard = None;
-                    self.connected.store(false, Ordering::SeqCst);
-                    self.mark_drain_terminal();
+                    self.lifecycle.mark_transport_closed();
                     return Some(Err(RealtimeError::connection(format!("receive error: {e}"))));
                 }
                 None => {
                     *rx_guard = None;
-                    self.connected.store(false, Ordering::SeqCst);
-                    self.mark_drain_terminal();
+                    self.lifecycle.mark_transport_closed();
                     return None;
                 }
             }
@@ -1519,12 +1727,11 @@ impl GeminiInteractionsSession {
             }
 
             "interaction.completed" | "interaction.cancelled" | "interaction.canceled" => {
-                let terminal_phase = if event_type == "interaction.completed" {
-                    LifecyclePhase::Completed
+                let event = if event_type == "interaction.completed" {
+                    LifecycleEvent::ServerCompleted
                 } else {
-                    LifecyclePhase::Cancelled
+                    LifecycleEvent::ServerCancelled
                 };
-                let _ = self.cas_lifecycle_phase(LifecyclePhase::Active, terminal_phase);
                 let mut events = Vec::new();
                 if let Some(usage_val) = value.get("usage")
                     && let Some(usage) = parse_interactions_usage(usage_val, true)
@@ -1534,19 +1741,14 @@ impl GeminiInteractionsSession {
                         usage,
                     });
                 }
-                self.server_ended_cleanly.store(true, Ordering::Release);
-                self.terminal_clean.store(true, Ordering::Release);
-                self.mark_drain_terminal();
-                if events.is_empty() {
-                    self.connected.store(false, Ordering::SeqCst);
-                }
+                let _ = self.lifecycle.apply(event);
                 Ok(events)
             }
 
             "error" => {
                 let err = classify_wire_error(&value);
                 if matches!(err, RealtimeError::InteractionExpired) {
-                    self.expired.store(true, Ordering::Release);
+                    let _ = self.lifecycle.apply(LifecycleEvent::ServerExpired);
                     return Err(err);
                 }
                 let error_obj = value.get("error").unwrap_or(&value);
@@ -1577,10 +1779,7 @@ impl GeminiInteractionsSession {
 #[async_trait]
 impl RealtimeRecovery for GeminiInteractionsSession {
     fn classify(&self, cause: &RecoveryCause) -> RecoveryDisposition {
-        let phase = self.lifecycle_phase();
-        if !matches!(phase, LifecyclePhase::Active | LifecyclePhase::Handoff)
-            || self.expired.load(Ordering::Acquire)
-        {
+        if !self.lifecycle.is_recovery_eligible() {
             return RecoveryDisposition::Fatal;
         }
         match cause {
@@ -1623,7 +1822,7 @@ impl RealtimeRecovery for GeminiInteractionsSession {
     }
 
     async fn recover(&self, context: RecoveryContext<'_>) -> Result<RecoveredSession> {
-        if self.expired.load(Ordering::Acquire) {
+        if self.lifecycle.is_expired() {
             return Err(RealtimeError::InteractionExpired);
         }
 
@@ -1650,7 +1849,7 @@ impl RealtimeRecovery for GeminiInteractionsSession {
                 Ok(RecoveredSession::new(recovered, RecoveryContinuity::Resumed))
             }
             Err(RealtimeError::InteractionExpired) => {
-                self.expired.store(true, Ordering::Release);
+                let _ = self.lifecycle.apply(LifecycleEvent::ServerExpired);
                 Err(RealtimeError::InteractionExpired)
             }
             Err(err) => Err(err),
@@ -1671,7 +1870,7 @@ impl RealtimeSession for GeminiInteractionsSession {
     }
 
     fn is_connected(&self) -> bool {
-        self.connected.load(Ordering::Acquire)
+        self.lifecycle.is_connected()
     }
 
     fn is_quiescent(&self) -> bool {
@@ -1692,7 +1891,7 @@ impl RealtimeSession for GeminiInteractionsSession {
 
     #[cfg(any(test, feature = "recovery-test-utils"))]
     async fn force_transport_break(&self) -> Result<()> {
-        self.connected.store(false, Ordering::SeqCst);
+        self.lifecycle.mark_transport_closed();
         self.cancel_token.lock().await.cancel();
         if let Some(handle) = self.writer_task.lock().await.take() {
             handle.abort();
@@ -1881,13 +2080,13 @@ impl RealtimeSession for GeminiInteractionsSession {
     }
 
     async fn complete_silently(&self) -> Result<bool> {
-        match self.cas_lifecycle_phase(LifecyclePhase::Active, LifecyclePhase::CompletingPending) {
-            Ok(()) => {}
-            Err(LifecyclePhase::Completed) => return Ok(true),
-            Err(_) => return Ok(false),
+        match self.lifecycle.apply(LifecycleEvent::BeginEnd(PendingEnd::Complete)) {
+            LifecycleEffect::Proceed => {}
+            LifecycleEffect::AlreadyDone => return Ok(true),
+            _ => return Ok(false),
         }
 
-        let mut guard = LifecycleSendGuard::new(self, LifecyclePhase::CompletingPending);
+        let mut guard = LifecycleSendGuard::new(self);
 
         // Empirical finding #4209 Q3: under `minimal` / omitted thinking,
         // `interaction.complete` closes with 0 B trailing audio and flushes final
@@ -1897,28 +2096,31 @@ impl RealtimeSession for GeminiInteractionsSession {
         // returns final usage on `interaction.cancelled`.
         let wire_event =
             if self.thinking_active { "interaction.cancel" } else { "interaction.complete" };
-        if let Err(err) = self.send_confirmed_control_frame(&mut guard, wire_event).await {
-            let _ = self
-                .cas_lifecycle_phase(LifecyclePhase::CompletingPending, LifecyclePhase::Cancelled);
-            guard.disarm();
-            self.shutdown_writer().await;
-            return Err(err);
+        match self.send_confirmed_control_frame(&guard, wire_event).await {
+            Ok(()) => {
+                let _ = self.lifecycle.apply(LifecycleEvent::WriterFlushed);
+            }
+            Err(err) => {
+                let _ = self.lifecycle.apply(LifecycleEvent::WriterFailed);
+                guard.disarm();
+                self.shutdown_writer().await;
+                return Err(err);
+            }
         }
 
-        // Once the writer has flushed the terminal control frame, keep the phase
-        // in `CompletingPending` until the bounded drain finishes without a wire
-        // error: `receive_raw()` routes all incoming frames through
-        // `handle_complete_drain_frame()` and trips `drain_done_tx` on terminal
-        // confirmation, error, or transport close. Cooperate with any active
-        // reader via `drain_done_rx` or drain directly if no reader holds
-        // `self.receiver`.
+        // Once the writer has flushed the terminal control frame, wait until
+        // the lifecycle cell reaches `Ended(_)` or `transport_open == false`
+        // (either via the active `receive_raw()` reader or by draining directly
+        // if no reader holds `self.receiver`).
         let deadline = tokio::time::Instant::now() + self.complete_drain_timeout;
-        let mut done_rx = self.drain_done_rx.clone();
 
-        while !*done_rx.borrow_and_update()
-            && !self.server_ended_cleanly.load(Ordering::Acquire)
-            && self.connected.load(Ordering::Acquire)
-        {
+        loop {
+            let notified = self.lifecycle.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.lifecycle.is_drain_done() {
+                break;
+            }
             if tokio::time::Instant::now() >= deadline {
                 tracing::debug!(
                     "timed out awaiting terminal usage ack during complete_silently; closing transport"
@@ -1929,8 +2131,8 @@ impl RealtimeSession for GeminiInteractionsSession {
             let lock_step = tokio::time::timeout_at(deadline, async {
                 tokio::select! {
                     biased;
-                    _ = done_rx.changed() => None,
-                    guard = self.receiver.lock() => Some(guard),
+                    () = &mut notified => None,
+                    rx_guard = self.receiver.lock() => Some(rx_guard),
                 }
             })
             .await;
@@ -1947,52 +2149,56 @@ impl RealtimeSession for GeminiInteractionsSession {
                     let Some(rx) = rx_guard.as_mut() else {
                         break;
                     };
-                    while !*done_rx.borrow()
-                        && !self.server_ended_cleanly.load(Ordering::Acquire)
-                        && self.connected.load(Ordering::Acquire)
-                    {
-                        match tokio::time::timeout_at(deadline, rx.next()).await {
-                            Ok(Some(Ok(Message::Text(text)))) => {
-                                match self.handle_complete_drain_frame(&text) {
-                                    Ok(true) | Err(_) => break,
-                                    Ok(false) => {}
+                    while !self.lifecycle.is_drain_done() {
+                        let next_msg = tokio::time::timeout_at(deadline, async {
+                            tokio::select! {
+                                biased;
+                                () = self.reader_cancel.cancelled() => None,
+                                msg = rx.next() => Some(msg),
+                            }
+                        })
+                        .await;
+                        match next_msg {
+                            Ok(None) => {
+                                *rx_guard = None;
+                                break;
+                            }
+                            Ok(Some(Some(Ok(Message::Text(text))))) => {
+                                if self.handle_complete_drain_frame(&text).is_err() {
+                                    break;
                                 }
                             }
-                            Ok(Some(Ok(Message::Binary(bytes)))) => {
-                                if let Ok(text) = String::from_utf8(bytes.to_vec()) {
-                                    match self.handle_complete_drain_frame(&text) {
-                                        Ok(true) | Err(_) => break,
-                                        Ok(false) => {}
-                                    }
+                            Ok(Some(Some(Ok(Message::Binary(bytes))))) => {
+                                if let Ok(text) = String::from_utf8(bytes.to_vec())
+                                    && self.handle_complete_drain_frame(&text).is_err()
+                                {
+                                    break;
                                 }
                             }
-                            Ok(Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_)))) => {}
-                            Ok(Some(Ok(Message::Close(close_frame)))) => {
+                            Ok(Some(Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))))) => {}
+                            Ok(Some(Some(Ok(Message::Close(close_frame))))) => {
                                 let code = close_frame.as_ref().map(|f| u16::from(f.code));
                                 let reason = close_frame
                                     .as_ref()
                                     .map(|f| f.reason.to_string())
                                     .unwrap_or_default();
-                                if is_expired_message(&reason) {
-                                    self.expired.store(true, Ordering::Release);
-                                    let mut slot = self.drain_error.lock();
-                                    if slot.is_none() {
-                                        *slot = Some(RealtimeError::InteractionExpired);
-                                    }
-                                }
                                 *self.last_disconnect.lock() =
-                                    Some(DisconnectReason { code, reason });
+                                    Some(DisconnectReason { code, reason: reason.clone() });
                                 *rx_guard = None;
-                                self.mark_drain_terminal();
+                                if is_expired_message(&reason) {
+                                    let _ = self.lifecycle.apply(LifecycleEvent::ServerExpired);
+                                } else {
+                                    self.lifecycle.mark_transport_closed();
+                                }
                                 break;
                             }
-                            Ok(Some(Err(_)) | None) => {
+                            Ok(Some(Some(Err(_)) | None)) => {
                                 *rx_guard = None;
-                                self.mark_drain_terminal();
+                                self.lifecycle.mark_transport_closed();
                                 break;
                             }
                             Err(_) => break,
-                            Ok(Some(Ok(_))) => {}
+                            Ok(Some(Some(Ok(_)))) => {}
                         }
                     }
                     break;
@@ -2000,62 +2206,51 @@ impl RealtimeSession for GeminiInteractionsSession {
             }
         }
 
-        let drain_err = self.drain_error.lock().take();
-        if let Some(err) = drain_err {
-            let _ = self
-                .cas_lifecycle_phase(LifecyclePhase::CompletingPending, LifecyclePhase::Cancelled);
-            guard.disarm();
-            self.shutdown_writer().await;
-            return Err(err);
-        }
-
-        let _ =
-            self.cas_lifecycle_phase(LifecyclePhase::CompletingPending, LifecyclePhase::Completed);
+        let _ = self.lifecycle.apply(LifecycleEvent::DrainTimedOut);
+        let outcome = self.lifecycle.complete_outcome();
         guard.disarm();
-        if !self.event_queue.lock().is_empty() {
-            self.terminal_clean.store(true, Ordering::Release);
-        }
         self.shutdown_writer().await;
-        Ok(true)
+        outcome
     }
 
     async fn suspend_detached(&self) -> Result<bool> {
-        match self.cas_lifecycle_phase(LifecyclePhase::Active, LifecyclePhase::DetachingPending) {
-            Ok(()) => {}
-            Err(LifecyclePhase::Detached) => return Ok(true),
-            Err(_) => return Ok(false),
+        match self.lifecycle.apply(LifecycleEvent::BeginEnd(PendingEnd::Detach)) {
+            LifecycleEffect::Proceed => {}
+            LifecycleEffect::AlreadyDone => return Ok(true),
+            _ => return Ok(false),
         }
 
-        let mut guard = LifecycleSendGuard::new(self, LifecyclePhase::DetachingPending);
-        if let Err(err) =
-            self.send_confirmed_control_frame(&mut guard, "interaction.disconnect").await
-        {
-            let _ = self
-                .cas_lifecycle_phase(LifecyclePhase::DetachingPending, LifecyclePhase::Cancelled);
-            guard.disarm();
-            self.shutdown_writer().await;
-            return Err(err);
+        let mut guard = LifecycleSendGuard::new(self);
+        match self.send_confirmed_control_frame(&guard, "interaction.disconnect").await {
+            Ok(()) => {
+                let _ = self.lifecycle.apply(LifecycleEvent::WriterFlushed);
+            }
+            Err(err) => {
+                let _ = self.lifecycle.apply(LifecycleEvent::WriterFailed);
+                guard.disarm();
+                self.shutdown_writer().await;
+                return Err(err);
+            }
         }
-        let _ =
-            self.cas_lifecycle_phase(LifecyclePhase::DetachingPending, LifecyclePhase::Detached);
+        let outcome = self.lifecycle.detach_outcome();
         guard.disarm();
         self.shutdown_writer().await;
-        Ok(true)
+        outcome
     }
 
     fn is_gracefully_ended(&self) -> bool {
-        self.server_ended_cleanly.load(Ordering::Acquire)
-            || matches!(
-                self.lifecycle_phase(),
-                LifecyclePhase::Completed | LifecyclePhase::Detached
-            )
+        self.lifecycle.is_gracefully_ended()
     }
 
     async fn close(&self) -> Result<()> {
-        if self.cas_lifecycle_phase(LifecyclePhase::Active, LifecyclePhase::Cancelled).is_ok()
-            && self.connected.load(Ordering::Acquire)
-        {
-            self.send_control_best_effort("interaction.cancel").await;
+        match self.lifecycle.apply(LifecycleEvent::CloseRequested) {
+            LifecycleEffect::SendBestEffort(event_type) => {
+                self.send_control_best_effort(event_type).await;
+            }
+            LifecycleEffect::AbortTransport => {
+                self.reader_cancel.cancel();
+            }
+            _ => {}
         }
         self.shutdown_writer().await;
         Ok(())
@@ -2124,7 +2319,7 @@ fn spawn_writer_task(
     mut sink: WsSink,
     mut outbound_rx: mpsc::Receiver<OutboundCommand>,
     cancel_token: CancellationToken,
-    connected: Arc<AtomicBool>,
+    lifecycle: Arc<LifecycleCell>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         loop {
@@ -2147,7 +2342,7 @@ fn spawn_writer_task(
                                     }
                                 }
                                 Err(error) => {
-                                    connected.store(false, Ordering::SeqCst);
+                                    lifecycle.mark_transport_closed();
                                     tracing::warn!(
                                         error = %error,
                                         "Gemini Live Interactions WebSocket writer send failed"
@@ -2170,7 +2365,7 @@ fn spawn_writer_task(
                 }
             }
         }
-        connected.store(false, Ordering::SeqCst);
+        lifecycle.mark_transport_closed();
     })
 }
 
@@ -2785,45 +2980,192 @@ mod tests {
     }
 
     #[test]
+    fn lifecycle_step_invariants_are_total_and_monotonic() {
+        use EndOutcome::*;
+        use EndingPhase::*;
+        use LifecycleEffect::*;
+        use LifecycleEvent::*;
+        use PendingEnd::*;
+        use SessionLifecycle::*;
+
+        // Complete path: Active -> Claimed(Complete) -> Flushing(Complete) -> DrainingComplete -> Completed
+        let (s, e) = step(Active, BeginEnd(Complete));
+        assert!(matches!(s, Ending(Claimed(Complete))));
+        assert_eq!(e, Proceed);
+        let (s, e) = step(s, BeginEnd(Detach));
+        assert!(matches!(s, Ending(Claimed(Complete))));
+        assert_eq!(e, Rejected);
+        // Premature flush before enqueue is a no-op.
+        let (s, e) = step(s, WriterFlushed);
+        assert!(matches!(s, Ending(Claimed(Complete))));
+        assert_eq!(e, None);
+        let (s, e) = step(s, WriterEnqueued);
+        assert!(matches!(s, Ending(Flushing(Complete))));
+        assert_eq!(e, None);
+        let (s, e) = step(s, WriterFlushed);
+        assert!(matches!(s, Ending(DrainingComplete)));
+        assert_eq!(e, None);
+        let (s, e) = step(s, DrainTimedOut);
+        assert!(matches!(s, Ended(Completed)));
+        assert_eq!(e, None);
+
+        // Detach path: Active -> Claimed(Detach) -> Flushing(Detach) -> Detached (never drains)
+        let (s, e) = step(Active, BeginEnd(Detach));
+        assert!(matches!(s, Ending(Claimed(Detach))));
+        assert_eq!(e, Proceed);
+        let (s, e) = step(s, WriterEnqueued);
+        assert!(matches!(s, Ending(Flushing(Detach))));
+        assert_eq!(e, None);
+        let (s, e) = step(s, DrainTimedOut);
+        assert!(matches!(s, Ending(Flushing(Detach))));
+        assert_eq!(e, None);
+        let (s, e) = step(s, WriterFlushed);
+        assert!(matches!(s, Ended(Detached)));
+        assert_eq!(e, None);
+
+        // Idempotency + rejection on terminal states
+        assert_eq!(step(Ended(Completed), BeginEnd(Complete)).1, AlreadyDone);
+        assert_eq!(step(Ended(Detached), BeginEnd(Detach)).1, AlreadyDone);
+        assert_eq!(step(Ended(Completed), BeginEnd(Detach)).1, Rejected);
+
+        // RAII guard drop & writer failure
+        assert!(matches!(step(Ending(Claimed(Complete)), GuardDropped), (Active, None)));
+        assert!(matches!(
+            step(Ending(Flushing(Detach)), GuardDropped),
+            (Ended(Aborted(Option::None)), AbortTransport)
+        ));
+        assert!(matches!(
+            step(Ending(DrainingComplete), GuardDropped),
+            (Ended(Aborted(Option::None)), AbortTransport)
+        ));
+        assert!(matches!(
+            step(Ending(Flushing(Complete)), WriterFailed),
+            (Ended(Aborted(Option::None)), AbortTransport)
+        ));
+
+        // Handoff + close() vs Ending race closure
+        assert!(matches!(
+            step(Active, BeginHandoff),
+            (Handoff, SendBestEffort("interaction.disconnect"))
+        ));
+        assert!(matches!(step(Handoff, CloseRequested), (Handoff, None)));
+        assert!(matches!(
+            step(Active, CloseRequested),
+            (Ended(Aborted(Option::None)), SendBestEffort("interaction.cancel"))
+        ));
+        assert!(matches!(
+            step(Ending(Flushing(Complete)), CloseRequested),
+            (Ended(Aborted(Some(RealtimeError::SessionClosed))), AbortTransport)
+        ));
+        assert!(matches!(
+            step(Ending(DrainingComplete), CloseRequested),
+            (Ended(Aborted(Some(RealtimeError::SessionClosed))), AbortTransport)
+        ));
+
+        // Server terminal frames & drain error
+        assert!(matches!(step(Active, ServerCompleted), (Ended(Completed), None)));
+        assert!(matches!(
+            step(Ending(DrainingComplete), LifecycleEvent::ServerCancelled),
+            (Ended(Completed), None)
+        ));
+        assert!(matches!(
+            step(Active, LifecycleEvent::ServerCancelled),
+            (Ended(EndOutcome::ServerCancelled), None)
+        ));
+        assert!(matches!(
+            step(Ending(Flushing(Detach)), LifecycleEvent::ServerCancelled),
+            (Ended(Aborted(Option::None)), None)
+        ));
+        assert!(matches!(
+            step(Ending(DrainingComplete), ServerExpired),
+            (Ended(Expired), AbortTransport)
+        ));
+        assert!(matches!(step(Handoff, ServerExpired), (Ended(Expired), None)));
+        assert!(matches!(
+            step(Ending(DrainingComplete), DrainError(RealtimeError::Protocol("boom".into()))),
+            (Ended(Aborted(Some(RealtimeError::Protocol(_)))), AbortTransport)
+        ));
+
+        // Exhaustive monotonicity sweep: 6 EndOutcome variants x 12 LifecycleEvents.
+        let terminal_states = [
+            Completed,
+            Detached,
+            EndOutcome::ServerCancelled,
+            Expired,
+            Aborted(Option::None),
+            Aborted(Some(RealtimeError::SessionClosed)),
+        ];
+        for outcome in terminal_states {
+            let expected_discriminant = std::mem::discriminant(&outcome);
+            let events = vec![
+                BeginEnd(Complete),
+                BeginEnd(Detach),
+                WriterEnqueued,
+                WriterFlushed,
+                WriterFailed,
+                GuardDropped,
+                BeginHandoff,
+                CloseRequested,
+                ServerCompleted,
+                LifecycleEvent::ServerCancelled,
+                ServerExpired,
+                DrainError(RealtimeError::SessionClosed),
+                DrainTimedOut,
+            ];
+            for ev in events {
+                let (next, eff) = step(Ended(outcome.clone()), ev);
+                match next {
+                    Ended(after) => {
+                        assert_eq!(std::mem::discriminant(&after), expected_discriminant);
+                    }
+                    other => panic!("terminal Ended({outcome:?}) escaped into {other:?}"),
+                }
+                assert!(matches!(eff, None | AlreadyDone | Rejected));
+            }
+        }
+    }
+
+    #[test]
     fn lifecycle_send_guard_rolls_back_before_enqueue_and_cancels_after_enqueue() {
-        // Before enqueue: cancelled call rolls `CompletingPending -> Active`
+        // Before enqueue: cancelled call rolls `Ending -> Active`
         // without disconnecting the transport.
-        let phase = Arc::new(AtomicU8::new(LifecyclePhase::CompletingPending as u8));
-        let connected = Arc::new(AtomicBool::new(true));
+        let lifecycle = Arc::new(LifecycleCell::new());
+        assert_eq!(
+            lifecycle.apply(LifecycleEvent::BeginEnd(PendingEnd::Complete)),
+            LifecycleEffect::Proceed
+        );
         let reader_cancel = CancellationToken::new();
         {
             let _guard = LifecycleSendGuard {
-                phase: Arc::clone(&phase),
-                connected: Arc::clone(&connected),
+                lifecycle: Arc::clone(&lifecycle),
                 reader_cancel: reader_cancel.clone(),
-                pending: LifecyclePhase::CompletingPending,
-                enqueued: false,
                 armed: true,
             };
         }
-        assert_eq!(LifecyclePhase::from_u8(phase.load(Ordering::Acquire)), LifecyclePhase::Active);
-        assert!(connected.load(Ordering::Acquire));
+        assert!(matches!(lifecycle.state.lock().phase, SessionLifecycle::Active));
+        assert!(lifecycle.is_connected());
         assert!(!reader_cancel.is_cancelled());
 
-        // After enqueue: cancelled call moves `DetachingPending -> Cancelled`
+        // After enqueue: cancelled call moves `Ending -> Ended(Aborted(None))`
         // (never `Active`, never `Detached`) and wakes blocked readers.
-        phase.store(LifecyclePhase::DetachingPending as u8, Ordering::Release);
+        assert_eq!(
+            lifecycle.apply(LifecycleEvent::BeginEnd(PendingEnd::Detach)),
+            LifecycleEffect::Proceed
+        );
         {
-            let mut guard = LifecycleSendGuard {
-                phase: Arc::clone(&phase),
-                connected: Arc::clone(&connected),
+            let guard = LifecycleSendGuard {
+                lifecycle: Arc::clone(&lifecycle),
                 reader_cancel: reader_cancel.clone(),
-                pending: LifecyclePhase::DetachingPending,
-                enqueued: false,
                 armed: true,
             };
             guard.mark_enqueued();
         }
-        assert_eq!(
-            LifecyclePhase::from_u8(phase.load(Ordering::Acquire)),
-            LifecyclePhase::Cancelled
-        );
-        assert!(!connected.load(Ordering::Acquire));
+        assert!(matches!(
+            lifecycle.state.lock().phase,
+            SessionLifecycle::Ended(EndOutcome::Aborted(None))
+        ));
+        assert!(!lifecycle.is_connected());
+        assert!(!lifecycle.is_gracefully_ended());
         assert!(reader_cancel.is_cancelled());
     }
 }

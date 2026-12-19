@@ -542,6 +542,11 @@ impl ResponseMeter {
         let mut cumulative_to_store = None;
         let mut incremental_to_retry = None;
         let mut precomputed_cost_micro_usd: Option<u64> = None;
+        // Empirical wire contract: cumulative (`interaction.status_update` /
+        // `completed` / `cancelled`) and incremental (`usage_update` / OpenAI
+        // per-response usage) reports are mutually exclusive per session.
+        // Mixing both modes on one `ResponseMeter` is unsupported because
+        // `last_usage` only tracks cumulative watermarks.
         let usage = match reported {
             Some(current) if is_cumulative => {
                 let guard = self.cumulative_state.lock().await;

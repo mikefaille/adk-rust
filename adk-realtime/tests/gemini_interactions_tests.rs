@@ -592,21 +592,27 @@ async fn planned_reconnection_detaches_without_cancelling_and_resumes_same_inter
             let mut disconnected_rx = conn0_disconnected_rx_server.clone();
             let c1_id = Arc::clone(&conn1_id_clone);
             Box::pin(async move {
-                let connect = read_client_json(&mut ws).await.unwrap();
                 if conn_idx == 1 {
-                    // Break-before-make proof: conn0 must have observed `interaction.disconnect`
-                    // before conn1 finishes attaching on the single-client interaction_id.
+                    // Wait for conn0's `interaction.disconnect` AND socket EOF
+                    // before reading `interaction.connect` / answering
+                    // `interaction.connected`: this avoids multi-task loopback
+                    // read flakes while strictly proving break-before-make
+                    // (the client blocks on `interaction.connected` and would
+                    // time out if conn0 had not already detached and closed).
                     tokio::time::timeout(
                         Duration::from_secs(2),
                         disconnected_rx.wait_for(|&done| done),
                     )
                     .await
-                    .expect("conn0 must observe interaction.disconnect before conn1 attaches")
+                    .expect("conn0 must detach and close before conn1 finishes attaching")
                     .unwrap();
                     assert!(
                         saw_disconnect.load(Ordering::SeqCst),
                         "conn0 must detach before conn1 connects"
                     );
+                }
+                let connect = read_client_json(&mut ws).await.unwrap();
+                if conn_idx == 1 {
                     *c1_id.lock() = connect["id"].as_str().map(str::to_owned);
                 }
                 send_server_json(&mut ws, json!({ "event_type": "interaction.connected" })).await;
@@ -622,9 +628,11 @@ async fn planned_reconnection_detaches_without_cancelling_and_resumes_same_inter
                         }
                         if frame["event_type"] == "interaction.disconnect" {
                             saw_disconnect.store(true, Ordering::SeqCst);
-                            let _ = disconnected_tx.send_replace(true);
-                            break;
                         }
+                    }
+                    // Signal only after EOF so conn0 is completely torn down.
+                    if saw_disconnect.load(Ordering::SeqCst) {
+                        let _ = disconnected_tx.send_replace(true);
                     }
                 } else {
                     send_server_json(
@@ -1972,4 +1980,61 @@ async fn delayed_planned_rotation_after_complete_silently_does_not_exhaust_sessi
     }
     assert!(runner.next_event().await.is_none());
     assert_eq!(server.ws_connections.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn close_during_complete_silently_drain_aborts_completion_as_cancelled() {
+    let saw_complete = Arc::new(tokio::sync::Notify::new());
+    let saw_complete_srv = Arc::clone(&saw_complete);
+    let release = Arc::new(tokio::sync::Notify::new());
+    let release_srv = Arc::clone(&release);
+
+    let server = MockInteractionsServer::start(
+        "int-close-during-complete-drain",
+        Arc::new(move |mut ws, _| {
+            let saw_complete = Arc::clone(&saw_complete_srv);
+            let release = Arc::clone(&release_srv);
+            Box::pin(async move {
+                let _ = read_client_json(&mut ws).await;
+                send_server_json(&mut ws, json!({ "event_type": "interaction.connected" })).await;
+                while let Some(frame) = read_client_json(&mut ws).await {
+                    if frame["event_type"] == "interaction.complete" {
+                        saw_complete.notify_one();
+                        // Hold the socket open without sending `interaction.completed`
+                        // until `close()` tears down the connection (or the test releases).
+                        tokio::select! {
+                            _ = release.notified() => {}
+                            _ = read_client_json(&mut ws) => {}
+                        }
+                        break;
+                    }
+                }
+            })
+        }),
+    )
+    .await;
+
+    let model = GeminiInteractionsModel::with_default_model(server.backend());
+    let session = Arc::new(model.connect(RealtimeConfig::default()).await.unwrap());
+    let session_for_complete = Arc::clone(&session);
+    let complete_task = tokio::spawn(async move { session_for_complete.complete_silently().await });
+
+    tokio::time::timeout(Duration::from_secs(2), saw_complete.notified())
+        .await
+        .expect("server must observe interaction.complete before close()");
+
+    session.close().await.unwrap();
+    release.notify_one();
+
+    let complete_res = tokio::time::timeout(Duration::from_secs(2), complete_task)
+        .await
+        .expect("complete_silently must abort promptly on close()")
+        .expect("complete_silently task must not panic");
+
+    assert!(
+        matches!(complete_res, Err(RealtimeError::SessionClosed)),
+        "expected Err(SessionClosed) when close() aborts drain, got {complete_res:?}"
+    );
+    assert!(!session.is_gracefully_ended());
+    assert!(!session.is_connected());
 }
