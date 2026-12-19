@@ -365,10 +365,10 @@ impl AvatarProvider for HeyGenProvider {
                     "heygen: stop session API returned non-success status"
                 );
             }
-            Err(e) => {
+            Err(_e) => {
                 tracing::warn!(
                     session_id = %session_id,
-                    error = %e,
+                    error_kind = "provider-http-request",
                     "heygen: stop session API request failed"
                 );
             }

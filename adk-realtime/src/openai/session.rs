@@ -118,8 +118,11 @@ async fn writer_loop<S>(
             },
         };
 
-        if let Err(error) = sink.send(message).await {
-            tracing::warn!(error = %error, "openai realtime write failed; connection is gone");
+        if let Err(_error) = sink.send(message).await {
+            tracing::warn!(
+                error_kind = "ws-write",
+                "openai realtime write failed; connection is gone"
+            );
             peer_is_gone = true;
             break;
         }
@@ -276,7 +279,7 @@ impl OpenAITransportLink for OpenAIRealtimeSession {
                         Some(Ok(ServerEvent::Unknown))
                     }
                     Ok(event) => Some(Ok(event)),
-                    Err(e) => {
+                    Err(_e) => {
                         // The type IS one we model but the fields didn't match —
                         // genuine schema drift worth surfacing.
                         // Realtime frames carry transcripts, tool arguments, tool
@@ -287,7 +290,7 @@ impl OpenAITransportLink for OpenAIRealtimeSession {
                         // payload recording is explicitly compiled in.
                         tracing::warn!(
                             event_type = %event_type,
-                            error = %e,
+                            error_kind = "schema-drift-parse",
                             payload.bytes = text.len(),
                             payload.digest = %payload_digest(&text),
                             payload.raw = %redacted_payload(&text),

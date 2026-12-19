@@ -204,8 +204,11 @@ impl<H: EventHandler> EventHandler for LiveKitEventHandler<H> {
             num_channels: self.num_channels,
             samples_per_channel,
         };
-        if let Err(e) = self.audio_source.capture_frame(&frame).await {
-            tracing::warn!(error = %e, "Failed to push audio to LiveKit NativeAudioSource");
+        if let Err(_e) = self.audio_source.capture_frame(&frame).await {
+            tracing::warn!(
+                error_kind = "livekit-audio-push",
+                "Failed to push audio to LiveKit NativeAudioSource"
+            );
         }
         Ok(())
     }
