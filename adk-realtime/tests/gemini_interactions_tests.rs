@@ -1599,3 +1599,377 @@ async fn send_text_emits_content_array_on_live_interactions_wire() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
+
+#[tokio::test]
+async fn complete_silently_returns_interaction_expired_on_drain_error_frame() {
+    let server = MockInteractionsServer::start(
+        "int-complete-drain-expired",
+        Arc::new(move |mut ws, _| {
+            Box::pin(async move {
+                let _ = read_client_json(&mut ws).await;
+                send_server_json(&mut ws, json!({ "event_type": "interaction.connected" })).await;
+                while let Some(frame) = read_client_json(&mut ws).await {
+                    if frame["event_type"] == "interaction.complete" {
+                        send_server_json(
+                            &mut ws,
+                            json!({
+                                "event_type": "error",
+                                "error": {
+                                    "code": "invalid_request",
+                                    "message": "Interaction has expired."
+                                }
+                            }),
+                        )
+                        .await;
+                        let _ = ws.send(Message::Close(None)).await;
+                        break;
+                    }
+                }
+            })
+        }),
+    )
+    .await;
+
+    let model =
+        Arc::new(GeminiInteractionsModel::with_default_model(server.backend())) as BoxedModel;
+    let session = model.connect(RealtimeConfig::default()).await.unwrap();
+    assert!(matches!(session.next_event().await, Some(Ok(ServerEvent::SessionCreated { .. }))));
+
+    let res = session.complete_silently().await;
+    assert!(
+        matches!(res, Err(RealtimeError::InteractionExpired)),
+        "expected InteractionExpired from drain error frame, got {res:?}"
+    );
+    assert!(!session.is_gracefully_ended());
+}
+
+#[tokio::test]
+async fn complete_silently_drain_error_propagates_with_concurrent_reader() {
+    let server = MockInteractionsServer::start(
+        "int-complete-drain-concurrent-expired",
+        Arc::new(move |mut ws, _| {
+            Box::pin(async move {
+                let _ = read_client_json(&mut ws).await;
+                send_server_json(&mut ws, json!({ "event_type": "interaction.connected" })).await;
+                while let Some(frame) = read_client_json(&mut ws).await {
+                    if frame["event_type"] == "interaction.complete" {
+                        send_server_json(
+                            &mut ws,
+                            json!({
+                                "event_type": "error",
+                                "error": {
+                                    "code": "invalid_request",
+                                    "message": "Interaction has expired."
+                                }
+                            }),
+                        )
+                        .await;
+                        let _ = ws.send(Message::Close(None)).await;
+                        break;
+                    }
+                }
+            })
+        }),
+    )
+    .await;
+
+    let model =
+        Arc::new(GeminiInteractionsModel::with_default_model(server.backend())) as BoxedModel;
+    let session = Arc::new(model.connect(RealtimeConfig::default()).await.unwrap());
+    assert!(matches!(session.next_event().await, Some(Ok(ServerEvent::SessionCreated { .. }))));
+
+    let reader_session = Arc::clone(&session);
+    let reader_task = tokio::spawn(async move { reader_session.next_event().await });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    let complete_res = session.complete_silently().await;
+    let read_res = reader_task.await.unwrap();
+    assert!(
+        matches!(complete_res, Err(RealtimeError::InteractionExpired)),
+        "complete_silently must propagate drain InteractionExpired, got {complete_res:?}"
+    );
+    assert!(
+        matches!(read_res, Some(Err(RealtimeError::InteractionExpired))),
+        "concurrent reader must observe InteractionExpired, got {read_res:?}"
+    );
+    assert!(!session.is_gracefully_ended());
+}
+
+#[tokio::test]
+async fn server_completed_rejects_subsequent_write_as_not_attempted_while_draining_usage() {
+    let server = MockInteractionsServer::start(
+        "int-server-completed-fence",
+        Arc::new(move |mut ws, _| {
+            Box::pin(async move {
+                let _ = read_client_json(&mut ws).await;
+                send_server_json(&mut ws, json!({ "event_type": "interaction.connected" })).await;
+                send_server_json(
+                    &mut ws,
+                    json!({
+                        "event_type": "interaction.completed",
+                        "usage": {
+                            "total_input_tokens": 111,
+                            "total_output_tokens": 22,
+                            "total_tokens": 133
+                        }
+                    }),
+                )
+                .await;
+                let _ = read_client_json(&mut ws).await;
+            })
+        }),
+    )
+    .await;
+
+    let model =
+        Arc::new(GeminiInteractionsModel::with_default_model(server.backend())) as BoxedModel;
+    let runner = RealtimeRunner::builder().model(model).build().unwrap();
+    runner.connect().await.unwrap();
+    assert!(matches!(runner.next_event().await, Some(Ok(ServerEvent::SessionCreated { .. }))));
+
+    // Read final Usage emitted by server-initiated `interaction.completed`.
+    match runner.next_event().await {
+        Some(Ok(ServerEvent::Usage { usage, .. })) => {
+            assert_eq!(usage.total_token_count, Some(133));
+        }
+        other => panic!("expected final Usage before EOF, got {other:?}"),
+    }
+
+    // Subsequent write must be rejected before raw invocation (`NotAttempted`),
+    // never turning the graceful end into `Exhausted`.
+    let write_err =
+        runner.send_text("too late").await.expect_err("write after completion must fail");
+    assert!(
+        matches!(
+            write_err,
+            RealtimeError::WriteFailed { certainty: DeliveryCertainty::NotAttempted, .. }
+        ),
+        "expected NotAttempted write rejection, got {write_err:?}"
+    );
+    assert!(
+        runner.next_event().await.is_none(),
+        "graceful EOF must stay clean None after rejected write"
+    );
+}
+
+#[tokio::test]
+async fn planned_rotation_expired_surfaces_interaction_expired_to_later_reader() {
+    let server = MockInteractionsServer::start(
+        "int-planned-rot-expired",
+        Arc::new(move |mut ws, conn_idx| {
+            Box::pin(async move {
+                let _ = read_client_json(&mut ws).await;
+                if conn_idx == 0 {
+                    send_server_json(&mut ws, json!({ "event_type": "interaction.connected" }))
+                        .await;
+                    send_server_json(
+                        &mut ws,
+                        json!({
+                            "event_type": "interaction.requires_reconnection",
+                            "time_left": "30s"
+                        }),
+                    )
+                    .await;
+                    while let Some(frame) = read_client_json(&mut ws).await {
+                        if frame["event_type"] == "interaction.disconnect" {
+                            break;
+                        }
+                    }
+                } else {
+                    send_server_json(
+                        &mut ws,
+                        json!({
+                            "event_type": "error",
+                            "error": {
+                                "code": "invalid_request",
+                                "message": "Interaction has expired."
+                            }
+                        }),
+                    )
+                    .await;
+                }
+            })
+        }),
+    )
+    .await;
+
+    let model =
+        Arc::new(GeminiInteractionsModel::with_default_model(server.backend())) as BoxedModel;
+    let runner = RealtimeRunner::builder()
+        .model(model)
+        .recovery_policy(RecoveryPolicy::default().with_deadline(Duration::from_secs(5)))
+        .build()
+        .unwrap();
+    runner.connect().await.unwrap();
+    assert!(matches!(runner.next_event().await, Some(Ok(ServerEvent::SessionCreated { .. }))));
+    assert!(matches!(runner.next_event().await, Some(Ok(ServerEvent::PlannedRotation { .. }))));
+
+    // Give the background rotation task time to fail with `InteractionExpired`.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let ev = runner.next_event().await;
+    assert!(
+        matches!(ev, Some(Err(RealtimeError::InteractionExpired))),
+        "expected InteractionExpired projected from Exhausted state, got {ev:?}"
+    );
+}
+
+#[tokio::test]
+async fn complete_silently_failure_on_dead_writer_returns_err_and_not_graceful() {
+    let server = MockInteractionsServer::start(
+        "int-writer-dead-before-complete",
+        Arc::new(move |mut ws, _| {
+            Box::pin(async move {
+                let _ = read_client_json(&mut ws).await;
+                send_server_json(&mut ws, json!({ "event_type": "interaction.connected" })).await;
+                // Drop socket abruptly without sending a Close frame so the writer
+                // fails on its next write while `session.is_connected()` starts true.
+                drop(ws);
+            })
+        }),
+    )
+    .await;
+
+    let model =
+        Arc::new(GeminiInteractionsModel::with_default_model(server.backend())) as BoxedModel;
+    let session = model.connect(RealtimeConfig::default()).await.unwrap();
+    assert!(matches!(session.next_event().await, Some(Ok(ServerEvent::SessionCreated { .. }))));
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // Force a write failure on the aborted peer; either send_text or complete_silently fails.
+    let _ = session.send_text("trigger writer close").await;
+    let res = session.complete_silently().await;
+    assert!(res.is_err(), "complete_silently must fail when writer cannot flush frame: {res:?}");
+    assert!(!session.is_gracefully_ended());
+}
+
+#[tokio::test]
+async fn graceful_eof_after_response_created_without_usage_releases_spend_hold() {
+    let server = MockInteractionsServer::start(
+        "int-eof-releases-hold",
+        Arc::new(move |mut ws, _| {
+            Box::pin(async move {
+                let _ = read_client_json(&mut ws).await;
+                send_server_json(&mut ws, json!({ "event_type": "interaction.connected" })).await;
+                send_server_json(
+                    &mut ws,
+                    json!({ "event_type": "output.audio.start", "stream_id": "s-1" }),
+                )
+                .await;
+                send_server_json(&mut ws, json!({ "event_type": "interaction.completed" })).await;
+            })
+        }),
+    )
+    .await;
+
+    let key = SpendKey::org("voice").with_vendor("gemini");
+    // Default per-call hold is 50_000 micro-USD.
+    let ledger = Arc::new(InMemorySpendLedger::new(SpendLimits::new().limit(key.clone(), 50_000)));
+    let run_cfg = RunConfig::builder().spend_ledger(ledger.clone()).build();
+    let model =
+        Arc::new(GeminiInteractionsModel::with_default_model(server.backend())) as BoxedModel;
+    let runner = RealtimeRunner::builder()
+        .model(model)
+        .tool_governance(run_cfg, ApprovalScope::new("voice", "u1", "c1"))
+        .realtime_pricing(RealtimePricing::default())
+        .build()
+        .unwrap();
+    runner.connect().await.unwrap();
+    assert!(matches!(runner.next_event().await, Some(Ok(ServerEvent::SessionCreated { .. }))));
+    assert!(matches!(runner.next_event().await, Some(Ok(ServerEvent::ResponseCreated { .. }))));
+    assert!(runner.next_event().await.is_none());
+
+    // The open hold must be released on graceful EOF even before calling `runner.close()`,
+    // leaving the entire 50_000 micro-USD budget available.
+    let fresh_hold =
+        ledger.reserve(&key, 50_000).await.expect("graceful EOF must release unused spend hold");
+    ledger.release(fresh_hold).await.unwrap();
+}
+
+#[tokio::test]
+async fn interrupt_under_auto_vad_is_non_destructive_and_keeps_session_active() {
+    let saw_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_cancel_clone = Arc::clone(&saw_cancel);
+    let server = MockInteractionsServer::start(
+        "int-auto-vad-interrupt",
+        Arc::new(move |mut ws, _| {
+            let saw_cancel = Arc::clone(&saw_cancel_clone);
+            Box::pin(async move {
+                let _ = read_client_json(&mut ws).await;
+                send_server_json(&mut ws, json!({ "event_type": "interaction.connected" })).await;
+                while let Some(frame) = read_client_json(&mut ws).await {
+                    if frame["event_type"] == "interaction.cancel" {
+                        saw_cancel.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    if frame["event_type"] == "input" {
+                        send_server_json(
+                            &mut ws,
+                            json!({ "event_type": "interaction.status_update", "status": "idle" }),
+                        )
+                        .await;
+                    }
+                }
+            })
+        }),
+    )
+    .await;
+
+    let model =
+        Arc::new(GeminiInteractionsModel::with_default_model(server.backend())) as BoxedModel;
+    let runner = RealtimeRunner::builder().model(model).build().unwrap();
+    runner.connect().await.unwrap();
+    assert!(matches!(runner.next_event().await, Some(Ok(ServerEvent::SessionCreated { .. }))));
+
+    runner.interrupt().await.expect("auto-VAD interrupt must not fail or poison runner");
+    runner.send_text("still alive").await.expect("session must stay writable after interrupt");
+    assert!(matches!(runner.next_event().await, Some(Ok(ServerEvent::InteractionStatus { .. }))));
+    assert!(!saw_cancel.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn delayed_planned_rotation_after_complete_silently_does_not_exhaust_session() {
+    let server = MockInteractionsServer::start(
+        "int-delayed-rot-after-complete",
+        Arc::new(move |mut ws, _| {
+            Box::pin(async move {
+                let _ = read_client_json(&mut ws).await;
+                send_server_json(&mut ws, json!({ "event_type": "interaction.connected" })).await;
+                while let Some(frame) = read_client_json(&mut ws).await {
+                    if frame["event_type"] == "interaction.complete" {
+                        send_server_json(
+                            &mut ws,
+                            json!({
+                                "event_type": "interaction.completed",
+                                "usage": {
+                                    "total_input_tokens": 50,
+                                    "total_output_tokens": 10,
+                                    "total_tokens": 60
+                                }
+                            }),
+                        )
+                        .await;
+                        break;
+                    }
+                }
+            })
+        }),
+    )
+    .await;
+
+    let model =
+        Arc::new(GeminiInteractionsModel::with_default_model(server.backend())) as BoxedModel;
+    let runner = RealtimeRunner::builder().model(model).build().unwrap();
+    runner.connect().await.unwrap();
+    assert!(matches!(runner.next_event().await, Some(Ok(ServerEvent::SessionCreated { .. }))));
+    assert!(runner.complete_silently().await.unwrap());
+
+    match runner.next_event().await {
+        Some(Ok(ServerEvent::Usage { usage, .. })) => {
+            assert_eq!(usage.total_token_count, Some(60));
+        }
+        other => panic!("expected final Usage after complete_silently, got {other:?}"),
+    }
+    assert!(runner.next_event().await.is_none());
+    assert_eq!(server.ws_connections.load(Ordering::SeqCst), 1);
+}

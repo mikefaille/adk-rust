@@ -706,15 +706,17 @@ impl RealtimeRunner {
             }
         };
 
-        match op(gen_item.session).await {
+        match op(Arc::clone(&gen_item.session)).await {
             Ok(res) => Ok(res),
             Err(err) => {
                 let err_arc = Arc::new(err);
-                let report = FailureReport {
-                    generation: gen_item.id,
-                    cause: RecoveryCause::WriteFailed(err_arc.clone()),
-                };
-                let _ = self.supervisor.report_failure(report).await;
+                if !(gen_item.is_graceful_end() || gen_item.session.is_gracefully_ended()) {
+                    let report = FailureReport {
+                        generation: gen_item.id,
+                        cause: RecoveryCause::WriteFailed(err_arc.clone()),
+                    };
+                    let _ = self.supervisor.report_failure(report).await;
+                }
                 Err(RealtimeError::write_failed(err_arc, DeliveryCertainty::Indeterminate))
             }
         }
@@ -1367,7 +1369,11 @@ impl RealtimeRunner {
                     }
                     gen_item.wait_graceful_end_pending().await;
                     if gen_item.is_graceful_end() || session.is_gracefully_ended() {
-                        self.supervisor.finalize_graceful_end(current_gen_id).await;
+                        if self.supervisor.finalize_graceful_end(current_gen_id).await
+                            && let Some(meter) = &self.meter
+                        {
+                            meter.abandon().await;
+                        }
                         return None;
                     }
                     match self
@@ -1453,7 +1459,10 @@ impl RealtimeRunner {
                     self.event_handler.on_disconnect().await?;
                     break;
                 }
-                Err(err) => return Err(err),
+                Err(err) => {
+                    self.event_handler.on_error(&err).await?;
+                    return Err(err);
+                }
             };
 
             if *watcher.borrow_and_update() != gen_item.id {
@@ -1543,7 +1552,11 @@ impl RealtimeRunner {
                             }
                             gen_item.wait_graceful_end_pending().await;
                             if gen_item.is_graceful_end() || session.is_gracefully_ended() {
-                                self.supervisor.finalize_graceful_end(current_gen_id).await;
+                                if self.supervisor.finalize_graceful_end(current_gen_id).await
+                                    && let Some(meter) = &self.meter
+                                {
+                                    meter.abandon().await;
+                                }
                                 self.event_handler.on_disconnect().await?;
                                 break;
                             }

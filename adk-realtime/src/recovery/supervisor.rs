@@ -97,7 +97,14 @@ impl SessionGeneration {
     }
 
     pub fn is_writable(&self) -> bool {
-        self.write_gate.is_open() && !self.graceful_end_pending.load(Ordering::Acquire)
+        self.write_gate.is_open()
+            && !self.graceful_end_pending.load(Ordering::Acquire)
+            && !self.graceful_end.load(Ordering::Acquire)
+            && !self.session.is_gracefully_ended()
+    }
+
+    pub fn is_graceful_end_pending(&self) -> bool {
+        self.graceful_end_pending.load(Ordering::Acquire)
     }
 
     pub fn begin_graceful_end_pending(&self) -> bool {
@@ -324,10 +331,20 @@ impl ReplacementTxn {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) enum TerminalReason {
     ExplicitClose,
-    Exhausted,
+    Exhausted { terminal_error: Option<RealtimeError> },
+}
+
+fn terminal_error_projection(reason: &TerminalReason) -> RealtimeError {
+    match reason {
+        TerminalReason::ExplicitClose => RealtimeError::SessionClosed,
+        TerminalReason::Exhausted { terminal_error: Some(RealtimeError::InteractionExpired) } => {
+            RealtimeError::InteractionExpired
+        }
+        TerminalReason::Exhausted { .. } => RealtimeError::provider("session exhausted"),
+    }
 }
 
 #[derive(Debug)]
@@ -496,32 +513,61 @@ impl SupervisorCore {
         (next_gen, old_session)
     }
 
-    pub fn terminate_exhausted(&mut self, last_gen: Option<Arc<SessionGeneration>>) {
+    pub fn terminate_exhausted(
+        &mut self,
+        last_gen: Option<Arc<SessionGeneration>>,
+        terminal_error: Option<RealtimeError>,
+    ) {
         self.state = ManagedState::Terminal {
-            reason: TerminalReason::Exhausted,
+            reason: TerminalReason::Exhausted { terminal_error },
             _last_generation: last_gen,
         };
     }
 }
 
+/// Detach a rejected candidate on single-client stateful transports before
+/// falling back to `close()` so each step has its own bounded timeout and a
+/// timeout during `suspend_detached()` still releases the local socket.
+async fn retire_rejected_candidate(candidate: Arc<dyn RealtimeSession>) {
+    let detached = matches!(
+        tokio::time::timeout(Duration::from_secs(2), candidate.suspend_detached()).await,
+        Ok(Ok(true))
+    );
+    if !detached {
+        let _ = tokio::time::timeout(Duration::from_secs(2), candidate.close()).await;
+    }
+}
+
 /// RAII cleanup guard for un-published candidate sessions.
-struct CandidateCleanupGuard(Option<Arc<dyn RealtimeSession>>);
+struct CandidateCleanupGuard {
+    session: Option<Arc<dyn RealtimeSession>>,
+    detach_first: bool,
+}
 
 impl CandidateCleanupGuard {
     fn new(session: Arc<dyn RealtimeSession>) -> Self {
-        Self(Some(session))
+        Self { session: Some(session), detach_first: false }
+    }
+
+    fn mark_detach_first(&mut self) {
+        self.detach_first = true;
     }
 
     fn disarm(&mut self) {
-        self.0.take();
+        self.session.take();
     }
 }
 
 impl Drop for CandidateCleanupGuard {
     fn drop(&mut self) {
-        if let Some(session) = self.0.take() {
+        if let Some(session) = self.session.take() {
+            let detach_first = self.detach_first;
             tokio::spawn(async move {
-                let _ = tokio::time::timeout(Duration::from_secs(2), session.close()).await;
+                if detach_first {
+                    retire_rejected_candidate(session).await;
+                } else {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), session.close()).await;
+                }
             });
         }
     }
@@ -720,7 +766,7 @@ impl RecoverySupervisor {
             ManagedState::Recovering { .. } => TransportStatus::Recovering,
             ManagedState::Terminal { reason, .. } => match reason {
                 TerminalReason::ExplicitClose => TransportStatus::Closed,
-                TerminalReason::Exhausted => TransportStatus::Exhausted,
+                TerminalReason::Exhausted { .. } => TransportStatus::Exhausted,
             },
         }
     }
@@ -764,10 +810,7 @@ impl RecoverySupervisor {
             ManagedState::Uninitialized => Err(RealtimeError::NotConnected),
             ManagedState::Serving { active, .. } => Ok((**active).clone()),
             ManagedState::Recovering { failed, .. } => Ok((**failed).clone()),
-            ManagedState::Terminal { reason, .. } => match reason {
-                TerminalReason::ExplicitClose => Err(RealtimeError::SessionClosed),
-                TerminalReason::Exhausted => Err(RealtimeError::provider("session exhausted")),
-            },
+            ManagedState::Terminal { reason, .. } => Err(terminal_error_projection(reason)),
         }
     }
 
@@ -787,10 +830,7 @@ impl RecoverySupervisor {
                     Err(RealtimeError::NotConnected)
                 }
             }
-            ManagedState::Terminal { reason, .. } => match reason {
-                TerminalReason::ExplicitClose => Err(RealtimeError::SessionClosed),
-                TerminalReason::Exhausted => Err(RealtimeError::provider("session exhausted")),
-            },
+            ManagedState::Terminal { reason, .. } => Err(terminal_error_projection(reason)),
         }
     }
 
@@ -985,14 +1025,17 @@ impl RecoverySupervisor {
         report_generation: u64,
         cause: RecoveryCause,
     ) -> Result<RecoveryOutcome> {
-        let (txn, mut outcome_rx) = {
+        let (txn, mut outcome_rx) = loop {
             let mut core_guard = self.core.write().await;
             let SupervisorCore { state, next_txn_id, .. } = &mut *core_guard;
             match state {
                 ManagedState::Terminal { reason, .. } => {
                     return match reason {
                         TerminalReason::ExplicitClose => Err(RealtimeError::SessionClosed),
-                        TerminalReason::Exhausted => Ok(RecoveryOutcome::Exhausted),
+                        TerminalReason::Exhausted {
+                            terminal_error: Some(RealtimeError::InteractionExpired),
+                        } => Err(RealtimeError::InteractionExpired),
+                        TerminalReason::Exhausted { .. } => Ok(RecoveryOutcome::Exhausted),
                     };
                 }
                 ManagedState::Uninitialized => return Err(RealtimeError::NotConnected),
@@ -1012,9 +1055,18 @@ impl RecoverySupervisor {
                             report_generation, active.id
                         )));
                     }
+                    if active.is_graceful_end_pending() {
+                        let wait_gen = Arc::clone(active);
+                        drop(core_guard);
+                        wait_gen.wait_graceful_end_pending().await;
+                        continue;
+                    }
+                    if active.is_graceful_end() || active.session.is_gracefully_ended() {
+                        return Ok(RecoveryOutcome::Stale(active.session.clone()));
+                    }
 
                     if let Some(existing_planned) = planned {
-                        (Arc::clone(existing_planned), existing_planned.outcome_rx.clone())
+                        break (Arc::clone(existing_planned), existing_planned.outcome_rx.clone());
                     } else {
                         let policy_deadline = tokio::time::Instant::now() + self.policy.deadline();
                         let deadline = match &cause {
@@ -1059,7 +1111,7 @@ impl RecoverySupervisor {
                                 txn: Arc::clone(&txn),
                             };
                             self.spawn_replacement_worker(active_arc, Arc::clone(&txn));
-                            (txn, rx)
+                            break (txn, rx);
                         } else {
                             let phase =
                                 ReplacementPhase::Planned { cause: cause.clone(), deadline };
@@ -1068,7 +1120,7 @@ impl RecoverySupervisor {
                             let rx = txn.outcome_rx.clone();
                             *planned = Some(Arc::clone(&txn));
                             self.spawn_replacement_worker(active_arc, Arc::clone(&txn));
-                            (txn, rx)
+                            break (txn, rx);
                         }
                     }
                 }
@@ -1087,7 +1139,10 @@ impl RecoverySupervisor {
                 ManagedState::Terminal { reason, .. } => {
                     return match reason {
                         TerminalReason::ExplicitClose => Err(RealtimeError::SessionClosed),
-                        TerminalReason::Exhausted => Ok(RecoveryOutcome::Exhausted),
+                        TerminalReason::Exhausted {
+                            terminal_error: Some(RealtimeError::InteractionExpired),
+                        } => Err(RealtimeError::InteractionExpired),
+                        TerminalReason::Exhausted { .. } => Ok(RecoveryOutcome::Exhausted),
                     };
                 }
                 ManagedState::Uninitialized => return Err(RealtimeError::NotConnected),
@@ -1229,9 +1284,16 @@ impl RecoverySupervisor {
             };
 
             if recovery_impl.classify(initial_phase.cause()) == RecoveryDisposition::Fatal {
-                let err = RealtimeError::provider(
-                    "fatal recovery cause detected; performing zero provider attempts",
-                );
+                let err = match initial_phase.cause() {
+                    RecoveryCause::ReadFailed(e) | RecoveryCause::WriteFailed(e)
+                        if matches!(e.as_ref(), RealtimeError::InteractionExpired) =>
+                    {
+                        RealtimeError::InteractionExpired
+                    }
+                    _ => RealtimeError::provider(
+                        "fatal recovery cause detected; performing zero provider attempts",
+                    ),
+                };
                 tracing::warn!(generation = originating_gen.id, err = %err, "fatal cause classification");
                 let ctx = AttemptContext {
                     originating_gen_id: originating_gen.id,
@@ -1574,10 +1636,7 @@ impl RecoverySupervisor {
                         "worker exiting loop with authoritative Recovering; defensive terminalization"
                     );
                     let last_gen = Arc::clone(failed);
-                    core_guard.state = ManagedState::Terminal {
-                        reason: TerminalReason::Exhausted,
-                        _last_generation: Some(last_gen),
-                    };
+                    core_guard.terminate_exhausted(Some(last_gen), None);
                     let _ = txn.outcome_tx.send(Some(Err(RealtimeError::provider(
                         "recovery exhausted: worker loop completed without terminalization",
                     ))));
@@ -1635,7 +1694,16 @@ impl RecoverySupervisor {
                     {
                         match result {
                             Ok(recovered) => {
-                                if let Some(expected_rev) = ctx.expected_revision
+                                if active.is_graceful_end() || active.session.is_gracefully_ended()
+                                {
+                                    *planned = None;
+                                    if let Some(ref mut cg) = candidate_guard {
+                                        cg.mark_detach_first();
+                                    }
+                                    candidate_to_detach_for_retry = Some(recovered.session.clone());
+                                    final_outcome_to_send = Some(Err(RealtimeError::SessionClosed));
+                                    transition = AttemptTransition::KeepServing;
+                                } else if let Some(expected_rev) = ctx.expected_revision
                                     && config.revision != expected_rev
                                 {
                                     tracing::warn!(
@@ -1644,7 +1712,7 @@ impl RecoverySupervisor {
                                         "candidate publication rejected: stale config revision"
                                     );
                                     if let Some(ref mut cg) = candidate_guard {
-                                        cg.disarm();
+                                        cg.mark_detach_first();
                                     }
                                     candidate_to_detach_for_retry = Some(recovered.session.clone());
                                     *planned = None;
@@ -1706,7 +1774,7 @@ impl RecoverySupervisor {
                                     );
                                     if ctx.is_exhausted() {
                                         let last_gen = Arc::clone(failed);
-                                        core_guard.terminate_exhausted(Some(last_gen));
+                                        core_guard.terminate_exhausted(Some(last_gen), None);
                                         let err = RealtimeError::config(
                                             "recovery exhausted: stale config revision on final attempt",
                                         );
@@ -1714,7 +1782,7 @@ impl RecoverySupervisor {
                                         transition = AttemptTransition::Terminal;
                                     } else {
                                         if let Some(ref mut cg) = candidate_guard {
-                                            cg.disarm();
+                                            cg.mark_detach_first();
                                         }
                                         candidate_to_detach_for_retry =
                                             Some(recovered.session.clone());
@@ -1775,7 +1843,8 @@ impl RecoverySupervisor {
                                         "managed recovery going terminal"
                                     );
                                     let last_gen = Arc::clone(failed);
-                                    core_guard.terminate_exhausted(Some(last_gen));
+                                    core_guard
+                                        .terminate_exhausted(Some(last_gen), Some(err.clone()));
                                     final_outcome_to_send = Some(Err(err));
                                     transition = AttemptTransition::Terminal;
                                 } else {
@@ -1789,14 +1858,12 @@ impl RecoverySupervisor {
         }
 
         if let Some(candidate) = candidate_to_detach_for_retry {
-            // Detach instead of cancelling so a retry on a single-client stateful
-            // interaction can re-attach to the same server-side interaction ID.
-            let _ = tokio::time::timeout(Duration::from_secs(2), async move {
-                if !matches!(candidate.suspend_detached().await, Ok(true)) {
-                    let _ = candidate.close().await;
-                }
-            })
-            .await;
+            // Keep `candidate_guard` armed with `detach_first = true` while
+            // awaiting retirement so cancellation still runs bounded detach-then-close.
+            retire_rejected_candidate(candidate).await;
+            if let Some(ref mut cg) = candidate_guard {
+                cg.disarm();
+            }
         }
 
         if let Some(next_gen) = published_next_gen {
@@ -1893,24 +1960,18 @@ impl RecoverySupervisor {
                     ));
                 }
                 ManagedState::Terminal { reason, .. } => {
-                    let cause = match reason {
-                        TerminalReason::ExplicitClose => RealtimeError::SessionClosed,
-                        TerminalReason::Exhausted => RealtimeError::provider("session exhausted"),
-                    };
+                    let cause = terminal_error_projection(reason);
                     return Err(RealtimeError::write_failed(
                         Arc::new(cause),
                         crate::recovery::DeliveryCertainty::NotAttempted,
                     ));
                 }
-                ManagedState::Serving { active, planned } => {
+                ManagedState::Serving { active, .. } => {
                     if !active.is_writable() || !active.begin_graceful_end_pending() {
                         return Err(RealtimeError::write_failed(
                             Arc::new(RealtimeError::NotConnected),
                             crate::recovery::DeliveryCertainty::NotAttempted,
                         ));
-                    }
-                    if let Some(p) = planned.take() {
-                        p.cancel_token.cancel();
                     }
                     Arc::clone(active)
                 }
@@ -1921,8 +1982,12 @@ impl RecoverySupervisor {
             PendingGracefulEndGuard { generation: Some(Arc::clone(&active_arc)) };
         match op(Arc::clone(&active_arc.session)).await {
             Ok(true) => {
+                // Commit atomically on the captured generation before any further
+                // `.await` so cancellation during lock contention cannot strand
+                // `graceful_end_pending` or lose the confirmed graceful end.
+                active_arc.commit_graceful_end();
                 rollback_guard.generation = None;
-                self.mark_generation_gracefully_ended(active_arc.id).await;
+                self.cancel_planned_for_generation(active_arc.id).await;
                 Ok(true)
             }
             Ok(false) => {
@@ -1939,21 +2004,20 @@ impl RecoverySupervisor {
         }
     }
 
-    async fn mark_generation_gracefully_ended(&self, gen_id: u64) {
+    async fn cancel_planned_for_generation(&self, gen_id: u64) {
         let mut core = self.core.write().await;
         if let ManagedState::Serving { active, planned } = &mut core.state
             && active.id == gen_id
+            && let Some(p) = planned.take()
         {
-            active.commit_graceful_end();
-            if let Some(p) = planned.take() {
-                p.cancel_token.cancel();
-            }
+            p.cancel_token.cancel();
         }
     }
 
     /// Finalize a generation that already ended gracefully once its event queue
-    /// has been drained to EOF.
-    pub(crate) async fn finalize_graceful_end(&self, gen_id: u64) {
+    /// has been drained to EOF. Returns `true` when this call transitioned
+    /// `gen_id` into `Terminal`.
+    pub(crate) async fn finalize_graceful_end(&self, gen_id: u64) -> bool {
         let mut core = self.core.write().await;
         if let ManagedState::Serving { active, planned } = &mut core.state
             && active.id == gen_id
@@ -1967,7 +2031,9 @@ impl RecoverySupervisor {
                 reason: TerminalReason::ExplicitClose,
                 _last_generation: None,
             };
+            return true;
         }
+        false
     }
 }
 
@@ -3940,5 +4006,147 @@ mod tests {
         barrier.release();
         let _ = reactive_task.await;
         let _ = resumption_task.await;
+    }
+
+    #[tokio::test]
+    async fn planned_replacement_after_graceful_end_returns_stale_without_recovering() {
+        struct DetachRecovery;
+        #[async_trait]
+        impl RealtimeRecovery for DetachRecovery {
+            fn classify(&self, _cause: &RecoveryCause) -> RecoveryDisposition {
+                RecoveryDisposition::Recoverable
+            }
+            fn requires_detach_before_attach(&self) -> bool {
+                true
+            }
+            async fn recover(&self, _ctx: RecoveryContext<'_>) -> Result<RecoveredSession> {
+                panic!("recover must not be called on a gracefully ended generation");
+            }
+        }
+
+        let policy = RecoveryPolicy::default();
+        let config = Arc::new(tokio::sync::RwLock::new(crate::config::RealtimeConfig::default()));
+        let initial_session = Arc::new(MockSession {
+            id: "gen-0".to_string(),
+            recovery: Some(Arc::new(DetachRecovery)),
+        });
+        let supervisor = RecoverySupervisor::with_initial_session(policy, config, initial_session);
+        let gen0 = supervisor.get_active_generation().await.unwrap();
+        gen0.commit_graceful_end();
+
+        let outcome = supervisor
+            .execute_planned_replacement(
+                0,
+                RecoveryCause::PlannedRotation { time_left: Some("30s".to_string()) },
+            )
+            .await
+            .expect("planned rotation after graceful end must return Stale");
+        assert!(matches!(outcome, RecoveryOutcome::Stale(_)));
+        assert!(matches!(supervisor.core.read().await.state, ManagedState::Serving { .. }));
+    }
+
+    #[tokio::test]
+    async fn unsupported_complete_silently_preserves_inflight_planned_rotation() {
+        let policy = RecoveryPolicy::default();
+        let config = Arc::new(tokio::sync::RwLock::new(crate::config::RealtimeConfig::default()));
+        let initial_session = Arc::new(MockSession { id: "gen-0".to_string(), recovery: None });
+        let supervisor = RecoverySupervisor::with_initial_session(policy, config, initial_session);
+        let txn = Arc::new(ReplacementTxn::new(
+            1,
+            1,
+            ReplacementPhase::Planned {
+                cause: RecoveryCause::PlannedRotation { time_left: Some("30s".to_string()) },
+                deadline: tokio::time::Instant::now() + Duration::from_secs(10),
+            },
+        ));
+        {
+            let mut core = supervisor.core.write().await;
+            if let ManagedState::Serving { planned, .. } = &mut core.state {
+                *planned = Some(Arc::clone(&txn));
+            }
+        }
+
+        // MockSession inherits default `complete_silently() -> Ok(false)`.
+        assert!(!supervisor.complete_silently().await.unwrap());
+        assert!(
+            !txn.cancel_token.is_cancelled(),
+            "Ok(false) must not cancel an in-flight planned rotation"
+        );
+        let core = supervisor.core.read().await;
+        assert!(matches!(&core.state, ManagedState::Serving { planned: Some(p), .. } if p.id == 1));
+    }
+
+    #[tokio::test]
+    async fn retire_rejected_candidate_falls_back_to_close_on_detach_timeout() {
+        struct HangingDetachSession {
+            closed: Arc<AtomicBool>,
+        }
+        #[async_trait]
+        impl RealtimeSession for HangingDetachSession {
+            fn session_id(&self) -> &str {
+                "hang"
+            }
+            fn is_connected(&self) -> bool {
+                true
+            }
+            async fn send_audio(&self, _audio: &AudioChunk) -> Result<()> {
+                Ok(())
+            }
+            async fn send_audio_base64(&self, _audio_base64: &str) -> Result<()> {
+                Ok(())
+            }
+            async fn send_text(&self, _text: &str) -> Result<()> {
+                Ok(())
+            }
+            async fn send_tool_response(&self, _response: ToolResponse) -> Result<()> {
+                Ok(())
+            }
+            async fn commit_audio(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn clear_audio(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn create_response(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn interrupt(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn send_event(&self, _event: ClientEvent) -> Result<()> {
+                Ok(())
+            }
+            async fn next_event(&self) -> Option<Result<ServerEvent>> {
+                None
+            }
+            fn events(
+                &self,
+            ) -> std::pin::Pin<Box<dyn futures::Stream<Item = Result<ServerEvent>> + Send + '_>>
+            {
+                Box::pin(futures::stream::empty())
+            }
+            async fn suspend_detached(&self) -> Result<bool> {
+                futures::future::pending().await
+            }
+            async fn close(&self) -> Result<()> {
+                self.closed.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            async fn mutate_context(
+                &self,
+                config: crate::config::RealtimeConfig,
+            ) -> Result<crate::session::ContextMutationOutcome> {
+                Ok(crate::session::ContextMutationOutcome::RequiresResumption(Box::new(config)))
+            }
+        }
+
+        let closed = Arc::new(AtomicBool::new(false));
+        let candidate: Arc<dyn RealtimeSession> =
+            Arc::new(HangingDetachSession { closed: Arc::clone(&closed) });
+        retire_rejected_candidate(candidate).await;
+        assert!(
+            closed.load(Ordering::SeqCst),
+            "timeout in suspend_detached must still invoke close()"
+        );
     }
 }

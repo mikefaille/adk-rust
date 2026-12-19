@@ -402,13 +402,21 @@ impl RealtimePricing {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PendingIncrementalUsage {
+    usage: RealtimeUsage,
+    cost_micro_usd: Option<u64>,
+}
+
 #[derive(Debug, Default)]
 struct CumulativeBaselineState {
     last_reconnected_epoch: u64,
     last_usage: Option<RealtimeUsage>,
     /// Unsettled incremental usage carried forward across a transient spend-ledger
     /// commit failure so non-cumulative usage reports are never silently lost.
-    pending_incremental: Option<RealtimeUsage>,
+    /// Each report's cost is computed before merging so optional modality
+    /// breakdowns cannot distort fallback pricing across retries.
+    pending_incremental: Option<PendingIncrementalUsage>,
 }
 
 /// Meters the responses of one session in the run's spend ledger.
@@ -533,6 +541,7 @@ impl ResponseMeter {
         let mut state_guard: Option<tokio::sync::MutexGuard<'_, CumulativeBaselineState>> = None;
         let mut cumulative_to_store = None;
         let mut incremental_to_retry = None;
+        let mut precomputed_cost_micro_usd: Option<u64> = None;
         let usage = match reported {
             Some(current) if is_cumulative => {
                 let guard = self.cumulative_state.lock().await;
@@ -548,16 +557,26 @@ impl ResponseMeter {
             }
             Some(current) => {
                 let guard = self.cumulative_state.lock().await;
-                let combined = match guard.pending_incremental {
-                    Some(pending) => pending.saturating_add(current),
-                    None => current,
+                let current_cost = self.pricing.map(|pricing| pricing.cost_micro_usd(&current));
+                let pending = match guard.pending_incremental {
+                    Some(prev) => PendingIncrementalUsage {
+                        usage: prev.usage.saturating_add(current),
+                        cost_micro_usd: prev
+                            .cost_micro_usd
+                            .zip(current_cost)
+                            .map(|(a, b)| a.saturating_add(b)),
+                    },
+                    None => {
+                        PendingIncrementalUsage { usage: current, cost_micro_usd: current_cost }
+                    }
                 };
-                if combined.is_zero() {
+                if pending.usage.is_zero() {
                     return Ok(None);
                 }
                 state_guard = Some(guard);
-                incremental_to_retry = Some(combined);
-                Some(combined)
+                precomputed_cost_micro_usd = pending.cost_micro_usd;
+                incremental_to_retry = Some(pending);
+                Some(pending.usage)
             }
             None => None,
         };
@@ -566,7 +585,10 @@ impl ResponseMeter {
             None => self.reserve().await?,
         };
         let metadata = usage.map(|usage| {
-            usage.to_usage_metadata(self.pricing.map(|pricing| pricing.cost_usd(&usage)))
+            let cost_usd = precomputed_cost_micro_usd
+                .map(|micro| micro as f64 / 1_000_000.0)
+                .or_else(|| self.pricing.map(|pricing| pricing.cost_usd(&usage)));
+            usage.to_usage_metadata(cost_usd)
         });
         let observed = LlmResponse {
             usage_metadata: metadata.clone(),
@@ -1018,5 +1040,58 @@ mod tests {
         let third = meter.end_usage(&inc3).await.unwrap().unwrap();
         assert_eq!(third.total_token_count, 250_000);
         assert_eq!(ledger.spent(&key, SpendPeriod::Day).await.unwrap(), 1_750_000);
+    }
+
+    #[tokio::test]
+    async fn pending_incremental_preserves_per_report_pricing_with_mixed_cached_details() {
+        let ledger = Arc::new(FlakyCommitLedger {
+            inner: InMemorySpendLedger::new(SpendLimits::new()),
+            fail_commit: std::sync::atomic::AtomicBool::new(true),
+        });
+        let config = RunConfig::builder().spend_ledger(ledger.clone()).build();
+        let pricing = RealtimePricing {
+            input_text_micro_usd_per_million: 1_000_000,
+            cached_input_micro_usd_per_million: 100_000,
+            ..RealtimePricing::default()
+        };
+        let meter =
+            ResponseMeter::for_run(&config, "voice", "agent", "gemini-live-1", Some(pricing))
+                .unwrap();
+        let key = SpendKey::org("voice").with_vendor("gemini");
+
+        // Report A: 100_000 text tokens + 20_000 cached tokens, NO cached modality breakdown.
+        // True cost = 80_000 uncached (80_000 uUSD) + 20_000 cached (2_000 uUSD) = 82_000 uUSD.
+        let inc_a = EventUsage {
+            prompt_token_count: Some(100_000),
+            response_token_count: Some(0),
+            total_token_count: Some(100_000),
+            cached_content_token_count: Some(20_000),
+            prompt_tokens_details: Some(vec![crate::events::ModalityTokenCount {
+                modality: Some("TEXT".into()),
+                token_count: Some(100_000),
+            }]),
+            cache_tokens_details: None,
+            response_tokens_details: None,
+            tool_use_prompt_token_count: None,
+            tool_use_prompt_tokens_details: None,
+            thoughts_token_count: None,
+            cumulative: false,
+        };
+        assert!(meter.end_usage(&inc_a).await.unwrap().is_none());
+
+        // Report B: same token counts WITH cached TEXT breakdown (20_000).
+        // True combined cost = 2 * 82_000 = 164_000 uUSD (160k uncached + 40k cached),
+        // NOT 180_000 + 4_000 = 184_000 uUSD from merging optional breakdowns first.
+        ledger.fail_commit.store(false, std::sync::atomic::Ordering::SeqCst);
+        let inc_b = EventUsage {
+            cache_tokens_details: Some(vec![crate::events::ModalityTokenCount {
+                modality: Some("TEXT".into()),
+                token_count: Some(20_000),
+            }]),
+            ..inc_a
+        };
+        let settled = meter.end_usage(&inc_b).await.unwrap().unwrap();
+        assert_eq!(ledger.spent(&key, SpendPeriod::Day).await.unwrap(), 164_000);
+        assert_eq!(settled.cost, Some(0.164));
     }
 }

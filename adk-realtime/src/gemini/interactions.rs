@@ -60,7 +60,7 @@ use parking_lot::Mutex as ParkingMutex;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Map, Value, json};
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex, mpsc, watch};
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -105,15 +105,112 @@ const COMPLETE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITER_ENQUEUE_TIMEOUT: Duration = Duration::from_millis(500);
 const WRITER_JOIN_TIMEOUT: Duration = Duration::from_secs(1);
 
-const DISPOSITION_ACTIVE: u8 = 0;
-const DISPOSITION_COMPLETED: u8 = 1;
-const DISPOSITION_DETACHED: u8 = 2;
-const DISPOSITION_CANCELLED: u8 = 3;
-/// Transport detached transiently during single-client recovery handoff:
-/// `close()` skips `interaction.cancel` (protecting the shared `interaction.id`),
-/// while `RealtimeRecovery::classify()` remains eligible for retries if the
-/// replacement `attach` attempt fails transiently.
-const DISPOSITION_HANDOFF: u8 = 4;
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LifecyclePhase {
+    Active = 0,
+    CompletingPending = 1,
+    Completed = 2,
+    DetachingPending = 3,
+    Detached = 4,
+    /// Transport detached transiently during single-client recovery handoff:
+    /// `close()` skips `interaction.cancel` (protecting the shared `interaction.id`),
+    /// while `RealtimeRecovery::classify()` remains eligible for retries if the
+    /// replacement `attach` attempt fails transiently.
+    Handoff = 5,
+    Cancelled = 6,
+}
+
+impl LifecyclePhase {
+    fn from_u8(raw: u8) -> Self {
+        match raw {
+            0 => Self::Active,
+            1 => Self::CompletingPending,
+            2 => Self::Completed,
+            3 => Self::DetachingPending,
+            4 => Self::Detached,
+            5 => Self::Handoff,
+            _ => Self::Cancelled,
+        }
+    }
+}
+
+struct OutboundCommand {
+    message: Message,
+    ack: Option<oneshot::Sender<Result<()>>>,
+}
+
+impl OutboundCommand {
+    fn unacked(message: Message) -> Self {
+        Self { message, ack: None }
+    }
+}
+
+/// Cancel-safe guard for `complete_silently()` and `suspend_detached()`.
+///
+/// If dropped before disarming:
+/// - before enqueue (`enqueued == false`): rolls `pending -> Active` so a
+///   cancelled call before anything reached the writer stays reusable;
+/// - after enqueue (`enqueued == true`): transitions `pending -> Cancelled`,
+///   marks the transport disconnected, and wakes blocked readers so no
+///   uncertain command is replayed or falsely reported as gracefully ended.
+struct LifecycleSendGuard {
+    phase: Arc<AtomicU8>,
+    connected: Arc<AtomicBool>,
+    reader_cancel: CancellationToken,
+    pending: LifecyclePhase,
+    enqueued: bool,
+    armed: bool,
+}
+
+impl LifecycleSendGuard {
+    fn new(session: &GeminiInteractionsSession, pending: LifecyclePhase) -> Self {
+        Self {
+            phase: Arc::clone(&session.close_disposition),
+            connected: Arc::clone(&session.connected),
+            reader_cancel: session.reader_cancel.clone(),
+            pending,
+            enqueued: false,
+            armed: true,
+        }
+    }
+
+    fn mark_enqueued(&mut self) {
+        self.enqueued = true;
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for LifecycleSendGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if !self.enqueued {
+            let _ = self.phase.compare_exchange(
+                self.pending as u8,
+                LifecyclePhase::Active as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        } else if self
+            .phase
+            .compare_exchange(
+                self.pending as u8,
+                LifecyclePhase::Cancelled as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            self.connected.store(false, Ordering::SeqCst);
+            self.reader_cancel.cancel();
+        }
+    }
+}
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type WsSink = SplitSink<WsStream, Message>;
@@ -378,10 +475,11 @@ pub struct GeminiInteractionsSession {
     server_ended_cleanly: Arc<AtomicBool>,
     cancel_token: Arc<Mutex<CancellationToken>>,
     reader_cancel: CancellationToken,
-    outbound_tx: mpsc::Sender<Message>,
+    outbound_tx: mpsc::Sender<OutboundCommand>,
     writer_task: Arc<Mutex<Option<JoinHandle<()>>>>,
-    receiver: Arc<Mutex<WsSource>>,
+    receiver: Arc<Mutex<Option<WsSource>>>,
     event_queue: Arc<ParkingMutex<VecDeque<ServerEvent>>>,
+    drain_error: Arc<ParkingMutex<Option<RealtimeError>>>,
     terminal_clean: Arc<AtomicBool>,
     last_disconnect: Arc<ParkingMutex<Option<DisconnectReason>>>,
     stream_state: Arc<ParkingMutex<StreamState>>,
@@ -600,14 +698,15 @@ impl GeminiInteractionsSession {
             connected,
             connected_ack_seen: Arc::new(AtomicBool::new(true)),
             expired: Arc::new(AtomicBool::new(false)),
-            close_disposition: Arc::new(AtomicU8::new(DISPOSITION_ACTIVE)),
+            close_disposition: Arc::new(AtomicU8::new(LifecyclePhase::Active as u8)),
             server_ended_cleanly: Arc::new(AtomicBool::new(false)),
             cancel_token: Arc::new(Mutex::new(cancel_token)),
             reader_cancel: CancellationToken::new(),
             outbound_tx,
             writer_task: Arc::new(Mutex::new(Some(writer_task))),
-            receiver: Arc::new(Mutex::new(source)),
+            receiver: Arc::new(Mutex::new(Some(source))),
             event_queue: Arc::new(ParkingMutex::new(VecDeque::new())),
+            drain_error: Arc::new(ParkingMutex::new(None)),
             terminal_clean: Arc::new(AtomicBool::new(false)),
             last_disconnect: Arc::new(ParkingMutex::new(None)),
             stream_state: Arc::new(ParkingMutex::new(StreamState::default())),
@@ -669,8 +768,23 @@ impl GeminiInteractionsSession {
             && !state.has_open_user_transcript()
     }
 
+    fn lifecycle_phase(&self) -> LifecyclePhase {
+        LifecyclePhase::from_u8(self.close_disposition.load(Ordering::Acquire))
+    }
+
+    fn cas_lifecycle_phase(
+        &self,
+        from: LifecyclePhase,
+        to: LifecyclePhase,
+    ) -> std::result::Result<(), LifecyclePhase> {
+        self.close_disposition
+            .compare_exchange(from as u8, to as u8, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| ())
+            .map_err(LifecyclePhase::from_u8)
+    }
+
     async fn send_json(&self, payload: &Value) -> Result<()> {
-        if self.close_disposition.load(Ordering::Acquire) != DISPOSITION_ACTIVE {
+        if self.lifecycle_phase() != LifecyclePhase::Active {
             return Err(RealtimeError::SessionClosed);
         }
         if !self.connected.load(Ordering::Acquire) {
@@ -678,29 +792,46 @@ impl GeminiInteractionsSession {
         }
         let text = serde_json::to_string(payload)?;
         self.outbound_tx
-            .send(Message::Text(text.into()))
+            .send(OutboundCommand::unacked(Message::Text(text.into())))
             .await
             .map_err(|_| RealtimeError::connection("outbound WebSocket writer channel closed"))
     }
 
-    async fn send_control_frame(&self, event_type: &str) -> Result<()> {
+    async fn send_confirmed_control_frame(
+        &self,
+        guard: &mut LifecycleSendGuard,
+        event_type: &str,
+    ) -> Result<()> {
         if !self.connected.load(Ordering::Acquire) {
             return Err(RealtimeError::NotConnected);
         }
         let payload = json!({ "event_type": event_type });
         let text = serde_json::to_string(&payload)?;
-        match tokio::time::timeout(
-            WRITER_ENQUEUE_TIMEOUT,
-            self.outbound_tx.send(Message::Text(text.into())),
-        )
-        .await
-        {
-            Ok(Ok(())) => Ok(()),
+        let (ack_tx, ack_rx) = oneshot::channel();
+        let cmd = OutboundCommand { message: Message::Text(text.into()), ack: Some(ack_tx) };
+        match tokio::time::timeout(WRITER_ENQUEUE_TIMEOUT, self.outbound_tx.send(cmd)).await {
+            Ok(Ok(())) => {
+                guard.mark_enqueued();
+            }
+            Ok(Err(_)) => {
+                return Err(RealtimeError::connection(format!(
+                    "outbound WebSocket writer channel closed before sending {event_type}"
+                )));
+            }
+            Err(_) => {
+                return Err(RealtimeError::Timeout(format!(
+                    "timed out enqueueing {event_type} control frame"
+                )));
+            }
+        }
+        match tokio::time::timeout(WRITER_JOIN_TIMEOUT, ack_rx).await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(err))) => Err(err),
             Ok(Err(_)) => Err(RealtimeError::connection(format!(
-                "outbound WebSocket writer channel closed before sending {event_type}"
+                "outbound WebSocket writer terminated before flushing {event_type}"
             ))),
             Err(_) => Err(RealtimeError::Timeout(format!(
-                "timed out enqueueing {event_type} control frame"
+                "timed out waiting for writer to flush {event_type}"
             ))),
         }
     }
@@ -710,7 +841,7 @@ impl GeminiInteractionsSession {
         if let Ok(text) = serde_json::to_string(&payload) {
             let _ = tokio::time::timeout(
                 WRITER_ENQUEUE_TIMEOUT,
-                self.outbound_tx.send(Message::Text(text.into())),
+                self.outbound_tx.send(OutboundCommand::unacked(Message::Text(text.into()))),
             )
             .await;
         }
@@ -718,7 +849,12 @@ impl GeminiInteractionsSession {
 
     async fn shutdown_writer(&self) {
         self.connected.store(false, Ordering::SeqCst);
-        let enqueued_close = self.outbound_tx.try_send(Message::Close(None)).is_ok();
+        let enqueued_close =
+            self.outbound_tx.try_send(OutboundCommand::unacked(Message::Close(None))).is_ok();
+
+        // Wake any blocked `receive_raw()` reader before locking `self.receiver`
+        // below so shutting down can never stall behind a reader holding the lock.
+        self.reader_cancel.cancel();
 
         // Let the writer task flush any queued control frame (`interaction.disconnect` /
         // `interaction.cancel`) followed by `Message::Close` before cancelling its select!.
@@ -733,30 +869,26 @@ impl GeminiInteractionsSession {
                         "Gemini Live Interactions writer task stalled during shutdown; aborting"
                     );
                     handle.abort();
+                    let _ = handle.await;
                 }
             }
         } else {
             self.cancel_token.lock().await.cancel();
         }
-        // Unconditionally wake any blocked `receive_raw()` reader: `SplitSink` and
-        // `SplitStream` share the socket via `BiLock`, so dropping the writer alone
-        // cannot wake a reader stalled on an unresponsive peer.
-        self.reader_cancel.cancel();
+        drop(writer_task);
+
+        // Drop the `SplitStream` half deterministically once the writer task has
+        // stopped so both `BiLock` halves release the underlying TLS/TCP socket
+        // even if `ManagedState::Terminal` retains this session struct.
+        *self.receiver.lock().await = None;
     }
 
     /// Detach the current transport cleanly before handing the same
     /// `interaction_id` over to a replacement WebSocket (Live Interactions
     /// enforces a single active client per interaction).
     async fn detach_for_handoff(&self) {
-        let transitioned = self
-            .close_disposition
-            .compare_exchange(
-                DISPOSITION_ACTIVE,
-                DISPOSITION_HANDOFF,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok();
+        let transitioned =
+            self.cas_lifecycle_phase(LifecyclePhase::Active, LifecyclePhase::Handoff).is_ok();
         if transitioned && self.connected.load(Ordering::Acquire) {
             self.send_control_best_effort("interaction.disconnect").await;
         }
@@ -768,13 +900,27 @@ impl GeminiInteractionsSession {
     }
 
     /// Parses one raw text frame received during [`RealtimeSession::complete_silently`]
-    /// drain, buffering any usage payload and returning `true` once the server
-    /// confirms terminal completion or cancellation.
-    fn handle_complete_drain_frame(&self, text: &str) -> bool {
+    /// drain, buffering any usage payload and returning `Ok(true)` once the server
+    /// confirms terminal completion or cancellation, or `Err(err)` when the server
+    /// rejects completion with a JSON `error` frame.
+    fn handle_complete_drain_frame(&self, text: &str) -> Result<bool> {
         let Ok(value) = serde_json::from_str::<Value>(text) else {
-            return false;
+            return Ok(false);
         };
         let etype = value.get("event_type").and_then(Value::as_str).unwrap_or_default();
+        if etype == "error" {
+            let err = classify_wire_error(&value);
+            if matches!(err, RealtimeError::InteractionExpired) {
+                self.expired.store(true, Ordering::Release);
+            }
+            let mut slot = self.drain_error.lock();
+            if slot.is_none() {
+                *slot = Some(err.clone());
+            }
+            drop(slot);
+            self.mark_drain_terminal();
+            return Err(err);
+        }
         if matches!(
             etype,
             "interaction.completed"
@@ -801,18 +947,30 @@ impl GeminiInteractionsSession {
             "interaction.completed" | "interaction.cancelled" | "interaction.canceled"
         );
         if is_terminal {
+            let terminal_phase = if etype == "interaction.completed" {
+                LifecyclePhase::Completed
+            } else if self.lifecycle_phase() == LifecyclePhase::CompletingPending {
+                // Under low+ thinking, `complete_silently()` sends `interaction.cancel`
+                // and expects `interaction.cancelled` as its clean terminal confirmation.
+                LifecyclePhase::Completed
+            } else {
+                LifecyclePhase::Cancelled
+            };
+            let _ = self.cas_lifecycle_phase(LifecyclePhase::CompletingPending, terminal_phase);
+            let _ = self.cas_lifecycle_phase(LifecyclePhase::Active, terminal_phase);
             self.server_ended_cleanly.store(true, Ordering::Release);
             self.mark_drain_terminal();
         }
-        is_terminal
+        Ok(is_terminal)
     }
 
     /// Processes one decoded JSON text frame inside [`Self::receive_raw`].
     ///
-    /// When `complete_silently()` has already transitioned `close_disposition` to
-    /// `DISPOSITION_COMPLETED`, routes frames through [`Self::handle_complete_drain_frame`]
-    /// so in-flight `AudioDelta`/`TranscriptDelta` frames are dropped immediately while
-    /// usage and terminal completion still flush cleanly.
+    /// When `complete_silently()` has transitioned `close_disposition` into
+    /// `CompletingPending` or `Completed`, routes frames through
+    /// [`Self::handle_complete_drain_frame`] so in-flight `AudioDelta`/`TranscriptDelta`
+    /// frames are dropped immediately while usage, errors, and terminal completion
+    /// still propagate cleanly.
     ///
     /// Returns:
     /// - `Ok(Some(Some(event)))` -> deliver `event` to caller;
@@ -820,8 +978,11 @@ impl GeminiInteractionsSession {
     /// - `Ok(None)` -> frame produced no immediate output, continue reading;
     /// - `Err(err)` -> deliver protocol/expired error to caller.
     fn process_incoming_text(&self, text: &str) -> Result<Option<Option<ServerEvent>>> {
-        if self.close_disposition.load(Ordering::Acquire) == DISPOSITION_COMPLETED {
-            let is_terminal = self.handle_complete_drain_frame(text);
+        if matches!(
+            self.lifecycle_phase(),
+            LifecyclePhase::CompletingPending | LifecyclePhase::Completed
+        ) {
+            let is_terminal = self.handle_complete_drain_frame(text)?;
             if is_terminal {
                 self.terminal_clean.store(true, Ordering::Release);
             }
@@ -866,13 +1027,29 @@ impl GeminiInteractionsSession {
             return None;
         }
 
-        let mut rx = self.receiver.lock().await;
+        let mut rx_guard = self.receiver.lock().await;
+        // Recheck buffered usage and terminal state after acquiring the receiver:
+        // `complete_silently()` may have drained final `Usage` and released the
+        // lock while this reader was waiting.
+        if let Some(event) = self.event_queue.lock().pop_front() {
+            return Some(Ok(event));
+        }
+        if self.terminal_clean.swap(false, Ordering::AcqRel) {
+            *rx_guard = None;
+            self.connected.store(false, Ordering::SeqCst);
+            return None;
+        }
+        let rx = rx_guard.as_mut()?;
         loop {
             let next_msg = tokio::select! {
                 biased;
                 () = self.reader_cancel.cancelled() => {
+                    *rx_guard = None;
                     self.connected.store(false, Ordering::SeqCst);
                     self.mark_drain_terminal();
+                    if let Some(event) = self.event_queue.lock().pop_front() {
+                        return Some(Ok(event));
+                    }
                     return None;
                 }
                 msg = rx.next() => msg,
@@ -880,14 +1057,20 @@ impl GeminiInteractionsSession {
             match next_msg {
                 Some(Ok(Message::Text(text))) => match self.process_incoming_text(&text) {
                     Ok(Some(Some(event))) => return Some(Ok(event)),
-                    Ok(Some(None)) => return None,
+                    Ok(Some(None)) => {
+                        *rx_guard = None;
+                        return None;
+                    }
                     Ok(None) => {}
                     Err(err) => return Some(Err(err)),
                 },
                 Some(Ok(Message::Binary(bytes))) => match String::from_utf8(bytes.to_vec()) {
                     Ok(text) => match self.process_incoming_text(&text) {
                         Ok(Some(Some(event))) => return Some(Ok(event)),
-                        Ok(Some(None)) => return None,
+                        Ok(Some(None)) => {
+                            *rx_guard = None;
+                            return None;
+                        }
                         Ok(None) => {}
                         Err(err) => return Some(Err(err)),
                     },
@@ -900,7 +1083,7 @@ impl GeminiInteractionsSession {
                 Some(Ok(Message::Ping(payload))) => {
                     let _ = tokio::time::timeout(
                         WRITER_ENQUEUE_TIMEOUT,
-                        self.outbound_tx.send(Message::Pong(payload)),
+                        self.outbound_tx.send(OutboundCommand::unacked(Message::Pong(payload))),
                     )
                     .await;
                 }
@@ -918,6 +1101,7 @@ impl GeminiInteractionsSession {
                         "Gemini Live Interactions WebSocket closed by server"
                     );
                     *self.last_disconnect.lock() = Some(DisconnectReason { code, reason });
+                    *rx_guard = None;
                     self.connected.store(false, Ordering::SeqCst);
                     self.mark_drain_terminal();
                     if expired {
@@ -928,11 +1112,13 @@ impl GeminiInteractionsSession {
                 }
                 Some(Ok(_)) => {}
                 Some(Err(e)) => {
+                    *rx_guard = None;
                     self.connected.store(false, Ordering::SeqCst);
                     self.mark_drain_terminal();
                     return Some(Err(RealtimeError::connection(format!("receive error: {e}"))));
                 }
                 None => {
+                    *rx_guard = None;
                     self.connected.store(false, Ordering::SeqCst);
                     self.mark_drain_terminal();
                     return None;
@@ -1333,17 +1519,12 @@ impl GeminiInteractionsSession {
             }
 
             "interaction.completed" | "interaction.cancelled" | "interaction.canceled" => {
-                let terminal_disposition = if event_type == "interaction.completed" {
-                    DISPOSITION_COMPLETED
+                let terminal_phase = if event_type == "interaction.completed" {
+                    LifecyclePhase::Completed
                 } else {
-                    DISPOSITION_CANCELLED
+                    LifecyclePhase::Cancelled
                 };
-                let _ = self.close_disposition.compare_exchange(
-                    DISPOSITION_ACTIVE,
-                    terminal_disposition,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                );
+                let _ = self.cas_lifecycle_phase(LifecyclePhase::Active, terminal_phase);
                 let mut events = Vec::new();
                 if let Some(usage_val) = value.get("usage")
                     && let Some(usage) = parse_interactions_usage(usage_val, true)
@@ -1396,8 +1577,8 @@ impl GeminiInteractionsSession {
 #[async_trait]
 impl RealtimeRecovery for GeminiInteractionsSession {
     fn classify(&self, cause: &RecoveryCause) -> RecoveryDisposition {
-        let disposition = self.close_disposition.load(Ordering::Acquire);
-        if !matches!(disposition, DISPOSITION_ACTIVE | DISPOSITION_HANDOFF)
+        let phase = self.lifecycle_phase();
+        if !matches!(phase, LifecyclePhase::Active | LifecyclePhase::Handoff)
             || self.expired.load(Ordering::Acquire)
         {
             return RecoveryDisposition::Fatal;
@@ -1630,6 +1811,12 @@ impl RealtimeSession for GeminiInteractionsSession {
     }
 
     async fn interrupt(&self) -> Result<()> {
+        // Match `GeminiLiveSession::interrupt()` parity: clear any locally
+        // buffered input first, never send call-destroying `interaction.cancel`
+        // under automatic server VAD, and return `Ok(())` because
+        // `RealtimeRunner::invoke_write()` escalates any raw `Err` into a fatal
+        // `RecoveryCause::WriteFailed`.
+        self.clear_audio().await?;
         if self.vad_manual {
             self.begin_activity().await?;
         } else {
@@ -1694,16 +1881,13 @@ impl RealtimeSession for GeminiInteractionsSession {
     }
 
     async fn complete_silently(&self) -> Result<bool> {
-        match self.close_disposition.compare_exchange(
-            DISPOSITION_ACTIVE,
-            DISPOSITION_COMPLETED,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => {}
-            Err(DISPOSITION_COMPLETED) => return Ok(true),
+        match self.cas_lifecycle_phase(LifecyclePhase::Active, LifecyclePhase::CompletingPending) {
+            Ok(()) => {}
+            Err(LifecyclePhase::Completed) => return Ok(true),
             Err(_) => return Ok(false),
         }
+
+        let mut guard = LifecycleSendGuard::new(self, LifecyclePhase::CompletingPending);
 
         // Empirical finding #4209 Q3: under `minimal` / omitted thinking,
         // `interaction.complete` closes with 0 B trailing audio and flushes final
@@ -1713,17 +1897,21 @@ impl RealtimeSession for GeminiInteractionsSession {
         // returns final usage on `interaction.cancelled`.
         let wire_event =
             if self.thinking_active { "interaction.cancel" } else { "interaction.complete" };
-        if let Err(err) = self.send_control_frame(wire_event).await {
-            self.close_disposition.store(DISPOSITION_CANCELLED, Ordering::Release);
+        if let Err(err) = self.send_confirmed_control_frame(&mut guard, wire_event).await {
+            let _ = self
+                .cas_lifecycle_phase(LifecyclePhase::CompletingPending, LifecyclePhase::Cancelled);
+            guard.disarm();
             self.shutdown_writer().await;
             return Err(err);
         }
 
-        // Once the terminal control frame has been queued, `DISPOSITION_COMPLETED`
-        // is monotonic: `receive_raw()` routes all incoming frames through
+        // Once the writer has flushed the terminal control frame, keep the phase
+        // in `CompletingPending` until the bounded drain finishes without a wire
+        // error: `receive_raw()` routes all incoming frames through
         // `handle_complete_drain_frame()` and trips `drain_done_tx` on terminal
-        // confirmation or transport close. Cooperate with any active reader via
-        // `drain_done_rx` or drain directly if no reader holds `self.receiver`.
+        // confirmation, error, or transport close. Cooperate with any active
+        // reader via `drain_done_rx` or drain directly if no reader holds
+        // `self.receiver`.
         let deadline = tokio::time::Instant::now() + self.complete_drain_timeout;
         let mut done_rx = self.drain_done_rx.clone();
 
@@ -1755,26 +1943,51 @@ impl RealtimeSession for GeminiInteractionsSession {
                     );
                     break;
                 }
-                Ok(Some(mut rx)) => {
+                Ok(Some(mut rx_guard)) => {
+                    let Some(rx) = rx_guard.as_mut() else {
+                        break;
+                    };
                     while !*done_rx.borrow()
                         && !self.server_ended_cleanly.load(Ordering::Acquire)
                         && self.connected.load(Ordering::Acquire)
                     {
                         match tokio::time::timeout_at(deadline, rx.next()).await {
                             Ok(Some(Ok(Message::Text(text)))) => {
-                                if self.handle_complete_drain_frame(&text) {
-                                    break;
+                                match self.handle_complete_drain_frame(&text) {
+                                    Ok(true) | Err(_) => break,
+                                    Ok(false) => {}
                                 }
                             }
                             Ok(Some(Ok(Message::Binary(bytes)))) => {
-                                if let Ok(text) = String::from_utf8(bytes.to_vec())
-                                    && self.handle_complete_drain_frame(&text)
-                                {
-                                    break;
+                                if let Ok(text) = String::from_utf8(bytes.to_vec()) {
+                                    match self.handle_complete_drain_frame(&text) {
+                                        Ok(true) | Err(_) => break,
+                                        Ok(false) => {}
+                                    }
                                 }
                             }
                             Ok(Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_)))) => {}
-                            Ok(Some(Ok(Message::Close(_))) | Some(Err(_)) | None) => {
+                            Ok(Some(Ok(Message::Close(close_frame)))) => {
+                                let code = close_frame.as_ref().map(|f| u16::from(f.code));
+                                let reason = close_frame
+                                    .as_ref()
+                                    .map(|f| f.reason.to_string())
+                                    .unwrap_or_default();
+                                if is_expired_message(&reason) {
+                                    self.expired.store(true, Ordering::Release);
+                                    let mut slot = self.drain_error.lock();
+                                    if slot.is_none() {
+                                        *slot = Some(RealtimeError::InteractionExpired);
+                                    }
+                                }
+                                *self.last_disconnect.lock() =
+                                    Some(DisconnectReason { code, reason });
+                                *rx_guard = None;
+                                self.mark_drain_terminal();
+                                break;
+                            }
+                            Ok(Some(Err(_)) | None) => {
+                                *rx_guard = None;
                                 self.mark_drain_terminal();
                                 break;
                             }
@@ -1787,6 +2000,18 @@ impl RealtimeSession for GeminiInteractionsSession {
             }
         }
 
+        let drain_err = self.drain_error.lock().take();
+        if let Some(err) = drain_err {
+            let _ = self
+                .cas_lifecycle_phase(LifecyclePhase::CompletingPending, LifecyclePhase::Cancelled);
+            guard.disarm();
+            self.shutdown_writer().await;
+            return Err(err);
+        }
+
+        let _ =
+            self.cas_lifecycle_phase(LifecyclePhase::CompletingPending, LifecyclePhase::Completed);
+        guard.disarm();
         if !self.event_queue.lock().is_empty() {
             self.terminal_clean.store(true, Ordering::Release);
         }
@@ -1795,22 +2020,25 @@ impl RealtimeSession for GeminiInteractionsSession {
     }
 
     async fn suspend_detached(&self) -> Result<bool> {
-        match self.close_disposition.compare_exchange(
-            DISPOSITION_ACTIVE,
-            DISPOSITION_DETACHED,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => {}
-            Err(DISPOSITION_DETACHED) => return Ok(true),
+        match self.cas_lifecycle_phase(LifecyclePhase::Active, LifecyclePhase::DetachingPending) {
+            Ok(()) => {}
+            Err(LifecyclePhase::Detached) => return Ok(true),
             Err(_) => return Ok(false),
         }
 
-        if let Err(err) = self.send_control_frame("interaction.disconnect").await {
-            self.close_disposition.store(DISPOSITION_CANCELLED, Ordering::Release);
+        let mut guard = LifecycleSendGuard::new(self, LifecyclePhase::DetachingPending);
+        if let Err(err) =
+            self.send_confirmed_control_frame(&mut guard, "interaction.disconnect").await
+        {
+            let _ = self
+                .cas_lifecycle_phase(LifecyclePhase::DetachingPending, LifecyclePhase::Cancelled);
+            guard.disarm();
             self.shutdown_writer().await;
             return Err(err);
         }
+        let _ =
+            self.cas_lifecycle_phase(LifecyclePhase::DetachingPending, LifecyclePhase::Detached);
+        guard.disarm();
         self.shutdown_writer().await;
         Ok(true)
     }
@@ -1818,21 +2046,13 @@ impl RealtimeSession for GeminiInteractionsSession {
     fn is_gracefully_ended(&self) -> bool {
         self.server_ended_cleanly.load(Ordering::Acquire)
             || matches!(
-                self.close_disposition.load(Ordering::Acquire),
-                DISPOSITION_COMPLETED | DISPOSITION_DETACHED
+                self.lifecycle_phase(),
+                LifecyclePhase::Completed | LifecyclePhase::Detached
             )
     }
 
     async fn close(&self) -> Result<()> {
-        if self
-            .close_disposition
-            .compare_exchange(
-                DISPOSITION_ACTIVE,
-                DISPOSITION_CANCELLED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
+        if self.cas_lifecycle_phase(LifecyclePhase::Active, LifecyclePhase::Cancelled).is_ok()
             && self.connected.load(Ordering::Acquire)
         {
             self.send_control_best_effort("interaction.cancel").await;
@@ -1892,30 +2112,57 @@ impl RealtimeSession for GeminiInteractionsSession {
     }
 }
 
+fn drain_pending_acks(outbound_rx: &mut mpsc::Receiver<OutboundCommand>, reason: &str) {
+    while let Ok(pending) = outbound_rx.try_recv() {
+        if let Some(ack) = pending.ack {
+            let _ = ack.send(Err(RealtimeError::connection(reason)));
+        }
+    }
+}
+
 fn spawn_writer_task(
     mut sink: WsSink,
-    mut outbound_rx: mpsc::Receiver<Message>,
+    mut outbound_rx: mpsc::Receiver<OutboundCommand>,
     cancel_token: CancellationToken,
     connected: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             tokio::select! {
-                _ = cancel_token.cancelled() => break,
-                msg = outbound_rx.recv() => {
-                    match msg {
-                        Some(message) => {
-                            let should_close = matches!(message, Message::Close(_));
-                            if let Err(error) = sink.send(message).await {
-                                connected.store(false, Ordering::SeqCst);
-                                tracing::warn!(
-                                    error = %error,
-                                    "Gemini Live Interactions WebSocket writer send failed"
-                                );
-                                break;
-                            }
-                            if should_close {
-                                break;
+                _ = cancel_token.cancelled() => {
+                    drain_pending_acks(&mut outbound_rx, "WebSocket writer cancelled before send");
+                    break;
+                }
+                cmd = outbound_rx.recv() => {
+                    match cmd {
+                        Some(cmd) => {
+                            let should_close = matches!(cmd.message, Message::Close(_));
+                            match sink.send(cmd.message).await {
+                                Ok(()) => {
+                                    if let Some(ack) = cmd.ack {
+                                        let _ = ack.send(Ok(()));
+                                    }
+                                    if should_close {
+                                        break;
+                                    }
+                                }
+                                Err(error) => {
+                                    connected.store(false, Ordering::SeqCst);
+                                    tracing::warn!(
+                                        error = %error,
+                                        "Gemini Live Interactions WebSocket writer send failed"
+                                    );
+                                    if let Some(ack) = cmd.ack {
+                                        let _ = ack.send(Err(RealtimeError::connection(
+                                            "WebSocket writer send failed",
+                                        )));
+                                    }
+                                    drain_pending_acks(
+                                        &mut outbound_rx,
+                                        "WebSocket writer terminated before send",
+                                    );
+                                    break;
+                                }
                             }
                         }
                         None => break,
@@ -2535,5 +2782,48 @@ mod tests {
         let cfg = RealtimeConfig::default().with_transcription();
         let body = build_create_request("gemini-live-1", &cfg).expect("create request builds");
         assert_eq!(body["generation_config"]["transcription_config"], json!({}));
+    }
+
+    #[test]
+    fn lifecycle_send_guard_rolls_back_before_enqueue_and_cancels_after_enqueue() {
+        // Before enqueue: cancelled call rolls `CompletingPending -> Active`
+        // without disconnecting the transport.
+        let phase = Arc::new(AtomicU8::new(LifecyclePhase::CompletingPending as u8));
+        let connected = Arc::new(AtomicBool::new(true));
+        let reader_cancel = CancellationToken::new();
+        {
+            let _guard = LifecycleSendGuard {
+                phase: Arc::clone(&phase),
+                connected: Arc::clone(&connected),
+                reader_cancel: reader_cancel.clone(),
+                pending: LifecyclePhase::CompletingPending,
+                enqueued: false,
+                armed: true,
+            };
+        }
+        assert_eq!(LifecyclePhase::from_u8(phase.load(Ordering::Acquire)), LifecyclePhase::Active);
+        assert!(connected.load(Ordering::Acquire));
+        assert!(!reader_cancel.is_cancelled());
+
+        // After enqueue: cancelled call moves `DetachingPending -> Cancelled`
+        // (never `Active`, never `Detached`) and wakes blocked readers.
+        phase.store(LifecyclePhase::DetachingPending as u8, Ordering::Release);
+        {
+            let mut guard = LifecycleSendGuard {
+                phase: Arc::clone(&phase),
+                connected: Arc::clone(&connected),
+                reader_cancel: reader_cancel.clone(),
+                pending: LifecyclePhase::DetachingPending,
+                enqueued: false,
+                armed: true,
+            };
+            guard.mark_enqueued();
+        }
+        assert_eq!(
+            LifecyclePhase::from_u8(phase.load(Ordering::Acquire)),
+            LifecyclePhase::Cancelled
+        );
+        assert!(!connected.load(Ordering::Acquire));
+        assert!(reader_cancel.is_cancelled());
     }
 }
