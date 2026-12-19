@@ -687,8 +687,9 @@ impl ResponseMeter {
                     }
                     Err(join_err) => {
                         tracing::warn!(
-                            error = %join_err,
-                            "final spend ledger flush task panicked during session close"
+                            cancelled = join_err.is_cancelled(),
+                            panicked = join_err.is_panic(),
+                            "final spend ledger flush task did not complete during session close"
                         );
                     }
                 }

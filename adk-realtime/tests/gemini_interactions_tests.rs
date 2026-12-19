@@ -2137,3 +2137,222 @@ async fn audio_turn_with_status_usage_does_not_double_bill_estimate_and_actual()
     // Exact actual cost ($1.00 = 1_000_000 micro-USD), NOT estimate + actual (1_050_000).
     assert_eq!(ledger.spent(&key, SpendPeriod::Day).await.unwrap(), 1_000_000);
 }
+
+#[tokio::test]
+async fn barge_in_drops_late_tool_response_without_wire_frame_while_unknown_call_id_errors() {
+    let function_results: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let fn_results_clone = Arc::clone(&function_results);
+
+    let server = MockInteractionsServer::start(
+        "int-barge-drop-stale",
+        Arc::new(move |mut ws, _| {
+            let fn_results = Arc::clone(&fn_results_clone);
+            Box::pin(async move {
+                let _ = read_client_json(&mut ws).await;
+                send_server_json(&mut ws, json!({ "event_type": "interaction.connected" })).await;
+                send_server_json(
+                    &mut ws,
+                    json!({
+                        "event_type": "function_call",
+                        "call_id": "call_barge_1",
+                        "name": "lookup_slots",
+                        "arguments": { "day": "friday" }
+                    }),
+                )
+                .await;
+                send_server_json(&mut ws, json!({ "event_type": "output.interrupted" })).await;
+                send_server_json(
+                    &mut ws,
+                    json!({
+                        "event_type": "output.transcript.start",
+                        "transcript_id": "u-barge",
+                        "source": "user"
+                    }),
+                )
+                .await;
+                send_server_json(
+                    &mut ws,
+                    json!({
+                        "event_type": "output.transcript.delta",
+                        "transcript_id": "u-barge",
+                        "source": "user",
+                        "text": "actually never mind"
+                    }),
+                )
+                .await;
+                send_server_json(
+                    &mut ws,
+                    json!({
+                        "event_type": "output.transcript.stop",
+                        "transcript_id": "u-barge"
+                    }),
+                )
+                .await;
+
+                while let Some(frame) = read_client_json(&mut ws).await {
+                    if frame["event_type"] == "function_result" {
+                        fn_results.lock().push(frame);
+                    } else if frame["event_type"] == "interaction.cancel" {
+                        break;
+                    }
+                }
+            })
+        }),
+    )
+    .await;
+
+    let model = GeminiInteractionsModel::with_default_model(server.backend());
+    let session = model.connect(RealtimeConfig::default()).await.unwrap();
+
+    // Drain through InputTranscriptCompleted so barge-in & user turn both land.
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(3), session.next_event())
+            .await
+            .expect("timed out draining barge-in events")
+            .expect("unexpected EOF")
+            .expect("unexpected stream error");
+        if matches!(ev, ServerEvent::InputTranscriptCompleted { .. }) {
+            break;
+        }
+    }
+    assert!(session.is_quiescent(), "session should be idle once caller finishes speaking");
+
+    // (a) Late tool completion for interrupted `call_barge_1` hits `DropStale`:
+    // returns `Ok(())`, sends zero frames, and leaves `model_turn_active` unchanged.
+    session
+        .send_tool_response(ToolResponse::new("call_barge_1", json!({ "slots": [9, 10] })))
+        .await
+        .expect("interrupted tool response must drop cleanly without Err");
+    assert!(
+        session.is_quiescent(),
+        "DropStale must not flip model_turn_active on an interrupted call"
+    );
+
+    // (c) Truly unknown `call_id` fails closed with `Err(Protocol)` (never `"name": ""`).
+    let err = session
+        .send_tool_response(ToolResponse::new("call_never_existed", json!({ "ok": true })))
+        .await
+        .expect_err("unknown call_id must fail closed with Protocol error");
+    assert!(matches!(err, RealtimeError::Protocol(_)), "expected Protocol error, got {err:?}");
+
+    session.close().await.unwrap();
+    assert!(
+        function_results.lock().is_empty(),
+        "neither DropStale nor unknown call_id may emit a function_result wire frame"
+    );
+}
+
+#[tokio::test]
+async fn mid_tool_websocket_drop_recovers_and_delivers_tool_response_with_carried_over_name() {
+    let conn1_fn_result: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let conn1_fn_clone = Arc::clone(&conn1_fn_result);
+
+    let server = MockInteractionsServer::start(
+        "int-mid-tool-drop",
+        Arc::new(move |mut ws, conn_idx| {
+            let fn_out = Arc::clone(&conn1_fn_clone);
+            Box::pin(async move {
+                let connect = read_client_json(&mut ws).await.unwrap();
+                assert_eq!(connect["id"], json!("int-mid-tool-drop"));
+                send_server_json(&mut ws, json!({ "event_type": "interaction.connected" })).await;
+
+                if conn_idx == 0 {
+                    send_server_json(
+                        &mut ws,
+                        json!({
+                            "event_type": "function_call",
+                            "call_id": "call_across_drop",
+                            "name": "check_availability",
+                            "arguments": { "day": "monday" }
+                        }),
+                    )
+                    .await;
+                    send_server_json(
+                        &mut ws,
+                        json!({
+                            "event_type": "interaction.status_update",
+                            "status": "requires_action"
+                        }),
+                    )
+                    .await;
+                    // Abrupt WebSocket EOF while server is paused in `requires_action`.
+                    let _ = ws.close(None).await;
+                } else {
+                    // Warm re-attach on same `interaction.id` does NOT re-emit `function_call`;
+                    // server awaits `function_result` directly on Generation 1.
+                    while let Some(frame) = read_client_json(&mut ws).await {
+                        if frame["event_type"] == "function_result" {
+                            *fn_out.lock() = Some(frame);
+                            send_server_json(
+                                &mut ws,
+                                json!({
+                                    "event_type": "interaction.status_update",
+                                    "status": "idle"
+                                }),
+                            )
+                            .await;
+                            break;
+                        }
+                    }
+                    let _ = read_client_json(&mut ws).await;
+                }
+            })
+        }),
+    )
+    .await;
+
+    let model =
+        Arc::new(GeminiInteractionsModel::with_default_model(server.backend())) as BoxedModel;
+    let runner = Arc::new(
+        RealtimeRunner::builder()
+            .model(model)
+            .recovery_policy(RecoveryPolicy::default().with_deadline(Duration::from_secs(5)))
+            .build()
+            .unwrap(),
+    );
+    runner.connect().await.unwrap();
+    let mut gen_rx = runner.subscribe_generation();
+
+    // Observe `FunctionCallDone` on Generation 0.
+    let mut saw_call = false;
+    while !saw_call {
+        let ev = tokio::time::timeout(Duration::from_secs(3), runner.next_event())
+            .await
+            .expect("timed out awaiting FunctionCallDone")
+            .expect("unexpected EOF")
+            .expect("unexpected error");
+        if let ServerEvent::FunctionCallDone { call_id, name, .. } = ev {
+            assert_eq!(call_id, "call_across_drop");
+            assert_eq!(name, "check_availability");
+            saw_call = true;
+        }
+    }
+
+    // Drive `next_event()` in a short background task until Generation 1 is active
+    // (consumes `InteractionStatus(InProgress)` + `conn0` EOF -> triggers `recover()`).
+    let runner_bg = Arc::clone(&runner);
+    let pump = tokio::spawn(async move {
+        let _ = runner_bg.next_event().await;
+        let _ = runner_bg.next_event().await;
+    });
+    tokio::time::timeout(Duration::from_secs(3), gen_rx.wait_for(|&g| g == 1))
+        .await
+        .expect("runner must recover to Generation 1 after mid-tool WS drop")
+        .unwrap();
+
+    // (b) Send tool response on Generation 1 using carried-over `call_id -> name`.
+    runner
+        .send_tool_response(ToolResponse::new("call_across_drop", json!({ "slots": 3 })))
+        .await
+        .expect("send_tool_response after mid-tool warm recovery must succeed");
+
+    let _ = pump.await;
+    let delivered =
+        conn1_fn_result.lock().clone().expect("Generation 1 must receive function_result frame");
+    assert_eq!(delivered["call_id"], json!("call_across_drop"));
+    assert_eq!(delivered["name"], json!("check_availability"));
+    assert_eq!(delivered["result"], json!({ "slots": 3 }));
+    assert!(delivered.get("scheduling").is_none());
+
+    runner.close().await.unwrap();
+}
