@@ -684,6 +684,20 @@ pub struct RealtimeRunner {
     last_polled_reconnected_epoch: AtomicU64,
 }
 
+fn map_write_error(err: RealtimeError, certainty: DeliveryCertainty) -> RealtimeError {
+    match err {
+        RealtimeError::InteractionExpired => RealtimeError::InteractionExpired,
+        other => RealtimeError::write_failed(Arc::new(other), certainty),
+    }
+}
+
+fn map_write_error_arc(err: Arc<RealtimeError>, certainty: DeliveryCertainty) -> RealtimeError {
+    match &*err {
+        RealtimeError::InteractionExpired => RealtimeError::InteractionExpired,
+        _ => RealtimeError::write_failed(err, certainty),
+    }
+}
+
 impl RealtimeRunner {
     /// Create a new builder.
     pub fn builder() -> RealtimeRunnerBuilder {
@@ -696,15 +710,11 @@ impl RealtimeRunner {
         F: FnOnce(Arc<dyn crate::session::RealtimeSession>) -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
     {
-        let gen_item = match self.supervisor.admit_write().await {
-            Ok(g) => g,
-            Err(err) => {
-                return Err(RealtimeError::write_failed(
-                    Arc::new(err),
-                    DeliveryCertainty::NotAttempted,
-                ));
-            }
-        };
+        let gen_item = self
+            .supervisor
+            .admit_write()
+            .await
+            .map_err(|e| map_write_error(e, DeliveryCertainty::NotAttempted))?;
 
         match op(Arc::clone(&gen_item.session)).await {
             Ok(res) => Ok(res),
@@ -718,7 +728,7 @@ impl RealtimeRunner {
                     };
                     let _ = self.supervisor.report_failure(report).await;
                 }
-                Err(RealtimeError::write_failed(err_arc, DeliveryCertainty::Indeterminate))
+                Err(map_write_error_arc(err_arc, DeliveryCertainty::Indeterminate))
             }
         }
     }
@@ -965,15 +975,11 @@ impl RealtimeRunner {
         // refusal) must return cleanly without `report_failure`, or it
         // would tear down a healthy socket. Only transport/send failures
         // take the write-failure path.
-        let gen_item = match self.supervisor.admit_write().await {
-            Ok(item) => item,
-            Err(err) => {
-                return Err(RealtimeError::write_failed(
-                    Arc::new(err),
-                    crate::DeliveryCertainty::NotAttempted,
-                ));
-            }
-        };
+        let gen_item = self
+            .supervisor
+            .admit_write()
+            .await
+            .map_err(|e| map_write_error(e, crate::DeliveryCertainty::NotAttempted))?;
         let mutate_res = match gen_item.session.mutate_context(candidate_for_mutate).await {
             Ok(outcome) => outcome,
             Err(err)
@@ -988,10 +994,7 @@ impl RealtimeRunner {
                     cause: RecoveryCause::WriteFailed(err_arc.clone()),
                 };
                 let _ = self.supervisor.report_failure(report).await;
-                return Err(RealtimeError::write_failed(
-                    err_arc,
-                    crate::DeliveryCertainty::Indeterminate,
-                ));
+                return Err(map_write_error_arc(err_arc, crate::DeliveryCertainty::Indeterminate));
             }
             Err(err) => return Err(err),
         };
