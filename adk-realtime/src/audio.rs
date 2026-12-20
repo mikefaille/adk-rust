@@ -233,7 +233,7 @@ impl AudioChunk {
 /// aligned buffer is reinterpreted in place, which is free. The `as_chunks`
 /// fallback covers both big-endian hosts (where the bytes need swapping) and
 /// misaligned buffers (where `i16` cannot be read directly).
-fn decode_pcm16_le(audio: &[u8]) -> Cow<'_, [i16]> {
+pub(crate) fn decode_pcm16_le(audio: &[u8]) -> Cow<'_, [i16]> {
     debug_assert!(audio.len().is_multiple_of(size_of::<i16>()));
 
     #[cfg(target_endian = "little")]

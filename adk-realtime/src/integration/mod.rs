@@ -1118,7 +1118,6 @@ impl Inner {
         arguments: &serde_json::Value,
         fence_token: Option<tokio_util::sync::CancellationToken>,
     ) -> Result<()> {
-        let lease = self.runner.auto_respond_lease(call_id).await;
         let own_token;
         let token = match &fence_token {
             Some(token) => token,
@@ -1131,44 +1130,40 @@ impl Inner {
             if fence_token.is_none() {
                 self.runner.unregister_tool_call(call_id);
             }
-            lease.rollback();
             return Ok(());
         }
-        let result =
-            self.dispatch_with_policy_inner(call_id, name, arguments, token.clone(), lease).await;
+        let result = match self.evaluate_with_policy(call_id, name, arguments, token).await {
+            Ok(outcome) => outcome.settle(&self.runner, call_id, None).await,
+            Err(e) => Err(e),
+        };
         if fence_token.is_none() {
             self.runner.unregister_tool_call(call_id);
         }
         result
     }
 
-    async fn dispatch_with_policy_inner(
+    async fn evaluate_with_policy(
         &self,
         call_id: &str,
         name: &str,
         arguments: &serde_json::Value,
-        token: tokio_util::sync::CancellationToken,
-        lease: crate::runner::InFlightLease,
-    ) -> Result<()> {
+        token: &tokio_util::sync::CancellationToken,
+    ) -> Result<crate::runner::ToolEvalOutcome> {
         let Some(tool) = self.adk_tools.get(name).cloned() else {
             tracing::debug!(
                 tool = %name,
                 "no ADK tool by this name; dispatching as a native handler"
             );
-            return self.runner.dispatch_tool_call_leased(call_id, name, arguments, lease).await;
+            return self.runner.evaluate_tool_call_fenced(call_id, name, arguments, token).await;
         };
 
         let arguments = match crate::runner::parse_tool_arguments(arguments) {
             Ok(arguments) => arguments,
             Err(reason) => {
-                if token.is_cancelled() {
-                    lease.rollback();
-                    return Ok(());
-                }
                 let refusal = serde_json::json!({
                     "error": format!("Tool '{name}' was not run: {reason}")
                 });
-                return self.runner.send_tool_result_leased(call_id, refusal, lease).await;
+                return Ok(crate::runner::ToolEvalOutcome::gated(token.is_cancelled(), refusal));
             }
         };
         let call = crate::events::ToolCall {
@@ -1178,25 +1173,15 @@ impl Inner {
         };
 
         let result =
-            match self.execute_tool_with_plugins_fenced(&tool, &call, Some(token.clone())).await {
-                Ok(result) => result,
-                Err(e) => {
-                    lease.rollback();
-                    return Err(e);
-                }
-            };
+            self.execute_tool_with_plugins_fenced(&tool, &call, Some(token.clone())).await?;
         if token.is_cancelled() && !adk_core::is_outcome_unknown(&result) {
             // Fenced before it finished: no output reaches the model.
-            lease.rollback();
-            return Ok(());
+            return Ok(crate::runner::ToolEvalOutcome::SilentAbort);
         }
-        let sent = self.runner.send_tool_result_leased(call_id, result, lease).await;
-        if token.is_cancelled() {
-            // An outcome-unknown answer is reported, but no follow-up
-            // response is owed for a withdrawn call.
-            self.runner.clear_pending_tool_response();
-        }
-        sent
+        Ok(crate::runner::ToolEvalOutcome::Output {
+            value: result,
+            arm_followup: !token.is_cancelled(),
+        })
     }
 
     pub(crate) async fn execute_tool_with_plugins(

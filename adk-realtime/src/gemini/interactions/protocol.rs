@@ -5,7 +5,7 @@
 //! quiescence flags, barge-in fencing, and fail-closed `HashMap` RPC tool-call
 //! correlation — with zero `tokio`, socket, timer, or `unsafe` dependencies.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
 use serde_json::json;
@@ -225,54 +225,410 @@ pub(super) enum ToolResponsePlan {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PendingCallState {
+enum CallPhase {
     Pending,
     Sending,
 }
 
-#[derive(Debug, Clone)]
-struct PendingCall {
-    name: String,
-    state: PendingCallState,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CallOrigin {
+    CurrentSocket,
+    RestoredFromPriorSocket,
 }
 
-/// Worst-case $O(1)$ bounded FIFO tombstone set of interrupted `call_id`s.
-#[derive(Debug, Clone)]
-struct AbandonedCalls {
-    order: VecDeque<String>,
-    set: HashSet<String>,
-    cap: usize,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TombstoneKind {
+    Interrupted,
+    SettledThisSocket,
+    SettledPriorSocket,
 }
 
-impl AbandonedCalls {
-    fn with_capacity(cap: usize) -> Self {
-        Self { order: VecDeque::new(), set: HashSet::new(), cap: cap.max(1) }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InboundCall {
+    Emit,
+    Suppress,
+}
+
+#[derive(Debug, Clone)]
+enum CorrelationSlot {
+    Active { name: String, phase: CallPhase, origin: CallOrigin, seq: u64 },
+    Terminal { kind: TombstoneKind, seq: u64 },
+}
+
+impl CorrelationSlot {
+    fn seq(&self) -> u64 {
+        match self {
+            Self::Active { seq, .. } | Self::Terminal { seq, .. } => *seq,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum SnapshotSlot {
+    Active { name: String },
+    Terminal { kind: TombstoneKind },
+}
+
+/// Self-contained single-map tool-call correlation state machine quotienting
+/// active RPC entries and terminal tombstones into one partial map
+/// `Box<str> -> CorrelationSlot` (making active/tombstone overlap unrepresentable).
+#[derive(Debug)]
+struct ToolCorrelation {
+    slots: HashMap<Box<str>, CorrelationSlot>,
+    next_seq: u64,
+    max_active: usize,
+    max_terminal: usize,
+}
+
+impl ToolCorrelation {
+    fn with_limits(max_active: usize, max_terminal: usize) -> Self {
+        Self {
+            slots: HashMap::new(),
+            next_seq: 0,
+            max_active: max_active.max(1),
+            max_terminal: max_terminal.max(1),
+        }
     }
 
-    fn insert(&mut self, call_id: String) {
-        if self.set.contains(&call_id) {
-            return;
+    fn alloc_seq(&mut self) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        seq
+    }
+
+    fn active_count(&self) -> usize {
+        self.slots.values().filter(|slot| matches!(slot, CorrelationSlot::Active { .. })).count()
+    }
+
+    fn terminal_count(&self) -> usize {
+        self.slots.values().filter(|slot| matches!(slot, CorrelationSlot::Terminal { .. })).count()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.active_count() == 0
+    }
+
+    fn trim_terminals(&mut self) {
+        while self.terminal_count() > self.max_terminal {
+            let victim = self
+                .slots
+                .iter()
+                .filter_map(|(key, slot)| match slot {
+                    CorrelationSlot::Terminal { seq, .. } => Some((key, *seq)),
+                    CorrelationSlot::Active { .. } => None,
+                })
+                .min_by_key(|(_, seq)| *seq)
+                .map(|(key, _)| key.clone());
+            match victim {
+                Some(key) => {
+                    self.slots.remove(&key);
+                }
+                None => break,
+            }
         }
-        if self.order.len() >= self.cap
-            && let Some(oldest) = self.order.pop_front()
+    }
+
+    fn on_function_call(&mut self, call_id: &str, name: &str) -> Result<InboundCall> {
+        match self.slots.get_mut(call_id) {
+            Some(CorrelationSlot::Active { origin, .. }) => {
+                return Ok(match *origin {
+                    CallOrigin::CurrentSocket => InboundCall::Suppress,
+                    CallOrigin::RestoredFromPriorSocket => {
+                        *origin = CallOrigin::CurrentSocket;
+                        InboundCall::Emit
+                    }
+                });
+            }
+            Some(CorrelationSlot::Terminal {
+                kind: TombstoneKind::Interrupted | TombstoneKind::SettledThisSocket,
+                ..
+            }) => {
+                return Ok(InboundCall::Suppress);
+            }
+            Some(CorrelationSlot::Terminal { kind: TombstoneKind::SettledPriorSocket, .. })
+            | None => {}
+        }
+        if self.active_count() >= self.max_active {
+            return Err(RealtimeError::protocol(format!(
+                "pending tool calls exceeded ceiling ({})",
+                self.max_active
+            )));
+        }
+        let seq = self.alloc_seq();
+        self.slots.insert(
+            call_id.into(),
+            CorrelationSlot::Active {
+                name: name.to_string(),
+                phase: CallPhase::Pending,
+                origin: CallOrigin::CurrentSocket,
+                seq,
+            },
+        );
+        Ok(InboundCall::Emit)
+    }
+
+    fn begin_send(&mut self, call_id: &str) -> Result<ToolResponsePlan> {
+        match self.slots.get_mut(call_id) {
+            Some(CorrelationSlot::Active { name, phase, .. }) => match *phase {
+                CallPhase::Pending => {
+                    *phase = CallPhase::Sending;
+                    Ok(ToolResponsePlan::Send { name: name.clone() })
+                }
+                CallPhase::Sending => Ok(ToolResponsePlan::DropStale),
+            },
+            Some(CorrelationSlot::Terminal { .. }) => Ok(ToolResponsePlan::DropStale),
+            None => Err(RealtimeError::protocol(format!(
+                "missing tool name for call_id '{call_id}' in Live Interactions function_result"
+            ))),
+        }
+    }
+
+    fn rollback_send(&mut self, call_id: &str) {
+        if let Some(CorrelationSlot::Active { phase, .. }) = self.slots.get_mut(call_id)
+            && *phase == CallPhase::Sending
         {
-            self.set.remove(&oldest);
+            *phase = CallPhase::Pending;
         }
-        self.set.insert(call_id.clone());
-        self.order.push_back(call_id);
     }
 
-    fn contains(&self, call_id: &str) -> bool {
-        self.set.contains(call_id)
+    fn commit_sent(&mut self, call_id: &str) -> bool {
+        if matches!(self.slots.get(call_id), Some(CorrelationSlot::Active { .. })) {
+            let seq = self.alloc_seq();
+            self.slots.insert(
+                call_id.into(),
+                CorrelationSlot::Terminal { kind: TombstoneKind::SettledThisSocket, seq },
+            );
+            self.trim_terminals();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn interrupt_all(&mut self) {
+        let mut interrupted = false;
+        for slot in self.slots.values_mut() {
+            if let CorrelationSlot::Active { seq, .. } = slot {
+                *slot = CorrelationSlot::Terminal { kind: TombstoneKind::Interrupted, seq: *seq };
+                interrupted = true;
+            }
+        }
+        if interrupted {
+            self.trim_terminals();
+        }
+    }
+
+    fn snapshot(&self) -> ToolCorrelationSnapshot {
+        let mut ordered: Vec<_> = self.slots.iter().collect();
+        ordered.sort_by_key(|(_, slot)| slot.seq());
+        let entries = ordered
+            .into_iter()
+            .map(|(call_id, slot)| {
+                let snap_slot = match slot {
+                    CorrelationSlot::Active { name, .. } => {
+                        SnapshotSlot::Active { name: name.clone() }
+                    }
+                    CorrelationSlot::Terminal { kind, .. } => {
+                        SnapshotSlot::Terminal { kind: *kind }
+                    }
+                };
+                (call_id.clone(), snap_slot)
+            })
+            .collect();
+        ToolCorrelationSnapshot { entries }
+    }
+
+    fn restore(&mut self, snapshot: ToolCorrelationSnapshot) {
+        for (call_id, slot) in snapshot.entries {
+            match slot {
+                SnapshotSlot::Active { name } => {
+                    if !matches!(self.slots.get(&call_id), Some(CorrelationSlot::Active { .. }))
+                        && self.active_count() < self.max_active
+                    {
+                        let seq = self.alloc_seq();
+                        self.slots.insert(
+                            call_id,
+                            CorrelationSlot::Active {
+                                name,
+                                phase: CallPhase::Pending,
+                                origin: CallOrigin::RestoredFromPriorSocket,
+                                seq,
+                            },
+                        );
+                    }
+                }
+                SnapshotSlot::Terminal { kind } => {
+                    if !matches!(self.slots.get(&call_id), Some(CorrelationSlot::Active { .. })) {
+                        let restored_kind = match kind {
+                            TombstoneKind::SettledThisSocket
+                            | TombstoneKind::SettledPriorSocket => {
+                                TombstoneKind::SettledPriorSocket
+                            }
+                            TombstoneKind::Interrupted => TombstoneKind::Interrupted,
+                        };
+                        let seq = self.alloc_seq();
+                        self.slots.insert(
+                            call_id,
+                            CorrelationSlot::Terminal { kind: restored_kind, seq },
+                        );
+                    }
+                }
+            }
+        }
+        self.trim_terminals();
     }
 }
 
-/// Snapshot of in-flight and interrupted tool-call correlation state carried across
+/// Snapshot of active and terminal tool-call correlation state carried across
 /// warm same-`interaction_id` [`super::GeminiInteractionsSession::recover`] handoffs.
 #[derive(Debug, Clone)]
 pub(super) struct ToolCorrelationSnapshot {
-    pending_calls: HashMap<String, String>,
-    abandoned_calls: AbandonedCalls,
+    entries: Vec<(Box<str>, SnapshotSlot)>,
+}
+
+/// Progress of model output within the current turn (quotienting
+/// `response_open` and `emitted_output_in_turn` so `(open=true, emitted=false)`
+/// is unrepresentable).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputProgress {
+    None,
+    OutputEmitted,
+    ResponseOpened,
+}
+
+impl OutputProgress {
+    fn emit(self) -> Self {
+        match self {
+            Self::ResponseOpened => Self::ResponseOpened,
+            Self::None | Self::OutputEmitted => Self::OutputEmitted,
+        }
+    }
+
+    fn is_nonempty(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+/// Quotiented turn state replacing 4 coupled fields (`response_open`,
+/// `emitted_output_in_turn`, `model_turn_active`, `active_audio_stream_id`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TurnPhase {
+    Idle { progress: OutputProgress },
+    ModelActive { audio_stream_id: Option<String>, progress: OutputProgress },
+}
+
+impl Default for TurnPhase {
+    fn default() -> Self {
+        Self::Idle { progress: OutputProgress::None }
+    }
+}
+
+impl TurnPhase {
+    fn is_idle(&self) -> bool {
+        matches!(self, Self::Idle { .. })
+    }
+
+    fn progress(&self) -> OutputProgress {
+        match self {
+            Self::Idle { progress } | Self::ModelActive { progress, .. } => *progress,
+        }
+    }
+
+    fn audio_stream_id(&self) -> Option<&str> {
+        match self {
+            Self::Idle { .. } => None,
+            Self::ModelActive { audio_stream_id, .. } => audio_stream_id.as_deref(),
+        }
+    }
+
+    fn mark_model_active(&mut self) {
+        if let Self::Idle { progress } = *self {
+            *self = Self::ModelActive { audio_stream_id: None, progress };
+        }
+    }
+
+    fn clear_model_active(&mut self) {
+        *self = Self::Idle { progress: self.progress() };
+    }
+
+    fn on_audio_start(&mut self, stream_id: String) -> bool {
+        let opened = !matches!(self.progress(), OutputProgress::ResponseOpened);
+        *self = Self::ModelActive {
+            audio_stream_id: Some(stream_id),
+            progress: OutputProgress::ResponseOpened,
+        };
+        opened
+    }
+
+    fn on_audio_append(&mut self, stream_id: Option<String>) -> (String, bool) {
+        let opened = !matches!(self.progress(), OutputProgress::ResponseOpened);
+        let cur_stream = match std::mem::take(self) {
+            Self::Idle { .. } => None,
+            Self::ModelActive { audio_stream_id, .. } => audio_stream_id,
+        };
+        let item_id = stream_id.or_else(|| cur_stream.clone()).unwrap_or_default();
+        *self = Self::ModelActive {
+            audio_stream_id: cur_stream,
+            progress: OutputProgress::ResponseOpened,
+        };
+        (item_id, opened)
+    }
+
+    fn on_audio_stop(&mut self, stream_id: Option<String>, has_pending_tools: bool) -> String {
+        let (was_active, mut cur_stream, progress) = match std::mem::take(self) {
+            Self::Idle { progress } => (false, None, progress),
+            Self::ModelActive { audio_stream_id, progress } => (true, audio_stream_id, progress),
+        };
+        let item_id = match stream_id {
+            Some(explicit) => {
+                if cur_stream.as_deref() == Some(explicit.as_str()) {
+                    cur_stream = None;
+                }
+                explicit
+            }
+            None => cur_stream.take().unwrap_or_default(),
+        };
+        *self = if (was_active && !has_pending_tools) || cur_stream.is_some() {
+            Self::ModelActive { audio_stream_id: cur_stream, progress }
+        } else {
+            Self::Idle { progress }
+        };
+        item_id
+    }
+
+    fn on_model_transcript(&mut self) {
+        let progress = self.progress().emit();
+        let cur_stream = match std::mem::take(self) {
+            Self::Idle { .. } => None,
+            Self::ModelActive { audio_stream_id, .. } => audio_stream_id,
+        };
+        *self = Self::ModelActive { audio_stream_id: cur_stream, progress };
+    }
+
+    fn on_function_call(&mut self) {
+        let progress = self.progress().emit();
+        if self.audio_stream_id().is_none() {
+            *self = Self::Idle { progress };
+        } else if let Self::ModelActive { progress: p, .. } = self {
+            *p = progress;
+        }
+    }
+
+    fn on_requires_action(&mut self) {
+        if self.audio_stream_id().is_none() {
+            *self = Self::Idle { progress: self.progress() };
+        }
+    }
+
+    fn on_interrupted(&mut self) {
+        *self = Self::default();
+    }
+
+    fn finish_idle(&mut self) -> bool {
+        let close_turn = self.progress().is_nonempty();
+        *self = Self::default();
+        close_turn
+    }
 }
 
 #[derive(Debug)]
@@ -374,14 +730,9 @@ pub(super) struct ProtocolCore {
     event_queue: VecDeque<ServerEvent>,
     last_disconnect: Option<DisconnectReason>,
 
-    response_open: bool,
-    emitted_output_in_turn: bool,
-    model_turn_active: bool,
-    active_audio_stream_id: Option<String>,
+    turn: TurnPhase,
     transcripts: HashMap<String, TranscriptBuffer>,
-    pending_calls: HashMap<String, PendingCall>,
-    max_pending_calls: usize,
-    abandoned_calls: AbandonedCalls,
+    tools: ToolCorrelation,
     speech_active: bool,
     activity_open: bool,
     connected_ack_seen: bool,
@@ -402,14 +753,9 @@ impl ProtocolCore {
             transport_open: true,
             event_queue: VecDeque::new(),
             last_disconnect: None,
-            response_open: false,
-            emitted_output_in_turn: false,
-            model_turn_active: false,
-            active_audio_stream_id: None,
+            turn: TurnPhase::default(),
             transcripts: HashMap::new(),
-            pending_calls: HashMap::new(),
-            max_pending_calls: max_pending_calls.max(1),
-            abandoned_calls: AbandonedCalls::with_capacity(max_abandoned_calls),
+            tools: ToolCorrelation::with_limits(max_pending_calls, max_abandoned_calls),
             speech_active: false,
             activity_open: false,
             connected_ack_seen,
@@ -606,8 +952,7 @@ impl ProtocolCore {
     pub(super) fn is_turn_idle(&self) -> bool {
         !self.speech_active
             && !self.activity_open
-            && self.active_audio_stream_id.is_none()
-            && !self.model_turn_active
+            && self.turn.is_idle()
             && !self.has_open_user_transcript()
     }
 
@@ -618,74 +963,36 @@ impl ProtocolCore {
     /// On enqueue failure or future cancellation, callers MUST call
     /// [`Self::rollback_tool_response_send`] to restore `Sending -> Pending`.
     pub(super) fn begin_tool_response(&mut self, call_id: &str) -> Result<ToolResponsePlan> {
-        if let Some(entry) = self.pending_calls.get_mut(call_id) {
-            return match entry.state {
-                PendingCallState::Pending => {
-                    entry.state = PendingCallState::Sending;
-                    Ok(ToolResponsePlan::Send { name: entry.name.clone() })
-                }
-                PendingCallState::Sending => Ok(ToolResponsePlan::DropStale),
-            };
-        }
-        if self.abandoned_calls.contains(call_id) {
-            return Ok(ToolResponsePlan::DropStale);
-        }
-        Err(RealtimeError::protocol(format!(
-            "missing tool name for call_id '{call_id}' in Live Interactions function_result"
-        )))
+        self.tools.begin_send(call_id)
     }
 
     /// Roll back an uncommitted `Sending` transition back to `Pending` when
     /// writer enqueue fails or the `send_tool_response` future is cancelled.
     pub(super) fn rollback_tool_response_send(&mut self, call_id: &str) {
-        if let Some(entry) = self.pending_calls.get_mut(call_id)
-            && entry.state == PendingCallState::Sending
-        {
-            entry.state = PendingCallState::Pending;
-        }
+        self.tools.rollback_send(call_id);
     }
 
-    /// Commit a successfully enqueued `function_result`, removing `call_id` from
-    /// `pending_calls`, recording a settled tombstone in `abandoned_calls` so
-    /// post-commit duplicates also hit `DropStale`, and marking
+    /// Commit a successfully enqueued `function_result`, moving `call_id` to a
+    /// settled tombstone so post-commit duplicates hit `DropStale`, and marking
     /// `model_turn_active = true` unless an intervening `"output.interrupted"`
     /// already abandoned the call.
     pub(super) fn commit_tool_response_sent(&mut self, call_id: &str) {
-        if self.pending_calls.remove(call_id).is_some() {
-            self.abandoned_calls.insert(call_id.to_string());
-            self.model_turn_active = true;
+        if self.tools.commit_sent(call_id) {
+            self.turn.mark_model_active();
         }
     }
 
-    /// Snapshot pending/abandoned tool-call state before warm `recover()` on the
+    /// Snapshot active/tombstone tool-call state before warm `recover()` on the
     /// same `interaction_id`. Any in-flight `Sending` entries flatten to
     /// `(call_id, name)` so they reset to `Pending` on restore.
     pub(super) fn snapshot_tool_correlation(&self) -> ToolCorrelationSnapshot {
-        ToolCorrelationSnapshot {
-            pending_calls: self
-                .pending_calls
-                .iter()
-                .map(|(call_id, entry)| (call_id.clone(), entry.name.clone()))
-                .collect(),
-            abandoned_calls: self.abandoned_calls.clone(),
-        }
+        self.tools.snapshot()
     }
 
-    /// Restore pending/abandoned tool-call state onto a warm-reattached candidate
+    /// Restore active/tombstone tool-call state onto a warm-reattached candidate
     /// session targeting the same server-side `interaction_id`.
     pub(super) fn restore_tool_correlation(&mut self, snapshot: ToolCorrelationSnapshot) {
-        for (call_id, name) in snapshot.pending_calls {
-            if self.pending_calls.len() < self.max_pending_calls {
-                self.pending_calls
-                    .entry(call_id)
-                    .or_insert(PendingCall { name, state: PendingCallState::Pending });
-            }
-        }
-        for call_id in snapshot.abandoned_calls.order {
-            if !self.pending_calls.contains_key(&call_id) {
-                self.abandoned_calls.insert(call_id);
-            }
-        }
+        self.tools.restore(snapshot);
     }
 
     pub(super) fn try_open_activity(&mut self) -> bool {
@@ -794,11 +1101,7 @@ impl ProtocolCore {
 
             ServerFrame::AudioStart { stream_id } => {
                 self.speech_active = false;
-                self.active_audio_stream_id = Some(stream_id.clone());
-                self.emitted_output_in_turn = true;
-                self.model_turn_active = true;
-                if !self.response_open {
-                    self.response_open = true;
+                if self.turn.on_audio_start(stream_id.clone()) {
                     Ok(FrameOutcome::events(vec![ServerEvent::ResponseCreated {
                         event_id: new_event_id(),
                         response: json!({ "stream_id": stream_id }),
@@ -813,16 +1116,12 @@ impl ProtocolCore {
                     return Ok(FrameOutcome::default());
                 };
                 self.speech_active = false;
-                let item_id =
-                    stream_id.or_else(|| self.active_audio_stream_id.clone()).unwrap_or_default();
-                self.emitted_output_in_turn = true;
-                self.model_turn_active = true;
+                let (item_id, opened) = self.turn.on_audio_append(stream_id);
                 let mut events = Vec::with_capacity(2);
                 // On warm mid-response reconnects Live Interactions omits `output.audio.start`
                 // and resumes directly with `output.audio.append`; synthesize ResponseCreated
                 // so downstream metering and playback state machines open the turn cleanly.
-                if !self.response_open {
-                    self.response_open = true;
+                if opened {
                     events.push(ServerEvent::ResponseCreated {
                         event_id: new_event_id(),
                         response: json!({
@@ -843,18 +1142,7 @@ impl ProtocolCore {
             }
 
             ServerFrame::AudioStop { stream_id } => {
-                if !self.pending_calls.is_empty() {
-                    self.model_turn_active = false;
-                }
-                let item_id = match stream_id {
-                    Some(explicit) => {
-                        if self.active_audio_stream_id.as_deref() == Some(explicit.as_str()) {
-                            self.active_audio_stream_id = None;
-                        }
-                        explicit
-                    }
-                    None => self.active_audio_stream_id.take().unwrap_or_default(),
-                };
+                let item_id = self.turn.on_audio_stop(stream_id, !self.tools.is_empty());
                 Ok(FrameOutcome::events(vec![ServerEvent::AudioDone {
                     event_id: new_event_id(),
                     response_id: String::new(),
@@ -865,17 +1153,12 @@ impl ProtocolCore {
             }
 
             ServerFrame::OutputInterrupted => {
-                // Move any in-flight tool calls into `abandoned_calls` so late local
-                // completions hit `ToolResponsePlan::DropStale` (`Ok(())`, zero wire
-                // frames) and atomically arm `speech_active = true` alongside clearing
-                // `model_turn_active` so `is_turn_idle()` never leaks a torn `true`.
-                for (call_id, _) in self.pending_calls.drain() {
-                    self.abandoned_calls.insert(call_id);
-                }
-                self.response_open = false;
-                self.emitted_output_in_turn = false;
-                self.model_turn_active = false;
-                self.active_audio_stream_id = None;
+                // Move any active tool calls into `Interrupted` tombstones so late
+                // local completions hit `ToolResponsePlan::DropStale` (`Ok(())`, zero
+                // wire frames) and atomically arm `speech_active = true` alongside
+                // resetting `TurnPhase` so `is_turn_idle()` never leaks `true`.
+                self.tools.interrupt_all();
+                self.turn.on_interrupted();
                 let speech_already_active = std::mem::replace(&mut self.speech_active, true);
                 let mut events = Vec::with_capacity(2);
                 if !speech_already_active {
@@ -915,8 +1198,7 @@ impl ProtocolCore {
                 entry.text.push_str(&text);
                 let src = entry.source.clone();
                 if src != "user" {
-                    self.emitted_output_in_turn = true;
-                    self.model_turn_active = true;
+                    self.turn.on_model_transcript();
                 }
                 if src == "user" {
                     Ok(FrameOutcome::events(vec![ServerEvent::InputTranscriptDelta {
@@ -969,47 +1251,35 @@ impl ProtocolCore {
             }
 
             ServerFrame::FunctionCall { call_id, name, arguments } => {
-                if self.pending_calls.len() >= self.max_pending_calls
-                    && !self.pending_calls.contains_key(&call_id)
-                {
-                    return Err(RealtimeError::protocol(format!(
-                        "pending tool calls exceeded ceiling ({})",
-                        self.max_pending_calls
-                    )));
+                match self.tools.on_function_call(&call_id, &name)? {
+                    InboundCall::Suppress => Ok(FrameOutcome::default()),
+                    InboundCall::Emit => {
+                        self.turn.on_function_call();
+                        Ok(FrameOutcome::events(vec![ServerEvent::FunctionCallDone {
+                            event_id: new_event_id(),
+                            response_id: String::new(),
+                            item_id: call_id.clone(),
+                            output_index: 0,
+                            call_id,
+                            name,
+                            arguments,
+                        }]))
+                    }
                 }
-                self.pending_calls.entry(call_id.clone()).or_insert_with(|| PendingCall {
-                    name: name.clone(),
-                    state: PendingCallState::Pending,
-                });
-                self.emitted_output_in_turn = true;
-                if self.active_audio_stream_id.is_none() {
-                    self.model_turn_active = false;
-                }
-                Ok(FrameOutcome::events(vec![ServerEvent::FunctionCallDone {
-                    event_id: new_event_id(),
-                    response_id: String::new(),
-                    item_id: call_id.clone(),
-                    output_index: 0,
-                    call_id,
-                    name,
-                    arguments,
-                }]))
             }
 
             ServerFrame::StatusUpdate { status, usage } => {
                 let mut events = Vec::new();
                 match status.as_deref().unwrap_or_default() {
                     "in_progress" => {
-                        self.model_turn_active = true;
+                        self.turn.mark_model_active();
                         events.push(ServerEvent::InteractionStatus {
                             event_id: new_event_id(),
                             status: InteractionStatus::InProgress,
                         });
                     }
                     "requires_action" => {
-                        if self.active_audio_stream_id.is_none() {
-                            self.model_turn_active = false;
-                        }
+                        self.turn.on_requires_action();
                         events.push(ServerEvent::InteractionStatus {
                             event_id: new_event_id(),
                             status: InteractionStatus::InProgress,
@@ -1019,11 +1289,7 @@ impl ProtocolCore {
                         if !self.has_open_user_transcript() {
                             self.speech_active = false;
                         }
-                        let close_turn = self.response_open || self.emitted_output_in_turn;
-                        self.response_open = false;
-                        self.emitted_output_in_turn = false;
-                        self.model_turn_active = false;
-                        self.active_audio_stream_id = None;
+                        let close_turn = self.turn.finish_idle();
                         if close_turn {
                             events
                                 .push(ServerEvent::GenerationComplete { event_id: new_event_id() });
@@ -1040,7 +1306,7 @@ impl ProtocolCore {
                     }
                     "completed" | "cancelled" | "canceled" | "failed" => {
                         self.speech_active = false;
-                        self.model_turn_active = false;
+                        self.turn.clear_model_active();
                         events.push(ServerEvent::InteractionStatus {
                             event_id: new_event_id(),
                             status: InteractionStatus::Idle,
@@ -1436,6 +1702,74 @@ mod tests {
         let (res, out) = active_core.ingest_frame(ServerFrame::parse("{bad"), 4);
         assert!(res.is_err());
         assert_eq!(out, IngestOutcome::Applied(Vec::new()));
+    }
+
+    #[test]
+    fn tool_correlation_suppresses_same_socket_duplicates_and_reemits_after_restore() {
+        let mut core = ProtocolCore::with_limits(true, 4, 8);
+        while core.pop_event().is_some() {}
+
+        let call = |id: &str, name: &str| ServerFrame::FunctionCall {
+            call_id: id.into(),
+            name: name.into(),
+            arguments: json!({}),
+        };
+
+        // Same-socket duplicate after OutputInterrupted is suppressed (run first so
+        // OutputInterrupted does not drain c_active or c_settled).
+        core.ingest_frame(Ok(call("c_int", "fn_i")), 0).0.unwrap();
+        assert!(matches!(core.pop_event(), Some(ServerEvent::FunctionCallDone { .. })));
+        core.ingest_frame(Ok(ServerFrame::OutputInterrupted), 0).0.unwrap();
+        while core.pop_event().is_some() {}
+        core.ingest_frame(Ok(call("c_int", "fn_i")), 0).0.unwrap();
+        assert!(core.pop_event().is_none());
+
+        // Same-socket duplicate after SettledThisSocket is suppressed.
+        core.ingest_frame(Ok(call("c_settled", "fn_s")), 0).0.unwrap();
+        assert!(matches!(core.pop_event(), Some(ServerEvent::FunctionCallDone { .. })));
+        assert_eq!(
+            core.begin_tool_response("c_settled").unwrap(),
+            ToolResponsePlan::Send { name: "fn_s".into() }
+        );
+        core.commit_tool_response_sent("c_settled");
+        core.ingest_frame(Ok(call("c_settled", "fn_s")), 0).0.unwrap();
+        assert!(core.pop_event().is_none());
+
+        // First call emits; same-socket duplicates while Pending and Sending are suppressed.
+        core.ingest_frame(Ok(call("c_active", "fn_a")), 0).0.unwrap();
+        assert!(matches!(core.pop_event(), Some(ServerEvent::FunctionCallDone { .. })));
+        core.ingest_frame(Ok(call("c_active", "fn_a")), 0).0.unwrap();
+        assert!(core.pop_event().is_none());
+        assert_eq!(
+            core.begin_tool_response("c_active").unwrap(),
+            ToolResponsePlan::Send { name: "fn_a".into() }
+        );
+        core.ingest_frame(Ok(call("c_active", "fn_a")), 0).0.unwrap();
+        assert!(core.pop_event().is_none());
+
+        // Snapshot -> restore onto a warm-reattached socket.
+        let snap = core.snapshot_tool_correlation();
+        let mut restored = ProtocolCore::with_limits(true, 4, 8);
+        while restored.pop_event().is_some() {}
+        restored.restore_tool_correlation(snap);
+
+        // Restored active call emits once, flips to CurrentSocket, then suppresses duplicates.
+        restored.ingest_frame(Ok(call("c_active", "fn_a")), 0).0.unwrap();
+        assert!(matches!(restored.pop_event(), Some(ServerEvent::FunctionCallDone { .. })));
+        restored.ingest_frame(Ok(call("c_active", "fn_a")), 0).0.unwrap();
+        assert!(restored.pop_event().is_none());
+
+        // Restored SettledPriorSocket call promotes back to Active and emits for CallLedger::Reanswer.
+        restored.ingest_frame(Ok(call("c_settled", "fn_s")), 0).0.unwrap();
+        assert!(matches!(restored.pop_event(), Some(ServerEvent::FunctionCallDone { .. })));
+        assert_eq!(
+            restored.begin_tool_response("c_settled").unwrap(),
+            ToolResponsePlan::Send { name: "fn_s".into() }
+        );
+
+        // Interrupted tombstone remains suppressed across restore.
+        restored.ingest_frame(Ok(call("c_int", "fn_i")), 0).0.unwrap();
+        assert!(restored.pop_event().is_none());
     }
 
     #[test]

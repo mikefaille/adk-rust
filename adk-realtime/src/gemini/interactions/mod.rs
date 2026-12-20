@@ -151,6 +151,53 @@ impl ProtocolCell {
         self.core.lock().record_server_close(disconnect, expired);
         self.changed.notify_waiters();
     }
+
+    /// Transition `Pending -> Sending` under the lock and return an affine
+    /// [`ToolSendClaim`] witness that commits on [`ToolSendClaim::commit`] or
+    /// rolls back to `Pending` on drop. Returns `Ok(None)` for `DropStale`.
+    fn claim_tool_send<'a>(&'a self, call_id: &'a str) -> Result<Option<ToolSendClaim<'a>>> {
+        match self.core.lock().begin_tool_response(call_id)? {
+            ToolResponsePlan::Send { name } => {
+                Ok(Some(ToolSendClaim { core: &self.core, call_id: Some(call_id), name }))
+            }
+            ToolResponsePlan::DropStale => {
+                tracing::debug!(
+                    call_id = %call_id,
+                    "dropping duplicate, settled, or interrupted Live Interactions tool response"
+                );
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// Linear affine witness for an in-flight Live Interactions `function_result`.
+struct ToolSendClaim<'a> {
+    core: &'a ParkingMutex<ProtocolCore>,
+    call_id: Option<&'a str>,
+    name: String,
+}
+
+impl ToolSendClaim<'_> {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Consumes the claim on confirmed enqueue, transitioning `Sending -> Settled`.
+    fn commit(mut self) -> ToolDelivery {
+        if let Some(call_id) = self.call_id.take() {
+            self.core.lock().commit_tool_response_sent(call_id);
+        }
+        ToolDelivery::Sent
+    }
+}
+
+impl Drop for ToolSendClaim<'_> {
+    fn drop(&mut self) {
+        if let Some(call_id) = self.call_id.take() {
+            self.core.lock().rollback_tool_response_send(call_id);
+        }
+    }
 }
 
 struct OutboundCommand {
@@ -1159,51 +1206,17 @@ impl RealtimeSession for GeminiInteractionsSession {
     }
 
     async fn send_tool_response_checked(&self, response: ToolResponse) -> Result<ToolDelivery> {
-        struct ToolResponseSendGuard<'a> {
-            core: &'a ParkingMutex<ProtocolCore>,
-            call_id: &'a str,
-            armed: bool,
-        }
-
-        impl Drop for ToolResponseSendGuard<'_> {
-            fn drop(&mut self) {
-                if self.armed {
-                    self.core.lock().rollback_tool_response_send(self.call_id);
-                }
-            }
-        }
-
-        // Transition `Pending -> Sending` under the lock so concurrent
-        // duplicate sends drop cleanly as `DropStale`, while RAII rollback
-        // restores `Pending` on enqueue error or future cancellation so
-        // Generation N+1 carry-over stays intact across mid-tool drops.
-        let plan = self.protocol.core.lock().begin_tool_response(&response.call_id)?;
-        let name = match plan {
-            ToolResponsePlan::Send { name } => name,
-            ToolResponsePlan::DropStale => {
-                tracing::debug!(
-                    call_id = %response.call_id,
-                    "dropping duplicate, settled, or interrupted Live Interactions tool response"
-                );
-                return Ok(ToolDelivery::Suppressed);
-            }
-        };
-
-        let mut guard = ToolResponseSendGuard {
-            core: &self.protocol.core,
-            call_id: &response.call_id,
-            armed: true,
+        let Some(claim) = self.protocol.claim_tool_send(&response.call_id)? else {
+            return Ok(ToolDelivery::Suppressed);
         };
         self.send_frame(&ClientFrame::FunctionResult {
             call_id: &response.call_id,
-            name: &name,
+            name: claim.name(),
             is_error: false,
             result: &response.output,
         })
         .await?;
-        guard.armed = false;
-        self.protocol.core.lock().commit_tool_response_sent(&response.call_id);
-        Ok(ToolDelivery::Sent)
+        Ok(claim.commit())
     }
 
     async fn send_tool_output_checked(&self, response: ToolResponse) -> Result<ToolDelivery> {
