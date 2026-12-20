@@ -4,7 +4,7 @@
 // agents with what they spent today.
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../src/App";
 import { MemoryRules } from "../src/screens/MemoryRules";
 import { HttpClient } from "../src/client";
@@ -225,6 +225,15 @@ describe("the memory in the home's words", () => {
 });
 
 describe("Allowed without asking", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(new Date().getFullYear(), 10, 1, 12));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it("lists each rule as a sentence with its end date; Extend moves it later and shows the change", async () => {
     const client = new FixtureClient();
     const { canDo } = await openMemory(fixtureSeams(), client);
