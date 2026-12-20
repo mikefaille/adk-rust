@@ -2369,3 +2369,64 @@ async fn mid_tool_websocket_drop_recovers_and_delivers_tool_response_with_carrie
 
     runner.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn send_audio_splits_large_16khz_burst_into_640_byte_frames_and_rejects_odd_bytes() {
+    let chunks_received = Arc::new(Mutex::new(Vec::<usize>::new()));
+    let chunks_done = Arc::new(tokio::sync::Notify::new());
+
+    let rec = Arc::clone(&chunks_received);
+    let done = Arc::clone(&chunks_done);
+    let server = MockInteractionsServer::start(
+        "int-audio-chunk",
+        Arc::new(move |mut ws, _| {
+            let rec = Arc::clone(&rec);
+            let done = Arc::clone(&done);
+            Box::pin(async move {
+                let _ = read_client_json(&mut ws).await;
+                send_server_json(&mut ws, json!({ "event_type": "interaction.connected" })).await;
+                loop {
+                    let frame = read_client_json(&mut ws).await.unwrap();
+                    if frame["event_type"] == json!("input") {
+                        break;
+                    }
+                    assert_eq!(frame["event_type"], json!("input.audio.append"));
+                    let decoded = base64::engine::general_purpose::STANDARD
+                        .decode(frame["data"].as_str().unwrap())
+                        .unwrap();
+                    rec.lock().push(decoded.len());
+                }
+                done.notify_one();
+                let _ = read_client_json(&mut ws).await;
+            })
+        }),
+    )
+    .await;
+
+    let model = GeminiInteractionsModel::with_default_model(server.backend());
+    let session = model.connect(RealtimeConfig::default()).await.unwrap();
+
+    // Odd-byte 16 kHz PCM16 fails closed.
+    let odd_err = session
+        .send_audio(&AudioChunk::new(vec![1, 2, 3], AudioFormat::pcm16_16khz()))
+        .await
+        .unwrap_err();
+    assert!(matches!(odd_err, RealtimeError::AudioFormatError(_)), "{odd_err:?}");
+
+    // Empty chunk is a clean no-op.
+    session.send_audio(&AudioChunk::new(Vec::new(), AudioFormat::pcm16_16khz())).await.unwrap();
+
+    // 1,920 bytes (60 ms @ 16 kHz mono PCM16LE) splits into 3 x 640-byte wire frames;
+    // an ordered post-burst text frame proves no trailing duplicate audio frame was sent.
+    session
+        .send_audio(&AudioChunk::new(vec![0x22; 1920], AudioFormat::pcm16_16khz()))
+        .await
+        .unwrap();
+    session.send_text("after-burst").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), chunks_done.notified())
+        .await
+        .expect("server should receive all 3 chunked audio frames");
+    assert_eq!(*chunks_received.lock(), vec![640, 640, 640]);
+
+    session.close().await.unwrap();
+}

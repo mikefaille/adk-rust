@@ -9,10 +9,11 @@ use crate::events::{CallerActivitySource, ServerEvent, ToolCall, ToolResponse};
 use crate::metering::{RealtimePricing, ResponseMeter};
 use crate::model::BoxedModel;
 use crate::recovery::supervisor::{
-    ConfigSnapshot, FailureReport, RecoveryOutcome, RecoverySupervisor, TransportStatus,
+    CALL_LEDGER_CAPACITY, ConfigSnapshot, FailureReport, LedgerOutcome, RecoveryOutcome,
+    RecoverySupervisor, SessionGeneration, SharedCallLedger, ToolWrite, TransportStatus,
 };
 use crate::recovery::{DeliveryCertainty, RecoveryCause, RecoveryPolicy};
-use crate::session::{ContextMutationOutcome, RealtimeSession};
+use crate::session::{ContextMutationOutcome, RealtimeSession, ToolDelivery};
 use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -609,6 +610,7 @@ impl RealtimeRunnerBuilder {
             tool_fence: Arc::new(std::sync::Mutex::new(ToolCallFence::default())),
             config_update_lock: tokio::sync::Mutex::new(()),
             last_polled_reconnected_epoch: AtomicU64::new(0),
+            reanswer_queue: ReanswerQueue::new(),
         })
     }
 }
@@ -682,6 +684,76 @@ pub struct RealtimeRunner {
     config_update_lock: tokio::sync::Mutex<()>,
     /// `reconnected_epoch` of the generation from which the runner last polled events.
     last_polled_reconnected_epoch: AtomicU64,
+    /// Bounded FIFO queue draining replayed settled tool-call re-answers in causal order.
+    reanswer_queue: ReanswerQueue,
+}
+
+struct ReanswerItem {
+    source_ledger: SharedCallLedger,
+    write: ToolWrite,
+}
+
+struct ReanswerQueue {
+    tx: tokio::sync::mpsc::Sender<ReanswerItem>,
+    rx: parking_lot::Mutex<Option<tokio::sync::mpsc::Receiver<ReanswerItem>>>,
+    worker: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl ReanswerQueue {
+    fn new() -> Self {
+        let (tx, rx) = tokio::sync::mpsc::channel(CALL_LEDGER_CAPACITY);
+        Self { tx, rx: parking_lot::Mutex::new(Some(rx)), worker: parking_lot::Mutex::new(None) }
+    }
+
+    fn enqueue(
+        &self,
+        supervisor: &Arc<RecoverySupervisor>,
+        source_ledger: SharedCallLedger,
+        write: ToolWrite,
+    ) {
+        let call_id = write.call_id().to_string();
+        if self.tx.try_send(ReanswerItem { source_ledger, write }).is_err() {
+            tracing::warn!(
+                tool.call_id = %call_id,
+                "dropping replayed tool-call re-answer: bounded FIFO queue full or closed"
+            );
+            return;
+        }
+        let mut rx_slot = self.rx.lock();
+        if let Some(mut rx) = rx_slot.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let supervisor = Arc::clone(supervisor);
+                let task = handle.spawn(async move {
+                    while let Some(item) = rx.recv().await {
+                        let call_id = item.write.call_id().to_string();
+                        if let Err(err) = supervisor
+                            .invoke_write_scoped(Some(&item.source_ledger), |s| async move {
+                                item.write.send(&*s).await
+                            })
+                            .await
+                        {
+                            tracing::warn!(
+                                tool.call_id = %call_id,
+                                error = crate::recovery::error_category(&err),
+                                "failed to re-answer replayed tool call"
+                            );
+                        }
+                    }
+                });
+                *self.worker.lock() = Some(task);
+            } else {
+                *rx_slot = Some(rx);
+            }
+        }
+    }
+}
+
+impl Drop for ReanswerQueue {
+    fn drop(&mut self) {
+        if let Some(handle) = self.worker.lock().take() {
+            handle.abort();
+        }
+    }
 }
 
 fn map_write_error(err: RealtimeError, certainty: DeliveryCertainty) -> RealtimeError {
@@ -698,6 +770,138 @@ fn map_write_error_arc(err: Arc<RealtimeError>, certainty: DeliveryCertainty) ->
     }
 }
 
+enum LeasePhase {
+    PreEffect,
+    NonIdempotentStarted { tool_name: Box<str> },
+    Computed(ToolWrite),
+}
+
+/// Unforgeable 3-phase monotone linear execution witness carrying the `claim_seq`
+/// minted by `CallLedger::admit` and exclusively acquired via `CallLedger::take_lease`.
+///
+/// - Dropping in `PreEffect` rolls back strictly that claim via `CallLedger::rollback_claim`.
+/// - Dropping after [`Self::mark_non_idempotent_started`] settles `outcome_unknown`
+///   via `CallLedger::answer_claim` so warm recovery never double-executes side effects.
+/// - Dropping after [`Self::mark_computed`] (e.g., mid-`invoke_write`) settles the
+///   computed [`ToolWrite`] via `CallLedger::answer_claim` instead of stranding `InFlight`.
+/// - [`Self::disarm`] disables drop handling strictly after `invoke_write` returns.
+pub(crate) struct ExecutionLease {
+    ledger: Option<SharedCallLedger>,
+    call_id: Box<str>,
+    claim_seq: u64,
+    phase: LeasePhase,
+}
+
+impl ExecutionLease {
+    #[cfg(test)]
+    pub(crate) fn new(ledger: SharedCallLedger, call_id: &str, claim_seq: u64) -> Self {
+        Self {
+            ledger: Some(ledger),
+            call_id: call_id.into(),
+            claim_seq,
+            phase: LeasePhase::PreEffect,
+        }
+    }
+
+    pub(crate) fn claim(ledger: &SharedCallLedger, call_id: &str) -> Option<Self> {
+        let claim_seq = ledger.lock().take_lease(call_id)?;
+        Some(Self {
+            ledger: Some(Arc::clone(ledger)),
+            call_id: call_id.into(),
+            claim_seq,
+            phase: LeasePhase::PreEffect,
+        })
+    }
+
+    pub(crate) fn mark_non_idempotent_started(&mut self, tool_name: &str) {
+        self.phase = LeasePhase::NonIdempotentStarted { tool_name: tool_name.into() };
+    }
+
+    fn mark_computed(&mut self, write: ToolWrite) {
+        self.phase = LeasePhase::Computed(write);
+    }
+
+    fn disarm(mut self) -> Option<SharedCallLedger> {
+        self.ledger.take()
+    }
+}
+
+impl Drop for ExecutionLease {
+    fn drop(&mut self) {
+        let Some(ledger) = self.ledger.take() else {
+            return;
+        };
+        match std::mem::replace(&mut self.phase, LeasePhase::PreEffect) {
+            LeasePhase::PreEffect => {
+                ledger.lock().rollback_claim(&self.call_id, self.claim_seq);
+            }
+            LeasePhase::NonIdempotentStarted { tool_name } => {
+                let output = adk_core::outcome_unknown_response(format!(
+                    "tool '{tool_name}' was interrupted after it started; its outcome is unknown"
+                ));
+                ledger
+                    .lock()
+                    .answer_claim(self.claim_seq, ToolWrite::output_only(&*self.call_id, output));
+            }
+            LeasePhase::Computed(write) => {
+                ledger.lock().answer_claim(self.claim_seq, write);
+            }
+        }
+    }
+}
+
+/// Pure result of evaluating a tool call before any wire write or ledger mutation.
+#[must_use]
+pub(crate) enum ToolEvalOutcome {
+    /// Fenced or cancelled before producing a deliverable output; dropping the
+    /// lease rolls back `CallSlot::InFlight` with no wire traffic.
+    SilentAbort,
+    /// Output ready to transmit when `auto_respond_tools` is enabled.
+    /// `arm_followup` controls whether `pending_tool_response` is armed after
+    /// `ToolDelivery::Sent` (never clearing another sibling tool's flag).
+    Output { value: serde_json::Value, arm_followup: bool },
+}
+
+impl ToolEvalOutcome {
+    pub(crate) fn output(value: serde_json::Value) -> Self {
+        Self::Output { value, arm_followup: true }
+    }
+
+    pub(crate) fn gated(cancelled: bool, value: serde_json::Value) -> Self {
+        if cancelled { Self::SilentAbort } else { Self::Output { value, arm_followup: true } }
+    }
+
+    pub(crate) async fn settle(
+        self,
+        runner: &RealtimeRunner,
+        call_id: &str,
+        lease: Option<ExecutionLease>,
+        followup_token: Option<&CancellationToken>,
+    ) -> Result<()> {
+        let Self::Output { value, arm_followup } = self else {
+            return Ok(());
+        };
+        if !runner.runner_config.auto_respond_tools {
+            return Ok(());
+        }
+        let delivery =
+            runner.deliver_tool_write(ToolWrite::output_only(call_id, value), lease).await?;
+        if delivery == ToolDelivery::Sent
+            && arm_followup
+            && !followup_token.is_some_and(CancellationToken::is_cancelled)
+        {
+            runner.pending_tool_response.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+}
+
+enum PollLease {
+    Unleased,
+    #[cfg(feature = "integration")]
+    AutoRespond,
+}
+
 impl RealtimeRunner {
     /// Create a new builder.
     pub fn builder() -> RealtimeRunnerBuilder {
@@ -710,27 +914,53 @@ impl RealtimeRunner {
         F: FnOnce(Arc<dyn crate::session::RealtimeSession>) -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
     {
-        let gen_item = self
-            .supervisor
-            .admit_write()
-            .await
-            .map_err(|e| map_write_error(e, DeliveryCertainty::NotAttempted))?;
-
-        match op(Arc::clone(&gen_item.session)).await {
-            Ok(res) => Ok(res),
-            Err(err) => {
-                let err_arc = Arc::new(err);
-                gen_item.wait_graceful_end_pending().await;
-                if !(gen_item.is_graceful_end() || gen_item.session.is_gracefully_ended()) {
-                    let report = FailureReport {
-                        generation: gen_item.id,
-                        cause: RecoveryCause::WriteFailed(err_arc.clone()),
-                    };
-                    let _ = self.supervisor.report_failure(report).await;
-                }
-                Err(map_write_error_arc(err_arc, DeliveryCertainty::Indeterminate))
-            }
+        match self.supervisor.invoke_write_scoped(None, op).await? {
+            Some(res) => Ok(res),
+            None => unreachable!("unscoped invoke_write_scoped never filters by ledger"),
         }
+    }
+
+    async fn deliver_tool_write(
+        &self,
+        write: ToolWrite,
+        mut lease: Option<ExecutionLease>,
+    ) -> Result<ToolDelivery> {
+        // Transition the lease to `Computed` before awaiting `invoke_write` so
+        // dropping mid-write settles `write` via `answer_claim`, and capture the
+        // current ledger beforehand on unleased paths to prevent cross-epoch drift.
+        let unleased_ledger = match &mut lease {
+            Some(active_lease) => {
+                active_lease.mark_computed(write.clone());
+                None
+            }
+            None => self.supervisor.current_call_ledger().await,
+        };
+        let send_write = write.clone();
+        let marks_output_failed = write.marks_output_failed_on_err();
+        let delivery = self.invoke_write(|s| async move { send_write.send(&*s).await }).await;
+        if marks_output_failed && delivery.is_err() {
+            self.tool_output_failed.store(true, Ordering::Release);
+        }
+        let ledger = match lease {
+            Some(active_lease) => active_lease.disarm(),
+            None => unleased_ledger,
+        };
+        match &delivery {
+            Ok(ToolDelivery::Sent) => {
+                if let Some(ledger) = ledger {
+                    ledger.lock().answer(write);
+                }
+            }
+            Err(_) => {
+                // CALM monotone join: keep an already-computed output settled
+                // across recovery reconnects instead of re-executing side effects.
+                if let Some(ledger) = ledger {
+                    ledger.lock().answer_in_flight(write);
+                }
+            }
+            Ok(ToolDelivery::Suppressed) => {}
+        }
+        delivery
     }
 
     /// Connect to the realtime provider.
@@ -1320,7 +1550,33 @@ impl RealtimeRunner {
     /// Provides pull-based reading parity with [`run`](Self::run). `next_event` subscribes to generation
     /// change signals and automatically switches to newly published generations without blocking on
     /// graceful closure of older sessions. Connection losses trigger background recovery automatically.
+    fn claim_event_lease(
+        gen_item: &SessionGeneration,
+        event: &ServerEvent,
+    ) -> Option<ExecutionLease> {
+        match event {
+            ServerEvent::FunctionCallDone { call_id, .. } => {
+                ExecutionLease::claim(&gen_item.call_ledger, call_id)
+            }
+            _ => None,
+        }
+    }
+
     pub async fn next_event(&self) -> Option<Result<ServerEvent>> {
+        self.next_event_inner(PollLease::Unleased).await.map(|r| r.map(|(event, _)| event))
+    }
+
+    #[cfg(feature = "integration")]
+    pub(crate) async fn next_event_leased(
+        &self,
+    ) -> Option<Result<(ServerEvent, Option<ExecutionLease>)>> {
+        self.next_event_inner(PollLease::AutoRespond).await
+    }
+
+    async fn next_event_inner(
+        &self,
+        poll_lease: PollLease,
+    ) -> Option<Result<(ServerEvent, Option<ExecutionLease>)>> {
         loop {
             let mut watcher = self.supervisor.subscribe_generation();
             let gen_item = match self.supervisor.get_active_generation().await {
@@ -1351,9 +1607,23 @@ impl RealtimeRunner {
             {
                 Some(Ok(ServerEvent::PlannedRotation { time_left })) => {
                     let _ = self.handle_planned_rotation(current_gen_id, time_left.clone()).await;
-                    return Some(Ok(ServerEvent::PlannedRotation { time_left }));
+                    return Some(Ok((ServerEvent::PlannedRotation { time_left }, None)));
                 }
-                Some(Ok(event)) => return Some(Ok(event)),
+                Some(Ok(event)) => match self.classify_polled_event(&gen_item, event) {
+                    Some(event) => {
+                        let lease = match poll_lease {
+                            #[cfg(feature = "integration")]
+                            PollLease::AutoRespond if self.runner_config.auto_respond_tools => {
+                                Self::claim_event_lease(&gen_item, &event)
+                            }
+                            #[cfg(feature = "integration")]
+                            PollLease::AutoRespond => None,
+                            PollLease::Unleased => None,
+                        };
+                        return Some(Ok((event, lease)));
+                    }
+                    None => continue,
+                },
                 Some(Err(e)) => {
                     match self
                         .report_read_failure(
@@ -1406,7 +1676,7 @@ impl RealtimeRunner {
 
     /// Send tool response.
     pub async fn send_tool_response(&self, response: ToolResponse) -> Result<()> {
-        self.invoke_write(|s| async move { s.send_tool_response(response).await }).await
+        self.deliver_tool_write(ToolWrite::response(response), None).await.map(|_| ())
     }
 
     /// Execute tool call.
@@ -1421,18 +1691,7 @@ impl RealtimeRunner {
 
     /// Send tool result.
     pub async fn send_tool_result(&self, call_id: &str, output: serde_json::Value) -> Result<()> {
-        if !self.runner_config.auto_respond_tools {
-            return Ok(());
-        }
-        let response = ToolResponse { call_id: call_id.to_string(), output, scheduling: None };
-        if let Err(e) =
-            self.invoke_write(|s| async move { s.send_tool_output(response).await }).await
-        {
-            self.tool_output_failed.store(true, Ordering::Release);
-            return Err(e);
-        }
-        self.pending_tool_response.store(true, Ordering::Release);
-        Ok(())
+        ToolEvalOutcome::output(output).settle(self, call_id, None, None).await
     }
 
     /// Run with cancellation token.
@@ -1522,10 +1781,20 @@ impl RealtimeRunner {
                     let event_res = self.meter_polled(event_res).await;
                     match event_res {
                         Some(Ok(event)) => {
+                            let Some(event) = self.classify_polled_event(&gen_item, event) else {
+                                continue;
+                            };
+                            let lease = if self.runner_config.auto_execute_tools
+                                && self.runner_config.auto_respond_tools
+                            {
+                                Self::claim_event_lease(&gen_item, &event)
+                            } else {
+                                None
+                            };
                             if let Some(call) =
                                 self.handle_event_for_generation(event, Some(current_gen_id)).await?
                             {
-                                running_tools.push(self.run_tool_call(call));
+                                running_tools.push(self.run_tool_call_with_lease(call, lease));
                             }
                         }
                         Some(Err(e)) => {
@@ -1597,8 +1866,18 @@ impl RealtimeRunner {
         Ok(())
     }
 
-    /// Run one dispatched tool call under the configured concurrency bound.
+    /// Run one dispatched tool call under the configured concurrency bound (test helper).
+    #[cfg(test)]
     async fn run_tool_call(&self, call: PendingToolCall) -> Result<()> {
+        self.run_tool_call_with_lease(call, None).await
+    }
+
+    /// Run one dispatched tool call under the configured concurrency bound.
+    async fn run_tool_call_with_lease(
+        &self,
+        call: PendingToolCall,
+        mut lease: Option<ExecutionLease>,
+    ) -> Result<()> {
         struct ToolCounterGuard<'a>(&'a RealtimeRunner);
         impl<'a> Drop for ToolCounterGuard<'a> {
             fn drop(&mut self) {
@@ -1625,13 +1904,27 @@ impl RealtimeRunner {
             permit = Arc::clone(&self.tool_permits).acquire_owned() => Some(permit),
         };
         let Some(permit) = permit else {
+            drop(lease);
             drop(guard);
             return Ok(());
         };
         let result = if token.is_cancelled() {
+            drop(lease);
             Ok(())
         } else {
-            self.execute_tool_call_fenced(&call.call_id, &call.name, &call.arguments, &token).await
+            match self
+                .evaluate_tool_call_fenced(
+                    &call.call_id,
+                    &call.name,
+                    &call.arguments,
+                    &token,
+                    lease.as_mut(),
+                )
+                .await
+            {
+                Ok(outcome) => outcome.settle(self, &call.call_id, lease, Some(&token)).await,
+                Err(e) => Err(e),
+            }
         };
         drop(permit);
 
@@ -1652,6 +1945,56 @@ impl RealtimeRunner {
     #[cfg(test)]
     async fn handle_event(&self, event: ServerEvent) -> Result<Option<PendingToolCall>> {
         self.handle_event_for_generation(event, None).await
+    }
+
+    /// Retrieve the currently active generation (test utility).
+    #[cfg(test)]
+    pub(crate) async fn active_generation(&self) -> Result<SessionGeneration> {
+        self.supervisor.get_active_generation().await
+    }
+
+    /// Synchronously classify an inbound event against `gen_item`'s shared
+    /// [`CallLedger`] and interpret the resulting [`LedgerOutcome`]. Zero `.await`
+    /// points keeps `tokio::select!` cancellation from dropping a popped `FunctionCallDone`.
+    pub(crate) fn classify_polled_event(
+        &self,
+        gen_item: &SessionGeneration,
+        event: ServerEvent,
+    ) -> Option<ServerEvent> {
+        let outcome = gen_item.call_ledger.lock().classify_event(event);
+        self.apply_ledger_outcome(gen_item, outcome)
+    }
+
+    /// Interpret a pure [`LedgerOutcome`], suppressing duplicates or enqueueing
+    /// a managed `Reanswer` write onto the runner's bounded FIFO queue.
+    fn apply_ledger_outcome(
+        &self,
+        gen_item: &SessionGeneration,
+        outcome: LedgerOutcome,
+    ) -> Option<ServerEvent> {
+        match outcome {
+            LedgerOutcome::Forward(event) => Some(event),
+            LedgerOutcome::SuppressDuplicate { call_id } => {
+                tracing::debug!(
+                    tool.call_id = %call_id,
+                    "suppressing replayed in-flight tool call"
+                );
+                None
+            }
+            LedgerOutcome::Reanswer(write) => {
+                tracing::debug!(
+                    tool.call_id = %write.call_id(),
+                    kind = ?write.kind,
+                    "enqueueing re-answer for replayed settled tool call"
+                );
+                self.reanswer_queue.enqueue(
+                    &self.supervisor,
+                    Arc::clone(&gen_item.call_ledger),
+                    write,
+                );
+                None
+            }
+        }
     }
 
     /// Process a single event tagged with its source generation ID.
@@ -2050,27 +2393,42 @@ impl RealtimeRunner {
             Some(token) => (token, false),
             None => (self.register_tool_call(call_id, name), true),
         };
-        let result = self.execute_tool_call_fenced(call_id, name, arguments, &token).await;
+        let mut lease = if self.runner_config.auto_respond_tools {
+            self.supervisor
+                .current_call_ledger()
+                .await
+                .and_then(|ledger| ExecutionLease::claim(&ledger, call_id))
+        } else {
+            None
+        };
+        let result = match self
+            .evaluate_tool_call_fenced(call_id, name, arguments, &token, lease.as_mut())
+            .await
+        {
+            Ok(outcome) => outcome.settle(self, call_id, lease, Some(&token)).await,
+            Err(e) => Err(e),
+        };
         if owns_entry {
             self.unregister_tool_call(call_id);
         }
         result
     }
 
-    /// [`execute_tool_call`](Self::execute_tool_call) under a fence token:
+    /// Pure tool evaluation under a fence token (zero wire I/O, zero ledger writes):
     /// cancellation is checked before authorization and before execution,
     /// and a fenced call's output and follow-up response are suppressed —
     /// except a non-idempotent call cancelled after it started, whose
     /// withheld result is answered as outcome-unknown, never as a success.
-    async fn execute_tool_call_fenced(
+    pub(crate) async fn evaluate_tool_call_fenced(
         &self,
         call_id: &str,
         name: &str,
         arguments: &serde_json::Value,
         token: &CancellationToken,
-    ) -> Result<()> {
+        lease: Option<&mut ExecutionLease>,
+    ) -> Result<ToolEvalOutcome> {
         if token.is_cancelled() {
-            return Ok(());
+            return Ok(ToolEvalOutcome::SilentAbort);
         }
         if self.circuit_breaker_tripped.load(Ordering::Acquire) {
             tracing::warn!(
@@ -2083,18 +2441,7 @@ impl RealtimeRunner {
                 "reason": "tool_unavailable",
                 "error": "circuit_breaker_open"
             });
-            if self.runner_config.auto_respond_tools && !token.is_cancelled() {
-                let response =
-                    ToolResponse { call_id: call_id.to_string(), output: result, scheduling: None };
-                if let Err(e) =
-                    self.invoke_write(|s| async move { s.send_tool_output(response).await }).await
-                {
-                    self.tool_output_failed.store(true, Ordering::Release);
-                    return Err(e);
-                }
-                self.pending_tool_response.store(true, Ordering::Release);
-            }
-            return Ok(());
+            return Ok(ToolEvalOutcome::gated(token.is_cancelled(), result));
         }
 
         let args = match parse_tool_arguments(arguments) {
@@ -2103,22 +2450,7 @@ impl RealtimeRunner {
                 let result = serde_json::json!({
                     "error": format!("Tool '{name}' was not run: {reason}")
                 });
-                if self.runner_config.auto_respond_tools && !token.is_cancelled() {
-                    let response = ToolResponse {
-                        call_id: call_id.to_string(),
-                        output: result,
-                        scheduling: None,
-                    };
-                    if let Err(e) = self
-                        .invoke_write(|s| async move { s.send_tool_output(response).await })
-                        .await
-                    {
-                        self.tool_output_failed.store(true, Ordering::Release);
-                        return Err(e);
-                    }
-                    self.pending_tool_response.store(true, Ordering::Release);
-                }
-                return Ok(());
+                return Ok(ToolEvalOutcome::gated(token.is_cancelled(), result));
             }
         };
 
@@ -2139,11 +2471,13 @@ impl RealtimeRunner {
                 // Fenced before authorization: a withdrawn call is never
                 // authorized, let alone executed.
                 if token.is_cancelled() {
-                    return Ok(());
+                    return Ok(ToolEvalOutcome::SilentAbort);
                 }
                 let authorized = tokio::select! {
                     biased;
-                    _ = token.cancelled() => return Ok(()),
+                    _ = token.cancelled() => {
+                        return Ok(ToolEvalOutcome::SilentAbort);
+                    }
                     authorized = self.authorize_tool_call(call) => authorized?,
                 };
                 let result = match authorized {
@@ -2151,7 +2485,12 @@ impl RealtimeRunner {
                         // Fenced again before execution, and the handler
                         // runs under the token: cancellation drops it.
                         if token.is_cancelled() {
-                            return Ok(());
+                            return Ok(ToolEvalOutcome::SilentAbort);
+                        }
+                        if effect == adk_core::ToolEffect::NonIdempotent
+                            && let Some(lease) = lease
+                        {
+                            lease.mark_non_idempotent_started(name);
                         }
                         let call = ToolCall {
                             call_id: call_id.to_string(),
@@ -2174,7 +2513,7 @@ impl RealtimeRunner {
                                         "tool '{name}' was cancelled after it started; its outcome is unknown"
                                     ))
                                 } else {
-                                    return Ok(());
+                                    return Ok(ToolEvalOutcome::SilentAbort);
                                 }
                             }
                             Some(Ok(Ok(value))) => {
@@ -2261,24 +2600,10 @@ impl RealtimeRunner {
 
         if token.is_cancelled() && !fenced_outcome_unknown {
             // Fenced before it could finish: no output, no follow-up.
-            return Ok(());
+            return Ok(ToolEvalOutcome::SilentAbort);
         }
 
-        if self.runner_config.auto_respond_tools {
-            let response =
-                ToolResponse { call_id: call_id.to_string(), output: result, scheduling: None };
-            if let Err(e) =
-                self.invoke_write(|s| async move { s.send_tool_output(response).await }).await
-            {
-                self.tool_output_failed.store(true, Ordering::Release);
-                return Err(e);
-            }
-            if !fenced_outcome_unknown {
-                self.pending_tool_response.store(true, Ordering::Release);
-            }
-        }
-
-        Ok(())
+        Ok(ToolEvalOutcome::Output { value: result, arm_followup: !fenced_outcome_unknown })
     }
 
     /// The system instruction the next connection will use.
@@ -2302,13 +2627,6 @@ impl RealtimeRunner {
                 });
             })
             .await;
-    }
-
-    /// Forget a pending tool response, so no follow-up response is owed
-    /// for a call the fence has since cancelled.
-    #[cfg(feature = "integration")]
-    pub(crate) fn clear_pending_tool_response(&self) {
-        self.pending_tool_response.store(false, Ordering::Release);
     }
 
     /// Trigger the single follow-up response owed after a tool-dispatching turn.

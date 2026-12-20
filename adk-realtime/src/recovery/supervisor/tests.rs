@@ -16,13 +16,24 @@ enum DetachBehavior {
     FailExpired,
 }
 
+type OnSendToolResponse = Arc<dyn Fn(ToolResponse) -> Result<()> + Send + Sync>;
+
 /// Unified configurable test double replacing repeated 15-method mock
 /// `RealtimeSession` boilerplate across supervisor unit and concurrency suites.
 struct StubSession {
     id: String,
     recovery: Option<Arc<dyn RealtimeRecovery>>,
     detach_behavior: DetachBehavior,
+    complete_ok: bool,
     complete_expired: bool,
+    on_send_tool_response: Option<OnSendToolResponse>,
+    on_send_tool_output: Option<OnSendToolResponse>,
+    delayed_output: Option<(&'static str, Duration)>,
+    create_response_calls: Option<Arc<AtomicUsize>>,
+    send_tool_response_entered: Option<Arc<tokio::sync::Notify>>,
+    suppress_tool_delivery: bool,
+    queued_events: parking_lot::Mutex<std::collections::VecDeque<ServerEvent>>,
+    on_next_event: Option<Arc<dyn Fn() + Send + Sync>>,
     gracefully_ended: AtomicBool,
     closed: AtomicBool,
     detached: AtomicBool,
@@ -34,11 +45,67 @@ impl StubSession {
             id: id.into(),
             recovery: None,
             detach_behavior: DetachBehavior::Unsupported,
+            complete_ok: false,
             complete_expired: false,
+            on_send_tool_response: None,
+            on_send_tool_output: None,
+            delayed_output: None,
+            create_response_calls: None,
+            send_tool_response_entered: None,
+            suppress_tool_delivery: false,
+            queued_events: parking_lot::Mutex::new(std::collections::VecDeque::new()),
+            on_next_event: None,
             gracefully_ended: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             detached: AtomicBool::new(false),
         }
+    }
+
+    fn with_blocking_send_tool_response(mut self, entered: Arc<tokio::sync::Notify>) -> Self {
+        self.send_tool_response_entered = Some(entered);
+        self
+    }
+
+    fn with_on_send_tool_response(
+        mut self,
+        handler: impl Fn(ToolResponse) -> Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        self.on_send_tool_response = Some(Arc::new(handler));
+        self
+    }
+
+    fn with_on_send_tool_output(
+        mut self,
+        handler: impl Fn(ToolResponse) -> Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        self.on_send_tool_output = Some(Arc::new(handler));
+        self
+    }
+
+    fn with_delayed_output(mut self, call_id: &'static str, delay: Duration) -> Self {
+        self.delayed_output = Some((call_id, delay));
+        self
+    }
+
+    fn with_suppressed_tool_delivery(mut self) -> Self {
+        self.suppress_tool_delivery = true;
+        self
+    }
+
+    fn with_create_response_counter(mut self, counter: Arc<AtomicUsize>) -> Self {
+        self.create_response_calls = Some(counter);
+        self
+    }
+
+    fn with_queued_events(mut self, events: impl IntoIterator<Item = ServerEvent>) -> Self {
+        self.queued_events = parking_lot::Mutex::new(events.into_iter().collect());
+        self
+    }
+
+    #[cfg(feature = "integration")]
+    fn with_on_next_event(mut self, handler: impl Fn() + Send + Sync + 'static) -> Self {
+        self.on_next_event = Some(Arc::new(handler));
+        self
     }
 
     fn with_recovery(mut self, recovery: Arc<dyn RealtimeRecovery>) -> Self {
@@ -48,6 +115,11 @@ impl StubSession {
 
     fn with_detach_behavior(mut self, detach_behavior: DetachBehavior) -> Self {
         self.detach_behavior = detach_behavior;
+        self
+    }
+
+    fn with_complete_ok(mut self) -> Self {
+        self.complete_ok = true;
         self
     }
 
@@ -95,8 +167,47 @@ impl RealtimeSession for StubSession {
         Ok(())
     }
 
-    async fn send_tool_response(&self, _response: ToolResponse) -> Result<()> {
-        Ok(())
+    async fn send_tool_response(&self, response: ToolResponse) -> Result<()> {
+        self.send_tool_response_checked(response).await.map(|_| ())
+    }
+
+    async fn send_tool_output(&self, response: ToolResponse) -> Result<()> {
+        self.send_tool_output_checked(response).await.map(|_| ())
+    }
+
+    async fn send_tool_response_checked(
+        &self,
+        response: ToolResponse,
+    ) -> Result<crate::session::ToolDelivery> {
+        if let Some(entered) = &self.send_tool_response_entered {
+            entered.notify_one();
+            futures::future::pending::<()>().await;
+        }
+        if self.suppress_tool_delivery {
+            return Ok(crate::session::ToolDelivery::Suppressed);
+        }
+        match &self.on_send_tool_response {
+            Some(handler) => handler(response).map(|()| crate::session::ToolDelivery::Sent),
+            None => Ok(crate::session::ToolDelivery::Sent),
+        }
+    }
+
+    async fn send_tool_output_checked(
+        &self,
+        response: ToolResponse,
+    ) -> Result<crate::session::ToolDelivery> {
+        if let Some((target_id, delay)) = self.delayed_output
+            && response.call_id == target_id
+        {
+            tokio::time::sleep(delay).await;
+        }
+        if self.suppress_tool_delivery {
+            return Ok(crate::session::ToolDelivery::Suppressed);
+        }
+        match &self.on_send_tool_output {
+            Some(handler) => handler(response).map(|()| crate::session::ToolDelivery::Sent),
+            None => self.send_tool_response_checked(response).await,
+        }
     }
 
     async fn commit_audio(&self) -> Result<()> {
@@ -108,6 +219,9 @@ impl RealtimeSession for StubSession {
     }
 
     async fn create_response(&self) -> Result<()> {
+        if let Some(counter) = &self.create_response_calls {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
         Ok(())
     }
 
@@ -120,7 +234,11 @@ impl RealtimeSession for StubSession {
     }
 
     async fn next_event(&self) -> Option<Result<ServerEvent>> {
-        None
+        let ev = self.queued_events.lock().pop_front()?;
+        if let Some(cb) = &self.on_next_event {
+            cb();
+        }
+        Some(Ok(ev))
     }
 
     fn events(
@@ -130,7 +248,11 @@ impl RealtimeSession for StubSession {
     }
 
     async fn complete_silently(&self) -> Result<bool> {
-        if self.complete_expired { Err(RealtimeError::InteractionExpired) } else { Ok(false) }
+        if self.complete_expired {
+            Err(RealtimeError::InteractionExpired)
+        } else {
+            Ok(self.complete_ok)
+        }
     }
 
     async fn suspend_detached(&self) -> Result<bool> {
@@ -155,6 +277,36 @@ impl RealtimeSession for StubSession {
         _config: crate::config::RealtimeConfig,
     ) -> Result<crate::session::ContextMutationOutcome> {
         Ok(crate::session::ContextMutationOutcome::Applied)
+    }
+}
+
+struct StubModel;
+
+#[async_trait]
+impl crate::model::RealtimeModel for StubModel {
+    fn provider(&self) -> &str {
+        "stub"
+    }
+    fn model_id(&self) -> &str {
+        "stub-model"
+    }
+    fn supports_realtime(&self) -> bool {
+        true
+    }
+    fn supported_input_formats(&self) -> Vec<crate::audio::AudioFormat> {
+        vec![]
+    }
+    fn supported_output_formats(&self) -> Vec<crate::audio::AudioFormat> {
+        vec![]
+    }
+    fn available_voices(&self) -> Vec<&'static str> {
+        vec![]
+    }
+    async fn connect(
+        &self,
+        _config: crate::config::RealtimeConfig,
+    ) -> Result<crate::session::BoxedSession> {
+        Ok(Box::new(StubSession::new("stub-connected")))
     }
 }
 
@@ -1789,7 +1941,10 @@ async fn planned_replacement_after_graceful_end_returns_stale_without_recovering
         .await
         .expect("planned rotation after graceful end must return Stale");
     assert!(matches!(outcome, RecoveryOutcome::Stale(_)));
-    assert!(matches!(supervisor.core.read().await.state, ManagedState::Serving { .. }));
+    assert!(matches!(
+        supervisor.core.read().await.state,
+        ManagedState::Live(LiveEpoch { mode: LiveMode::Serving { .. }, .. })
+    ));
 }
 
 #[tokio::test]
@@ -1810,7 +1965,10 @@ async fn unsupported_complete_silently_preserves_inflight_planned_rotation() {
         supervisor
             .core
             .write(|core| {
-                if let ManagedState::Serving { planned, .. } = &mut core.state {
+                if let ManagedState::Live(LiveEpoch {
+                    mode: LiveMode::Serving { planned }, ..
+                }) = &mut core.state
+                {
                     *planned = Some(Arc::clone(&txn));
                 }
             })
@@ -1823,7 +1981,10 @@ async fn unsupported_complete_silently_preserves_inflight_planned_rotation() {
         "Ok(false) must not cancel an in-flight planned rotation"
     );
     let core = supervisor.core.read().await;
-    assert!(matches!(&core.state, ManagedState::Serving { planned: Some(p), .. } if p.id == 1));
+    assert!(matches!(
+        &core.state,
+        ManagedState::Live(LiveEpoch { mode: LiveMode::Serving { planned: Some(p) }, .. }) if p.id == 1
+    ));
 }
 
 #[tokio::test]
@@ -1841,7 +2002,8 @@ async fn apply_attempt_result_waits_for_graceful_end_pending_and_refuses_prematu
         Arc::new(StubSession::new("gen-n").with_detach_behavior(DetachBehavior::DetachOk));
     let candidate_session =
         Arc::new(StubSession::new("gen-n-plus-1").with_detach_behavior(DetachBehavior::DetachOk));
-    let active_gen = Arc::new(SessionGeneration::new(1, active_session.clone()));
+    let ledger = EpochLedger::new();
+    let active_gen = ledger.bind_generation(1, active_session.clone(), None, 0);
     assert!(active_gen.begin_graceful_end_pending());
     let txn = Arc::new(ReplacementTxn::new(
         10,
@@ -1852,10 +2014,11 @@ async fn apply_attempt_result_waits_for_graceful_end_pending_and_refuses_prematu
         },
     ));
     let core_cell = Arc::new(super::CoreCell::new(SupervisorCore {
-        state: ManagedState::Serving {
-            active: Arc::clone(&active_gen),
-            planned: Some(Arc::clone(&txn)),
-        },
+        state: ManagedState::Live(LiveEpoch {
+            generation: Arc::clone(&active_gen),
+            ledger,
+            mode: LiveMode::Serving { planned: Some(Arc::clone(&txn)) },
+        }),
         config: ConfigSnapshot::default(),
         next_generation_id: 2,
         next_txn_id: 11,
@@ -2192,6 +2355,9 @@ proptest! {
                 terminal_locked = true;
                 prop_assert!(core.admit_write().is_err());
             }
+            if matches!(core.state, ManagedState::Uninitialized | ManagedState::Terminal { .. }) {
+                prop_assert!(core.state.call_ledger().is_none());
+            }
 
             // Law 2: Generation IDs and reconnected epochs are monotonically non-decreasing.
             let cur_next_gen = core.next_generation_id;
@@ -2201,15 +2367,798 @@ proptest! {
             prev_next_gen = cur_next_gen;
             prev_epoch = cur_epoch;
 
-            // Law 3: `admit_write()` succeeds iff `Serving` with `active.phase() == Open`.
+            // Law 3: `admit_write()` succeeds iff `Serving` with `generation.phase() == Open`.
             let expected_admit = matches!(
                 &core.state,
-                ManagedState::Serving { active, .. }
-                    if active.phase() == GenerationPhase::Open && !active.session.is_gracefully_ended()
+                ManagedState::Live(LiveEpoch {
+                    generation,
+                    mode: LiveMode::Serving { .. },
+                    ..
+                }) if generation.phase() == GenerationPhase::Open
+                    && !generation.session.is_gracefully_ended()
             );
             prop_assert_eq!(core.admit_write().is_ok(), expected_admit);
+            prop_assert_eq!(
+                matches!(core.liveness(), crate::recovery::TransportLiveness::Healthy { .. }),
+                expected_admit
+            );
         }
     }
+}
+
+proptest! {
+    /// Verifies the 4 universal algebraic laws of `CallLedger` over arbitrary
+    /// operation words:
+    /// 1. Monotone Settlement (first-write-wins; `answer_in_flight` promotes `InFlight -> Answered`
+    ///    without fabricating unseen slots).
+    /// 2. Linear Capability Non-Interference (`rollback_claim` with a wrong `claim_seq` is a no-op).
+    /// 3. Absorbing Top (`EpochLedger` drop transitions to `Sealed`, where all mutations are identities).
+    /// 4. Lexicographic Eviction (`len() <= cap`, never evicting `InFlight` while any `Answered` exists).
+    #[test]
+    fn prop_call_ledger_algebraic_laws(
+        ops in prop::collection::vec((0u8..7u8, 0u8..8u8), 1..100),
+    ) {
+        let cap = 4usize;
+        let mut owner = Some(EpochLedger::with_capacity(cap));
+        let shared = owner.as_ref().unwrap().shared();
+        let mut claims: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+        let mut step_idx = 0u64;
+
+        for (op, idx) in ops {
+            step_idx += 1;
+            let id = format!("k{idx}");
+            let mut ledger = shared.lock();
+            if ledger.is_sealed() {
+                // Law 3: Absorbing Top.
+                prop_assert_eq!(ledger.len(), 0);
+                prop_assert_eq!(ledger.admit(&id), CallAdmission::Deliver { claim_seq: None });
+                ledger.answer(ToolWrite::response(ToolResponse::new(&id, serde_json::json!({ "s": step_idx }))));
+                ledger.answer_in_flight(ToolWrite::output_only(&id, serde_json::json!({ "s": step_idx })));
+                ledger.rollback_claim(&id, 0);
+                ledger.cancel_one(&id);
+                prop_assert_eq!(ledger.len(), 0);
+                prop_assert!(ledger.is_sealed());
+                continue;
+            }
+
+            let prev_slot = ledger.slot(&id).cloned();
+            let in_flight_ids: Vec<String> = (0u8..8u8)
+                .map(|i| format!("k{i}"))
+                .filter(|k| matches!(ledger.slot(k), Some(CallSlot::InFlight { .. })))
+                .collect();
+            let has_answered = (0u8..8u8)
+                .map(|i| format!("k{i}"))
+                .any(|k| matches!(ledger.slot(&k), Some(CallSlot::Answered { .. })));
+
+            match op {
+                0 => {
+                    let admission = ledger.admit(&id);
+                    if let CallAdmission::Deliver { claim_seq: Some(seq) } = admission {
+                        claims.insert(id.clone(), seq);
+                        // Law 4: admitting a fresh key while any Answered exists never evicts InFlight.
+                        if prev_slot.is_none() && has_answered {
+                            for live in &in_flight_ids {
+                                let still_in_flight = matches!(
+                                    ledger.slot(live),
+                                    Some(CallSlot::InFlight { .. })
+                                );
+                                prop_assert!(still_in_flight);
+                            }
+                        }
+                    } else if let Some(CallSlot::Answered { write, .. }) = prev_slot {
+                        prop_assert_eq!(admission, CallAdmission::Reanswer(write));
+                    } else {
+                        prop_assert_eq!(admission, CallAdmission::Duplicate);
+                    }
+                }
+                1 => {
+                    let write = ToolWrite::response(ToolResponse::new(
+                        &id,
+                        serde_json::json!({ "step": step_idx }),
+                    ));
+                    ledger.answer(write.clone());
+                    // Law 1: first-write-wins.
+                    if let Some(CallSlot::Answered { write: prev, .. }) = prev_slot {
+                        prop_assert_eq!(ledger.admit(&id), CallAdmission::Reanswer(prev));
+                    } else {
+                        prop_assert_eq!(ledger.admit(&id), CallAdmission::Reanswer(write));
+                    }
+                }
+                2 => {
+                    let write = ToolWrite::output_only(&id, serde_json::json!({ "step": step_idx }));
+                    ledger.answer_in_flight(write.clone());
+                    match prev_slot {
+                        Some(CallSlot::Answered { write: prev, .. }) => {
+                            prop_assert_eq!(ledger.admit(&id), CallAdmission::Reanswer(prev));
+                        }
+                        Some(CallSlot::InFlight { .. }) => {
+                            prop_assert_eq!(ledger.admit(&id), CallAdmission::Reanswer(write));
+                        }
+                        None => {
+                            prop_assert!(ledger.slot(&id).is_none());
+                        }
+                    }
+                }
+                3 => {
+                    let seq = claims.get(&id).copied().unwrap_or(0);
+                    ledger.rollback_claim(&id, seq);
+                    if let Some(CallSlot::Answered { write: prev, .. }) = prev_slot {
+                        prop_assert_eq!(ledger.admit(&id), CallAdmission::Reanswer(prev));
+                    }
+                }
+                4 => {
+                    // Law 2: wrong claim_seq never mutates any slot.
+                    let wrong_seq = claims.get(&id).copied().unwrap_or(0).wrapping_add(1);
+                    ledger.rollback_claim(&id, wrong_seq);
+                    prop_assert_eq!(ledger.slot(&id).cloned(), prev_slot);
+                }
+                5 => {
+                    ledger.cancel_one(&id);
+                    prop_assert!(ledger.slot(&id).is_none());
+                }
+                _ => {
+                    drop(ledger);
+                    owner.take();
+                    prop_assert!(shared.lock().is_sealed());
+                    prop_assert_eq!(shared.lock().len(), 0);
+                    continue;
+                }
+            }
+            prop_assert!(ledger.len() <= cap);
+        }
+
+        // Empty call IDs never pollute the ledger.
+        let mut ledger = shared.lock();
+        if !ledger.is_sealed() {
+            let before = ledger.len();
+            prop_assert_eq!(ledger.admit(""), CallAdmission::Deliver { claim_seq: None });
+            prop_assert_eq!(ledger.len(), before);
+        }
+    }
+}
+
+#[test]
+fn call_ledger_confirmation_pending_upgrades_and_answer_claim_is_linear() {
+    let owner = EpochLedger::with_capacity(4);
+    let shared = owner.shared();
+    let mut ledger = shared.lock();
+    assert!(matches!(ledger.admit("held"), CallAdmission::Deliver { claim_seq: Some(_) }));
+    let held = ToolWrite::output_only("held", adk_core::confirmation_pending_response("approve"));
+    let final_a = ToolWrite::output_only("held", serde_json::json!({ "ok": 1 }));
+    let final_b = ToolWrite::output_only("held", serde_json::json!({ "ok": 2 }));
+    ledger.answer(held.clone());
+    assert_eq!(ledger.admit("held"), CallAdmission::Reanswer(held));
+    // ConfirmationPending < Final upgrades once; subsequent Final or ConfirmationPending loses.
+    ledger.answer(final_a.clone());
+    ledger.answer(final_b);
+    ledger.answer(ToolWrite::output_only(
+        "held",
+        adk_core::confirmation_pending_response("late hold"),
+    ));
+    assert_eq!(ledger.admit("held"), CallAdmission::Reanswer(final_a));
+
+    // answer_claim respects unforgeable claim_seq.
+    let CallAdmission::Deliver { claim_seq: Some(seq) } = ledger.admit("ni") else {
+        panic!("expected Deliver with claim_seq");
+    };
+    let unknown = ToolWrite::output_only("ni", adk_core::outcome_unknown_response("interrupted"));
+    ledger.answer_claim(seq.wrapping_add(1), unknown.clone());
+    assert_eq!(ledger.admit("ni"), CallAdmission::Duplicate);
+    ledger.answer_claim(seq, unknown.clone());
+    assert_eq!(ledger.admit("ni"), CallAdmission::Reanswer(unknown));
+
+    // take_lease is exclusive: granted once for Unleased InFlight, None otherwise or when sealed.
+    let CallAdmission::Deliver { claim_seq: Some(lease_seq) } = ledger.admit("exclusive") else {
+        panic!("expected Deliver with claim_seq");
+    };
+    assert_eq!(ledger.take_lease("exclusive"), Some(lease_seq));
+    assert_eq!(ledger.take_lease("exclusive"), None);
+    assert_eq!(ledger.take_lease("missing"), None);
+    assert_eq!(ledger.take_lease("held"), None);
+    drop(ledger);
+    drop(owner);
+    assert_eq!(shared.lock().take_lease("exclusive"), None);
+}
+
+#[test]
+fn supervisor_core_managed_state_owns_call_ledger_across_lifecycle() {
+    let make_core = || SupervisorCore {
+        state: ManagedState::Uninitialized,
+        config: ConfigSnapshot::default(),
+        next_generation_id: 0,
+        next_txn_id: 1,
+        reconnected_epoch: Arc::new(AtomicU64::new(0)),
+    };
+    let recover = |core: &mut SupervisorCore, gen_id: u64, cont: RecoveryContinuity, name: &str| {
+        let TxnStep::Await { txn, .. } = core.begin_reactive_recovery(
+            FailureReport { generation: gen_id, cause: RecoveryCause::UnexpectedEof },
+            tokio::time::Instant::now(),
+            Duration::from_secs(5),
+        ) else {
+            panic!("expected Recovering transition");
+        };
+        let ctx = AttemptContext {
+            originating_gen_id: gen_id,
+            kind: AttemptKind::Recovering,
+            attempt_idx: 1,
+            max_attempts: 3,
+            expected_revision: Some(0),
+            recovery_impl: None,
+        };
+        let cand: Arc<dyn RealtimeSession> = Arc::new(StubSession::new(name));
+        let step = core.step_attempt_result(&txn, &ctx, &Ok(RecoveredSession::new(cand, cont)));
+        assert!(matches!(
+            step,
+            Step::Ready(AttemptDecision { transition: AttemptTransition::Published, .. })
+        ));
+    };
+
+    let mut core = make_core();
+    assert!(core.state.call_ledger().is_none());
+    let (g0, _) = core.set_initial_session(Arc::new(StubSession::new("s0"))).unwrap();
+    let ledger0 = core.state.call_ledger().unwrap();
+    assert!(Arc::ptr_eq(&ledger0, &g0.call_ledger));
+    assert!(matches!(ledger0.lock().admit("c1"), CallAdmission::Deliver { claim_seq: Some(_) }));
+
+    // Serving -> Recovering -> Serving(Resumed) keeps the exact same EpochLedger in place.
+    recover(&mut core, g0.id, RecoveryContinuity::Resumed, "s1");
+    let ledger_res = core.state.call_ledger().unwrap();
+    assert!(Arc::ptr_eq(&ledger0, &ledger_res));
+    assert_eq!(ledger_res.lock().admit("c1"), CallAdmission::Duplicate);
+    let expected = ToolWrite::output_only("c1", serde_json::json!({ "ok": 1 }));
+    ledger_res.lock().answer(expected.clone());
+    assert_eq!(ledger_res.lock().admit("c1"), CallAdmission::Reanswer(expected));
+
+    // Serving -> Recovering -> Serving(Reconnected) drops + seals old EpochLedger and allocates a fresh one.
+    recover(&mut core, 1, RecoveryContinuity::Reconnected, "s2");
+    let ledger_rec = core.state.call_ledger().unwrap();
+    assert!(!Arc::ptr_eq(&ledger0, &ledger_rec));
+    assert!(ledger0.lock().is_sealed());
+    assert_eq!(ledger0.lock().len(), 0);
+    assert!(matches!(ledger_rec.lock().admit("c1"), CallAdmission::Deliver { claim_seq: Some(_) }));
+
+    // Every Terminal transition seals the ledger and drops it from ManagedState.
+    let mut c_close = make_core();
+    let (gc, _) = c_close.set_initial_session(Arc::new(StubSession::new("c"))).unwrap();
+    let _ = c_close.close_all();
+    assert!(gc.call_ledger.lock().is_sealed());
+    assert!(c_close.state.call_ledger().is_none());
+
+    let mut c_exh = make_core();
+    let (ge, _) = c_exh.set_initial_session(Arc::new(StubSession::new("e"))).unwrap();
+    c_exh.terminate_exhausted(None, None);
+    assert!(ge.call_ledger.lock().is_sealed());
+    assert!(c_exh.state.call_ledger().is_none());
+
+    let mut c_fin = make_core();
+    let (gf, _) = c_fin.set_initial_session(Arc::new(StubSession::new("f"))).unwrap();
+    gf.commit_graceful_end();
+    assert!(c_fin.finalize_graceful_end(gf.id).0);
+    assert!(gf.call_ledger.lock().is_sealed());
+    assert!(c_fin.state.call_ledger().is_none());
+}
+
+#[tokio::test]
+async fn runner_idempotent_recovery_and_causal_reanswer_order() {
+    struct ResumedRecovery(Arc<AtomicUsize>);
+    #[async_trait]
+    impl RealtimeRecovery for ResumedRecovery {
+        fn classify(&self, _cause: &RecoveryCause) -> RecoveryDisposition {
+            RecoveryDisposition::Recoverable
+        }
+        async fn recover(&self, _ctx: RecoveryContext<'_>) -> Result<RecoveredSession> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(RecoveredSession::new(
+                Arc::new(StubSession::new("resumed-s1")),
+                RecoveryContinuity::Resumed,
+            ))
+        }
+    }
+    let make_fc = |id: &str| crate::events::ServerEvent::FunctionCallDone {
+        event_id: format!("e-{id}"),
+        response_id: "r1".into(),
+        item_id: "i1".into(),
+        output_index: 0,
+        call_id: id.into(),
+        name: "lookup".into(),
+        arguments: serde_json::json!({}),
+    };
+    let model: Arc<dyn crate::model::RealtimeModel> = Arc::new(StubModel);
+
+    // 5a (CALM at-most-once): failed write of a computed output promotes InFlight -> Answered
+    // so replay re-answers instead of re-executing side effects.
+    let runner =
+        crate::runner::RealtimeRunner::builder().model(Arc::clone(&model)).build().unwrap();
+    runner
+        .set_initial_session(Arc::new(
+            StubSession::new("s0")
+                .with_recovery(Arc::new(ResumedRecovery(Arc::new(AtomicUsize::new(0)))))
+                .with_on_send_tool_response(|_| Err(RealtimeError::NotConnected)),
+        ))
+        .await
+        .unwrap();
+    let gen0 = runner.active_generation().await.unwrap();
+    assert!(runner.classify_polled_event(&gen0, make_fc("keep")).is_some());
+    assert!(runner.classify_polled_event(&gen0, make_fc("computed")).is_some());
+    let computed_out = serde_json::json!({ "dispatched": true });
+    assert!(
+        runner
+            .send_tool_response(ToolResponse::new("computed", computed_out.clone()))
+            .await
+            .is_err()
+    );
+    assert!(runner.classify_polled_event(&gen0, make_fc("keep")).is_none());
+    assert!(matches!(
+        gen0.call_ledger.lock().admit("computed"),
+        CallAdmission::Reanswer(write) if write.response.output == computed_out
+    ));
+
+    // 5b (Linear non-interference): dropping a blocked send_tool_response cannot erase
+    // an active InFlight claim, while dropping the owning ExecutionLease rolls it back.
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let drop_runner =
+        crate::runner::RealtimeRunner::builder().model(Arc::clone(&model)).build().unwrap();
+    drop_runner
+        .set_initial_session(Arc::new(
+            StubSession::new("s-drop").with_blocking_send_tool_response(Arc::clone(&entered)),
+        ))
+        .await
+        .unwrap();
+    let drop_gen = drop_runner.active_generation().await.unwrap();
+    assert!(drop_runner.classify_polled_event(&drop_gen, make_fc("c_live")).is_some());
+    let live_lease = crate::runner::ExecutionLease::claim(&drop_gen.call_ledger, "c_live")
+        .expect("fresh InFlight claim must grant one exclusive lease");
+    assert!(crate::runner::ExecutionLease::claim(&drop_gen.call_ledger, "c_live").is_none());
+    {
+        let entered_fut = entered.notified();
+        tokio::pin!(entered_fut);
+        entered_fut.as_mut().enable();
+        let send_fut =
+            drop_runner.send_tool_response(ToolResponse::new("c_live", serde_json::json!({})));
+        tokio::pin!(send_fut);
+        tokio::select! {
+            _ = entered_fut => {}
+            _ = &mut send_fut => panic!("blocking send_tool_response must not complete"),
+        }
+    }
+    assert!(drop_runner.classify_polled_event(&drop_gen, make_fc("c_live")).is_none());
+    drop(crate::runner::ExecutionLease::new(Arc::clone(&drop_gen.call_ledger), "c_live", u64::MAX));
+    assert!(drop_runner.classify_polled_event(&drop_gen, make_fc("c_live")).is_none());
+    drop(live_lease);
+    assert!(drop_runner.classify_polled_event(&drop_gen, make_fc("c_live")).is_some());
+
+    // Dropping a non-idempotent ExecutionLease after start settles outcome_unknown
+    // strictly for the matching claim_seq.
+    assert!(drop_runner.classify_polled_event(&drop_gen, make_fc("c_nonidem")).is_some());
+    let mut ni_lease = crate::runner::ExecutionLease::claim(&drop_gen.call_ledger, "c_nonidem")
+        .expect("fresh non-idempotent claim must grant one exclusive lease");
+    {
+        let mut wrong_lease = crate::runner::ExecutionLease::new(
+            Arc::clone(&drop_gen.call_ledger),
+            "c_nonidem",
+            u64::MAX,
+        );
+        wrong_lease.mark_non_idempotent_started("dispatch");
+    }
+    assert_eq!(drop_gen.call_ledger.lock().admit("c_nonidem"), CallAdmission::Duplicate);
+    ni_lease.mark_non_idempotent_started("dispatch");
+    drop(ni_lease);
+    assert!(matches!(
+        drop_gen.call_ledger.lock().admit("c_nonidem"),
+        CallAdmission::Reanswer(write) if adk_core::is_outcome_unknown(&write.response.output)
+    ));
+
+    // 5c (Suppressed delivery): ToolDelivery::Suppressed leaves InFlight untouched.
+    let sup_runner =
+        crate::runner::RealtimeRunner::builder().model(Arc::clone(&model)).build().unwrap();
+    sup_runner
+        .set_initial_session(Arc::new(StubSession::new("s-sup").with_suppressed_tool_delivery()))
+        .await
+        .unwrap();
+    let sup_gen = sup_runner.active_generation().await.unwrap();
+    assert!(sup_runner.classify_polled_event(&sup_gen, make_fc("sup")).is_some());
+    sup_runner
+        .send_tool_response(ToolResponse::new("sup", serde_json::json!({ "unsent": true })))
+        .await
+        .unwrap();
+    assert_eq!(sup_gen.call_ledger.lock().admit("sup"), CallAdmission::Duplicate);
+
+    // 5d (Monoidal FIFO Reanswer order + OutputOnly fidelity + report_failure).
+    let resp_calls = Arc::new(AtomicUsize::new(0));
+    let sent_order = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+    let recovered = Arc::new(AtomicUsize::new(0));
+    let done_notify = Arc::new(tokio::sync::Notify::new());
+    let resp_clone = Arc::clone(&resp_calls);
+    let order_clone = Arc::clone(&sent_order);
+    let notify_clone = Arc::clone(&done_notify);
+    let out_runner =
+        crate::runner::RealtimeRunner::builder().model(Arc::clone(&model)).build().unwrap();
+    out_runner
+        .set_initial_session(Arc::new(
+            StubSession::new("s-out")
+                .with_recovery(Arc::new(ResumedRecovery(Arc::clone(&recovered))))
+                .with_delayed_output("c1", Duration::from_millis(15))
+                .with_on_send_tool_response(move |_| {
+                    resp_clone.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+                .with_on_send_tool_output(move |resp| {
+                    let mut order = order_clone.lock();
+                    order.push(resp.call_id);
+                    if order.len() == 4 {
+                        notify_clone.notify_one();
+                        Err(RealtimeError::NotConnected)
+                    } else {
+                        Ok(())
+                    }
+                }),
+        ))
+        .await
+        .unwrap();
+    let out_gen = out_runner.active_generation().await.unwrap();
+    assert!(out_runner.classify_polled_event(&out_gen, make_fc("c1")).is_some());
+    assert!(out_runner.classify_polled_event(&out_gen, make_fc("c2")).is_some());
+    out_runner.send_tool_result("c1", serde_json::json!({ "n": 1 })).await.unwrap();
+    out_runner.send_tool_result("c2", serde_json::json!({ "n": 2 })).await.unwrap();
+    let reanswer_done = done_notify.notified();
+    tokio::pin!(reanswer_done);
+    reanswer_done.as_mut().enable();
+    assert!(out_runner.classify_polled_event(&out_gen, make_fc("c1")).is_none());
+    assert!(out_runner.classify_polled_event(&out_gen, make_fc("c2")).is_none());
+    tokio::time::timeout(Duration::from_secs(2), reanswer_done)
+        .await
+        .expect("Reanswer queue must drain both replayed calls via send_tool_output_checked");
+    assert_eq!(resp_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(*sent_order.lock(), vec!["c1", "c2", "c1", "c2"]);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while recovered.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("Reanswer write failure must trigger managed recovery");
+
+    // 5e (cancelled followup_token skips arming; arm_followup: false preserves a sibling flag).
+    let create_calls = Arc::new(AtomicUsize::new(0));
+    let sibling_runner = crate::runner::RealtimeRunner::builder().model(model).build().unwrap();
+    sibling_runner
+        .set_initial_session(Arc::new(
+            StubSession::new("s-sibling").with_create_response_counter(Arc::clone(&create_calls)),
+        ))
+        .await
+        .unwrap();
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+    crate::runner::ToolEvalOutcome::output(serde_json::json!({ "ok": false }))
+        .settle(&sibling_runner, "cancelled_followup", None, Some(&cancelled))
+        .await
+        .unwrap();
+    sibling_runner.respond_after_tools().await.unwrap();
+    assert_eq!(
+        create_calls.load(Ordering::SeqCst),
+        0,
+        "cancelled followup_token must suppress pending_tool_response arming"
+    );
+    sibling_runner.send_tool_result("sibling_ok", serde_json::json!({ "ok": true })).await.unwrap();
+    crate::runner::ToolEvalOutcome::Output {
+        value: serde_json::json!({ "withdrawn": true }),
+        arm_followup: false,
+    }
+    .settle(&sibling_runner, "withdrawn", None, None)
+    .await
+    .unwrap();
+    sibling_runner.respond_after_tools().await.unwrap();
+    assert_eq!(
+        create_calls.load(Ordering::SeqCst),
+        1,
+        "arm_followup: false must not clobber a sibling tool's pending_tool_response flag"
+    );
+}
+
+#[tokio::test]
+async fn execution_lease_mid_write_and_pull_dispatch_laws() {
+    struct BlockingTool {
+        calls: AtomicUsize,
+        first_entered: Arc<tokio::sync::Notify>,
+        second_entered: Option<Arc<tokio::sync::Notify>>,
+    }
+
+    #[async_trait]
+    impl crate::runner::ToolHandler for BlockingTool {
+        async fn execute(&self, _call: &crate::events::ToolCall) -> Result<serde_json::Value> {
+            let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+            if idx == 0 {
+                self.first_entered.notify_one();
+            } else if let Some(second) = &self.second_entered {
+                second.notify_one();
+            }
+            futures::future::pending().await
+        }
+    }
+
+    let make_fc = |id: &str, name: &str| ServerEvent::FunctionCallDone {
+        event_id: format!("e-{id}"),
+        response_id: "r1".into(),
+        item_id: "i1".into(),
+        output_index: 0,
+        call_id: id.into(),
+        name: name.into(),
+        arguments: serde_json::json!({}),
+    };
+    let model: Arc<dyn crate::model::RealtimeModel> = Arc::new(StubModel);
+
+    // 1) Mid-write drop (LeasePhase::Computed): dropping settle while blocked in
+    // invoke_write promotes InFlight to Answered(write) instead of stranding InFlight.
+    let write_entered = Arc::new(tokio::sync::Notify::new());
+    let mid_runner =
+        crate::runner::RealtimeRunner::builder().model(Arc::clone(&model)).build().unwrap();
+    mid_runner
+        .set_initial_session(Arc::new(
+            StubSession::new("s-mid").with_blocking_send_tool_response(Arc::clone(&write_entered)),
+        ))
+        .await
+        .unwrap();
+    let mid_gen = mid_runner.active_generation().await.unwrap();
+    assert!(mid_runner.classify_polled_event(&mid_gen, make_fc("c_mid", "lookup")).is_some());
+    let mid_lease = crate::runner::ExecutionLease::claim(&mid_gen.call_ledger, "c_mid");
+    let mid_val = serde_json::json!({ "committed": "mid-write" });
+    {
+        let entered_fut = write_entered.notified();
+        tokio::pin!(entered_fut);
+        entered_fut.as_mut().enable();
+        let settle_fut = crate::runner::ToolEvalOutcome::output(mid_val.clone()).settle(
+            &mid_runner,
+            "c_mid",
+            mid_lease,
+            None,
+        );
+        tokio::pin!(settle_fut);
+        tokio::select! {
+            _ = entered_fut => {}
+            _ = &mut settle_fut => panic!("blocking send_tool_output_checked must not complete"),
+        }
+    }
+    assert_eq!(
+        mid_gen.call_ledger.lock().admit("c_mid"),
+        CallAdmission::Reanswer(ToolWrite::output_only("c_mid", mid_val))
+    );
+
+    // 2) Pull-based next_event() + dispatch_tool_call():
+    //    - retry-safe drop rolls back to Deliver;
+    //    - non-idempotent post-start drop settles outcome_unknown;
+    //    - concurrent second dispatch_tool_call cannot roll back the active owner.
+    let read_entered = Arc::new(tokio::sync::Notify::new());
+    let ni_entered = Arc::new(tokio::sync::Notify::new());
+    let race_first = Arc::new(tokio::sync::Notify::new());
+    let race_second = Arc::new(tokio::sync::Notify::new());
+    let pull_runner = crate::runner::RealtimeRunner::builder()
+        .model(model)
+        .tool(
+            crate::config::ToolDefinition::new("read_gate")
+                .with_effect(adk_core::ToolEffect::ReadOnly),
+            BlockingTool {
+                calls: AtomicUsize::new(0),
+                first_entered: Arc::clone(&read_entered),
+                second_entered: None,
+            },
+        )
+        .tool(
+            crate::config::ToolDefinition::new("write_gate")
+                .with_effect(adk_core::ToolEffect::NonIdempotent),
+            BlockingTool {
+                calls: AtomicUsize::new(0),
+                first_entered: Arc::clone(&ni_entered),
+                second_entered: None,
+            },
+        )
+        .tool(
+            crate::config::ToolDefinition::new("race_gate")
+                .with_effect(adk_core::ToolEffect::ReadOnly),
+            BlockingTool {
+                calls: AtomicUsize::new(0),
+                first_entered: Arc::clone(&race_first),
+                second_entered: Some(Arc::clone(&race_second)),
+            },
+        )
+        .build()
+        .unwrap();
+    pull_runner
+        .set_initial_session(Arc::new(StubSession::new("s-pull").with_queued_events([
+            make_fc("c_pre", "read_gate"),
+            make_fc("c_ni", "write_gate"),
+            make_fc("c_race", "race_gate"),
+        ])))
+        .await
+        .unwrap();
+    let pull_gen = pull_runner.active_generation().await.unwrap();
+
+    let empty_args = serde_json::json!({});
+
+    // 2a: Pre-effect retry-safe drop rolls back InFlight -> Deliver.
+    assert!(matches!(
+        pull_runner.next_event().await,
+        Some(Ok(ServerEvent::FunctionCallDone { .. }))
+    ));
+    {
+        let entered_fut = read_entered.notified();
+        tokio::pin!(entered_fut);
+        entered_fut.as_mut().enable();
+        let dispatch_fut = pull_runner.dispatch_tool_call("c_pre", "read_gate", &empty_args);
+        tokio::pin!(dispatch_fut);
+        tokio::select! {
+            _ = entered_fut => {}
+            _ = &mut dispatch_fut => panic!("blocking read_gate must not complete"),
+        }
+    }
+    assert!(matches!(
+        pull_gen.call_ledger.lock().admit("c_pre"),
+        CallAdmission::Deliver { claim_seq: Some(_) }
+    ));
+
+    // 2b: Non-idempotent post-start drop settles outcome_unknown.
+    assert!(matches!(
+        pull_runner.next_event().await,
+        Some(Ok(ServerEvent::FunctionCallDone { .. }))
+    ));
+    {
+        let entered_fut = ni_entered.notified();
+        tokio::pin!(entered_fut);
+        entered_fut.as_mut().enable();
+        let dispatch_fut = pull_runner.dispatch_tool_call("c_ni", "write_gate", &empty_args);
+        tokio::pin!(dispatch_fut);
+        tokio::select! {
+            _ = entered_fut => {}
+            _ = &mut dispatch_fut => panic!("blocking write_gate must not complete"),
+        }
+    }
+    assert!(matches!(
+        pull_gen.call_ledger.lock().admit("c_ni"),
+        CallAdmission::Reanswer(write) if adk_core::is_outcome_unknown(&write.response.output)
+    ));
+
+    // 2c: Concurrent unleased second dispatch_tool_call drop cannot release active owner.
+    assert!(matches!(
+        pull_runner.next_event().await,
+        Some(Ok(ServerEvent::FunctionCallDone { .. }))
+    ));
+    {
+        let f1_entered = race_first.notified();
+        tokio::pin!(f1_entered);
+        f1_entered.as_mut().enable();
+        let fut1 = pull_runner.dispatch_tool_call("c_race", "race_gate", &empty_args);
+        tokio::pin!(fut1);
+        tokio::select! {
+            _ = f1_entered => {}
+            _ = &mut fut1 => panic!("first race_gate call must not complete"),
+        }
+        {
+            let f2_entered = race_second.notified();
+            tokio::pin!(f2_entered);
+            f2_entered.as_mut().enable();
+            let fut2 = pull_runner.dispatch_tool_call("c_race", "race_gate", &empty_args);
+            tokio::pin!(fut2);
+            tokio::select! {
+                _ = f2_entered => {}
+                _ = &mut fut2 => panic!("second race_gate call must not complete"),
+            }
+        }
+        assert_eq!(pull_gen.call_ledger.lock().admit("c_race"), CallAdmission::Duplicate);
+    }
+    assert!(matches!(
+        pull_gen.call_ledger.lock().admit("c_race"),
+        CallAdmission::Deliver { claim_seq: Some(_) }
+    ));
+}
+
+#[cfg(feature = "integration")]
+#[tokio::test]
+async fn deferred_provider_preserves_and_drops_execution_lease() {
+    let make_fc = |id: &str| ServerEvent::FunctionCallDone {
+        event_id: format!("e-{id}"),
+        response_id: "r1".into(),
+        item_id: "i1".into(),
+        output_index: 0,
+        call_id: id.into(),
+        name: "echo".into(),
+        arguments: serde_json::json!({}),
+    };
+    let model: Arc<dyn crate::model::RealtimeModel> = Arc::new(StubModel);
+    let inner_runner = Arc::new(
+        crate::runner::RealtimeRunner::builder()
+            .model(model)
+            .tool_fn(crate::config::ToolDefinition::new("echo"), |_| {
+                Ok(serde_json::json!({ "ok": true }))
+            })
+            .build()
+            .unwrap(),
+    );
+    let pending_slot: Arc<std::sync::OnceLock<std::sync::Weak<crate::integration::Inner>>> =
+        Arc::new(std::sync::OnceLock::new());
+    let injected = Arc::new(AtomicBool::new(false));
+    let slot_cb = Arc::clone(&pending_slot);
+    let injected_cb = Arc::clone(&injected);
+    inner_runner
+        .set_initial_session(Arc::new(
+            StubSession::new("s-deferred")
+                .with_queued_events([make_fc("c_def"), make_fc("c_def_drop")])
+                .with_on_next_event(move || {
+                    if !injected_cb.swap(true, Ordering::SeqCst)
+                        && let Some(weak) = slot_cb.get()
+                        && let Some(inner) = weak.upgrade()
+                    {
+                        inner.pending_events.lock().unwrap_or_else(|e| e.into_inner()).push_back(
+                            crate::integration::PendingEvent::Synthetic(
+                                ServerEvent::ToolConfirmationRequested {
+                                    call_id: "hold-1".into(),
+                                    request: adk_core::ToolConfirmationRequest::new(
+                                        "approve",
+                                        serde_json::json!({}),
+                                    ),
+                                },
+                            ),
+                        );
+                    }
+                }),
+        ))
+        .await
+        .unwrap();
+    let gen0 = inner_runner.active_generation().await.unwrap();
+    let runner_keepalive = Arc::clone(&inner_runner);
+    let inner = Arc::new(crate::integration::Inner {
+        runner: inner_runner,
+        session_service: None,
+        memory_service: None,
+        plugin_manager: None,
+        aggregator: tokio::sync::RwLock::new(crate::integration::TranscriptAggregator::new()),
+        identity: crate::integration::SessionIdentity {
+            app_name: "app".into(),
+            user_id: "user".into(),
+            session_id: "sess".into(),
+        },
+        config: crate::integration::IntegrationConfig::default(),
+        adk_tools: std::collections::HashMap::new(),
+        request_context: None,
+        pending_events: Default::default(),
+        connected_calls: Default::default(),
+        concurrent_dispatch: false,
+        #[cfg(feature = "guardrails")]
+        output_guardrails: None,
+    });
+    let _ = pending_slot.set(Arc::downgrade(&inner));
+    let integrated = crate::integration::IntegratedRealtimeRunner::from_arc_inner(inner);
+
+    // 1) First poll returns the preempting hold while keeping c_def leased (Duplicate).
+    assert!(matches!(
+        integrated.next_event().await,
+        Some(Ok(ServerEvent::ToolConfirmationRequested { call_id, .. })) if call_id == "hold-1"
+    ));
+    assert_eq!(gen0.call_ledger.lock().admit("c_def"), CallAdmission::Duplicate);
+
+    // 2) Second poll pops DeferredProvider(c_def), dispatches it with its lease, and settles.
+    assert!(matches!(
+        integrated.next_event().await,
+        Some(Ok(ServerEvent::FunctionCallDone { call_id, .. })) if call_id == "c_def"
+    ));
+    assert_eq!(
+        gen0.call_ledger.lock().admit("c_def"),
+        CallAdmission::Reanswer(ToolWrite::output_only("c_def", serde_json::json!({ "ok": true })))
+    );
+
+    // 3) Dropping an IntegratedRealtimeRunner with a queued DeferredProvider rolls back its claim
+    // even while the underlying RealtimeRunner (and its open EpochLedger) stays alive.
+    injected.store(false, Ordering::SeqCst);
+    assert!(matches!(
+        integrated.next_event().await,
+        Some(Ok(ServerEvent::ToolConfirmationRequested { call_id, .. })) if call_id == "hold-1"
+    ));
+    assert_eq!(gen0.call_ledger.lock().admit("c_def_drop"), CallAdmission::Duplicate);
+    drop(integrated);
+    assert!(!gen0.call_ledger.lock().is_sealed());
+    assert!(matches!(
+        gen0.call_ledger.lock().admit("c_def_drop"),
+        CallAdmission::Deliver { claim_seq: Some(_) }
+    ));
+    drop(runner_keepalive);
 }
 
 #[tokio::test]
@@ -2239,114 +3188,47 @@ async fn liveness_watch_tracks_serving_recovering_graceful_closing_and_rollback(
         sup_clone.report_failure(report).await
     });
     entered_notify.notified().await;
-    // wait until we observe Recovering
-    for _ in 0..20 {
-        if matches!(*rx.borrow(), crate::recovery::TransportLiveness::Recovering { generation: 0 })
-        {
-            break;
-        }
-        let _ = tokio::time::timeout(Duration::from_millis(200), rx.changed()).await;
-    }
-    assert_eq!(*rx.borrow(), crate::recovery::TransportLiveness::Recovering { generation: 0 });
+    let state = *tokio::time::timeout(
+        Duration::from_secs(2),
+        rx.wait_for(|l| *l == crate::recovery::TransportLiveness::Recovering { generation: 0 }),
+    )
+    .await
+    .expect("timed out waiting for Recovering(0)")
+    .unwrap();
+    assert_eq!(state, crate::recovery::TransportLiveness::Recovering { generation: 0 });
     unblock_notify.notify_one();
     let res = handle.await.unwrap();
     assert!(res.is_ok(), "report_failure should recover: {:?}", res);
-    for _ in 0..20 {
-        if matches!(*rx.borrow(), crate::recovery::TransportLiveness::Healthy { generation: 1 }) {
-            break;
-        }
-        let _ = tokio::time::timeout(Duration::from_millis(200), rx.changed()).await;
-    }
-    assert_eq!(*rx.borrow(), crate::recovery::TransportLiveness::Healthy { generation: 1 });
+    let state = *tokio::time::timeout(
+        Duration::from_secs(2),
+        rx.wait_for(|l| *l == crate::recovery::TransportLiveness::Healthy { generation: 1 }),
+    )
+    .await
+    .expect("timed out waiting for Healthy(1)")
+    .unwrap();
+    assert_eq!(state, crate::recovery::TransportLiveness::Healthy { generation: 1 });
 
     // GracefulClosing rollback on Ok(false)
     let ok = supervisor.complete_silently().await.unwrap();
     assert!(!ok);
-    assert_eq!(
-        supervisor.status().await,
-        crate::recovery::supervisor::core::TransportStatus::Healthy
-    );
+    assert_eq!(supervisor.status().await, TransportStatus::Healthy);
     assert_eq!(*rx.borrow(), crate::recovery::TransportLiveness::Healthy { generation: 1 });
 
     // Closed terminal
     supervisor.close().await.unwrap();
-    for _ in 0..10 {
-        if *rx.borrow() == crate::recovery::TransportLiveness::Closed {
-            break;
-        }
-        let _ = rx.changed().await;
-    }
-    assert_eq!(*rx.borrow(), crate::recovery::TransportLiveness::Closed);
+    let state = *tokio::time::timeout(
+        Duration::from_secs(2),
+        rx.wait_for(|l| *l == crate::recovery::TransportLiveness::Closed),
+    )
+    .await
+    .expect("timed out waiting for Closed")
+    .unwrap();
+    assert_eq!(state, crate::recovery::TransportLiveness::Closed);
 }
 
 #[tokio::test]
 async fn liveness_watch_marks_graceful_closing_then_closed() {
-    struct DoneSession;
-    #[async_trait]
-    impl RealtimeSession for DoneSession {
-        fn session_id(&self) -> &str {
-            "done"
-        }
-        fn is_connected(&self) -> bool {
-            true
-        }
-        fn is_gracefully_ended(&self) -> bool {
-            false
-        }
-        async fn send_audio(&self, _audio: &AudioChunk) -> Result<()> {
-            Ok(())
-        }
-        async fn send_audio_base64(&self, _audio_base64: &str) -> Result<()> {
-            Ok(())
-        }
-        async fn send_text(&self, _text: &str) -> Result<()> {
-            Ok(())
-        }
-        async fn send_tool_response(&self, _response: ToolResponse) -> Result<()> {
-            Ok(())
-        }
-        async fn commit_audio(&self) -> Result<()> {
-            Ok(())
-        }
-        async fn clear_audio(&self) -> Result<()> {
-            Ok(())
-        }
-        async fn create_response(&self) -> Result<()> {
-            Ok(())
-        }
-        async fn interrupt(&self) -> Result<()> {
-            Ok(())
-        }
-        async fn send_event(&self, _event: ClientEvent) -> Result<()> {
-            Ok(())
-        }
-        async fn next_event(&self) -> Option<Result<ServerEvent>> {
-            None
-        }
-        fn events(
-            &self,
-        ) -> std::pin::Pin<Box<dyn futures::Stream<Item = Result<ServerEvent>> + Send + '_>>
-        {
-            Box::pin(futures::stream::empty())
-        }
-        async fn close(&self) -> Result<()> {
-            Ok(())
-        }
-        async fn complete_silently(&self) -> Result<bool> {
-            Ok(true)
-        }
-        async fn suspend_detached(&self) -> Result<bool> {
-            Ok(false)
-        }
-        async fn mutate_context(
-            &self,
-            _config: crate::config::RealtimeConfig,
-        ) -> Result<crate::session::ContextMutationOutcome> {
-            Ok(crate::session::ContextMutationOutcome::Applied)
-        }
-    }
-
-    let initial_session = Arc::new(DoneSession);
+    let initial_session = Arc::new(StubSession::new("done").with_complete_ok());
     let policy = RecoveryPolicy::default();
     let config = Arc::new(tokio::sync::RwLock::new(crate::config::RealtimeConfig::default()));
     let supervisor =
@@ -2356,21 +3238,19 @@ async fn liveness_watch_marks_graceful_closing_then_closed() {
 
     let ok = supervisor.complete_silently().await.unwrap();
     assert!(ok);
-    assert_eq!(
-        supervisor.status().await,
-        crate::recovery::supervisor::core::TransportStatus::GracefulClosing
-    );
+    assert_eq!(supervisor.status().await, TransportStatus::GracefulClosing);
     assert_eq!(*rx.borrow(), crate::recovery::TransportLiveness::GracefulClosing { generation: 0 });
 
     let finalized = supervisor.finalize_graceful_end(0).await;
     assert!(finalized);
-    for _ in 0..10 {
-        if *rx.borrow() == crate::recovery::TransportLiveness::Closed {
-            break;
-        }
-        let _ = rx.changed().await;
-    }
-    assert_eq!(*rx.borrow(), crate::recovery::TransportLiveness::Closed);
+    let state = tokio::time::timeout(
+        Duration::from_secs(2),
+        rx.wait_for(|l| *l == crate::recovery::TransportLiveness::Closed),
+    )
+    .await
+    .expect("timed out waiting for Closed")
+    .unwrap();
+    assert_eq!(*state, crate::recovery::TransportLiveness::Closed);
 }
 
 #[tokio::test]
@@ -2389,11 +3269,50 @@ async fn liveness_watch_marks_recovering_then_exhausted() {
         .report_failure(FailureReport { generation: 0, cause: RecoveryCause::UnexpectedEof })
         .await;
     assert!(res.is_err());
-    for _ in 0..20 {
-        if *rx.borrow() == crate::recovery::TransportLiveness::Exhausted {
-            break;
-        }
-        let _ = tokio::time::timeout(Duration::from_millis(200), rx.changed()).await;
-    }
-    assert_eq!(*rx.borrow(), crate::recovery::TransportLiveness::Exhausted);
+    let state = tokio::time::timeout(
+        Duration::from_secs(2),
+        rx.wait_for(|l| *l == crate::recovery::TransportLiveness::Exhausted),
+    )
+    .await
+    .expect("timed out waiting for Exhausted")
+    .unwrap();
+    assert_eq!(*state, crate::recovery::TransportLiveness::Exhausted);
+}
+
+#[tokio::test]
+async fn liveness_watch_rolls_back_graceful_closing_on_cancel_drop() {
+    let initial_session =
+        Arc::new(StubSession::new("gen-hang").with_detach_behavior(DetachBehavior::Hang));
+    let policy = RecoveryPolicy::default();
+    let config = Arc::new(tokio::sync::RwLock::new(crate::config::RealtimeConfig::default()));
+    let supervisor =
+        Arc::new(RecoverySupervisor::with_initial_session(policy, config, initial_session));
+    let mut rx = supervisor.subscribe_liveness();
+    assert_eq!(*rx.borrow(), crate::recovery::TransportLiveness::Healthy { generation: 0 });
+
+    let sup_clone = Arc::clone(&supervisor);
+    let task = tokio::spawn(async move { sup_clone.suspend_detached().await });
+
+    let closing = *tokio::time::timeout(
+        Duration::from_secs(2),
+        rx.wait_for(|l| {
+            *l == crate::recovery::TransportLiveness::GracefulClosing { generation: 0 }
+        }),
+    )
+    .await
+    .expect("timed out waiting for GracefulClosing(0)")
+    .unwrap();
+    assert_eq!(closing, crate::recovery::TransportLiveness::GracefulClosing { generation: 0 });
+
+    task.abort();
+    let _ = task.await;
+
+    let restored = tokio::time::timeout(
+        Duration::from_secs(2),
+        rx.wait_for(|l| *l == crate::recovery::TransportLiveness::Healthy { generation: 0 }),
+    )
+    .await
+    .expect("timed out waiting for Healthy(0) rollback after cancel drop")
+    .unwrap();
+    assert_eq!(*restored, crate::recovery::TransportLiveness::Healthy { generation: 0 });
 }

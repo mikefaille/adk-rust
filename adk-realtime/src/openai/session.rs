@@ -118,8 +118,11 @@ async fn writer_loop<S>(
             },
         };
 
-        if let Err(error) = sink.send(message).await {
-            tracing::warn!(error = %error, "openai realtime write failed; connection is gone");
+        if let Err(_error) = sink.send(message).await {
+            tracing::warn!(
+                error.category = "openai_realtime_write_failed",
+                "openai realtime write failed; connection is gone"
+            );
             peer_is_gone = true;
             break;
         }
@@ -287,7 +290,9 @@ impl OpenAITransportLink for OpenAIRealtimeSession {
                         // payload recording is explicitly compiled in.
                         tracing::warn!(
                             event_type = %event_type,
-                            error = %e,
+                            error.category = ?e.classify(),
+                            error.line = e.line(),
+                            error.column = e.column(),
                             payload.bytes = text.len(),
                             payload.digest = %payload_digest(&text),
                             payload.raw = %redacted_payload(&text),

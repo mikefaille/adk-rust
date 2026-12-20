@@ -150,7 +150,11 @@ pub fn spawn_keep_alive(
                 break;
             }
             if let Err(e) = provider.keep_alive(&session_id).await {
-                tracing::warn!(session_id = %session_id, error = %e, "avatar keep-alive failed, stopping");
+                tracing::warn!(
+                    session_id = %session_id,
+                    error.kind = e.kind(),
+                    "avatar keep-alive failed, stopping"
+                );
                 break;
             }
             tracing::debug!(session_id = %session_id, "avatar keep-alive sent");

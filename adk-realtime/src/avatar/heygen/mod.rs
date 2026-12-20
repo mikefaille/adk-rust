@@ -44,7 +44,6 @@ pub mod config;
 
 pub use config::{HeyGenConfig, HeyGenQuality};
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 
 use async_trait::async_trait;
@@ -249,28 +248,8 @@ impl AvatarProvider for HeyGenProvider {
             RealtimeError::provider(format!("heygen: no active session with id '{session_id}'"))
         })?;
 
-        // Convert raw bytes to i16 samples (PCM16 little-endian).
-        let samples_cow: Cow<'_, [i16]> = {
-            #[cfg(target_endian = "little")]
-            if let Ok(aligned_slice) = bytemuck::try_cast_slice::<u8, i16>(audio) {
-                Cow::Borrowed(aligned_slice)
-            } else {
-                let fallback: Vec<i16> = audio
-                    .chunks_exact(2)
-                    .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
-                    .collect();
-                Cow::Owned(fallback)
-            }
-
-            #[cfg(not(target_endian = "little"))]
-            {
-                let samples: Vec<i16> = audio
-                    .chunks_exact(2)
-                    .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
-                    .collect();
-                Cow::Owned(samples)
-            }
-        };
+        // Convert raw bytes to i16 samples (PCM16 little-endian), ignoring any trailing odd byte.
+        let samples_cow = crate::audio::decode_pcm16_le(&audio[..audio.len() & !1]);
 
         if samples_cow.is_empty() {
             return Ok(());
@@ -368,7 +347,9 @@ impl AvatarProvider for HeyGenProvider {
             Err(e) => {
                 tracing::warn!(
                     session_id = %session_id,
-                    error = %e,
+                    is_timeout = e.is_timeout(),
+                    is_connect = e.is_connect(),
+                    status = ?e.status().map(|s| s.as_u16()),
                     "heygen: stop session API request failed"
                 );
             }

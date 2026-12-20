@@ -149,4 +149,6 @@ pub use recovery::{
     RecoveryContinuity, RecoveryDisposition, RecoveryPolicy, TransportLiveness,
 };
 pub use runner::RealtimeRunner;
-pub use session::{BoxedSession, DisconnectReason, RealtimeSession, RealtimeSessionExt};
+pub use session::{
+    BoxedSession, DisconnectReason, RealtimeSession, RealtimeSessionExt, ToolDelivery,
+};
