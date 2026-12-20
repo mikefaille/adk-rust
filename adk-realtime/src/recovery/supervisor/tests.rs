@@ -2472,6 +2472,37 @@ proptest! {
 }
 
 #[test]
+fn call_ledger_confirmation_pending_upgrades_and_answer_claim_is_linear() {
+    let owner = EpochLedger::with_capacity(4);
+    let shared = owner.shared();
+    let mut ledger = shared.lock();
+    assert!(matches!(ledger.admit("held"), CallAdmission::Deliver { claim_seq: Some(_) }));
+    let held = ToolWrite::output_only("held", adk_core::confirmation_pending_response("approve"));
+    let final_a = ToolWrite::output_only("held", serde_json::json!({ "ok": 1 }));
+    let final_b = ToolWrite::output_only("held", serde_json::json!({ "ok": 2 }));
+    ledger.answer(held.clone());
+    assert_eq!(ledger.admit("held"), CallAdmission::Reanswer(held));
+    // ConfirmationPending < Final upgrades once; subsequent Final or ConfirmationPending loses.
+    ledger.answer(final_a.clone());
+    ledger.answer(final_b);
+    ledger.answer(ToolWrite::output_only(
+        "held",
+        adk_core::confirmation_pending_response("late hold"),
+    ));
+    assert_eq!(ledger.admit("held"), CallAdmission::Reanswer(final_a));
+
+    // answer_claim respects unforgeable claim_seq.
+    let CallAdmission::Deliver { claim_seq: Some(seq) } = ledger.admit("ni") else {
+        panic!("expected Deliver with claim_seq");
+    };
+    let unknown = ToolWrite::output_only("ni", adk_core::outcome_unknown_response("interrupted"));
+    ledger.answer_claim(seq.wrapping_add(1), unknown.clone());
+    assert_eq!(ledger.admit("ni"), CallAdmission::Duplicate);
+    ledger.answer_claim(seq, unknown.clone());
+    assert_eq!(ledger.admit("ni"), CallAdmission::Reanswer(unknown));
+}
+
+#[test]
 fn supervisor_core_managed_state_owns_call_ledger_across_lifecycle() {
     let make_core = || SupervisorCore {
         state: ManagedState::Uninitialized,
@@ -2644,6 +2675,32 @@ async fn runner_idempotent_recovery_and_causal_reanswer_order() {
     ));
     assert!(drop_runner.filter_replayed_tool_call(&drop_gen, make_fc("c_live")).is_some());
 
+    // Dropping a non-idempotent ExecutionLease after start settles outcome_unknown
+    // strictly for the matching claim_seq.
+    let (_, ni_seq) = drop_runner.classify_polled_event(&drop_gen, make_fc("c_nonidem")).unwrap();
+    let ni_seq = ni_seq.unwrap();
+    {
+        let mut wrong_lease = crate::runner::ExecutionLease::new(
+            Arc::clone(&drop_gen.call_ledger),
+            "c_nonidem",
+            ni_seq.wrapping_add(1),
+        );
+        wrong_lease.mark_non_idempotent_started("dispatch");
+    }
+    assert_eq!(drop_gen.call_ledger.lock().admit("c_nonidem"), CallAdmission::Duplicate);
+    {
+        let mut ni_lease = crate::runner::ExecutionLease::new(
+            Arc::clone(&drop_gen.call_ledger),
+            "c_nonidem",
+            ni_seq,
+        );
+        ni_lease.mark_non_idempotent_started("dispatch");
+    }
+    assert!(matches!(
+        drop_gen.call_ledger.lock().admit("c_nonidem"),
+        CallAdmission::Reanswer(write) if adk_core::is_outcome_unknown(&write.response.output)
+    ));
+
     // 5c (Suppressed delivery): ToolDelivery::Suppressed leaves InFlight untouched.
     let sup_runner =
         crate::runner::RealtimeRunner::builder().model(Arc::clone(&model)).build().unwrap();
@@ -2714,7 +2771,7 @@ async fn runner_idempotent_recovery_and_causal_reanswer_order() {
     .await
     .expect("Reanswer write failure must trigger managed recovery");
 
-    // 5e (arm_followup: false preserves a sibling tool's pending_tool_response flag).
+    // 5e (cancelled followup_token skips arming; arm_followup: false preserves a sibling flag).
     let create_calls = Arc::new(AtomicUsize::new(0));
     let sibling_runner = crate::runner::RealtimeRunner::builder().model(model).build().unwrap();
     sibling_runner
@@ -2723,12 +2780,24 @@ async fn runner_idempotent_recovery_and_causal_reanswer_order() {
         ))
         .await
         .unwrap();
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+    crate::runner::ToolEvalOutcome::output(serde_json::json!({ "ok": false }))
+        .settle(&sibling_runner, "cancelled_followup", None, Some(&cancelled))
+        .await
+        .unwrap();
+    sibling_runner.respond_after_tools().await.unwrap();
+    assert_eq!(
+        create_calls.load(Ordering::SeqCst),
+        0,
+        "cancelled followup_token must suppress pending_tool_response arming"
+    );
     sibling_runner.send_tool_result("sibling_ok", serde_json::json!({ "ok": true })).await.unwrap();
     crate::runner::ToolEvalOutcome::Output {
         value: serde_json::json!({ "withdrawn": true }),
         arm_followup: false,
     }
-    .settle(&sibling_runner, "withdrawn", None)
+    .settle(&sibling_runner, "withdrawn", None, None)
     .await
     .unwrap();
     sibling_runner.respond_after_tools().await.unwrap();

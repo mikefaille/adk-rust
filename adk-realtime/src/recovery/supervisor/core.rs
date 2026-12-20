@@ -881,8 +881,16 @@ impl CallLedger {
             return;
         }
         match calls.get_mut(call_id) {
-            // First-write-wins: preserve the settled output monotonically.
-            Some(CallSlot::Answered { .. }) => {}
+            // 2-tier sub-lattice: ConfirmationPending < Final. Upgrade when a held
+            // call resumes with its real answer; keep first-write-wins otherwise.
+            Some(CallSlot::Answered { seq, write: prev })
+                if adk_core::is_confirmation_pending(&prev.response.output)
+                    && !adk_core::is_confirmation_pending(&write.response.output) =>
+            {
+                *seq = *next_seq;
+                *next_seq += 1;
+                *prev = write;
+            }
             Some(slot @ CallSlot::InFlight { .. }) => {
                 let seq = *next_seq;
                 *next_seq += 1;
@@ -895,11 +903,12 @@ impl CallLedger {
                 *next_seq += 1;
                 calls.insert(key, CallSlot::Answered { seq, write });
             }
-            None => {}
+            Some(CallSlot::Answered { .. }) | None => {}
         }
     }
 
-    /// Record a confirmed wire-sent output (first-write-wins, inserting if absent).
+    /// Record a confirmed wire-sent output (first-write-wins, upgrading
+    /// `ConfirmationPending` to `Final`, inserting if absent).
     pub(crate) fn answer(&mut self, write: ToolWrite) {
         self.commit_answer(write, true);
     }
@@ -909,6 +918,25 @@ impl CallLedger {
     /// during recovery so a warm-resume replay re-answers instead of re-executing.
     pub(crate) fn answer_in_flight(&mut self, write: ToolWrite) {
         self.commit_answer(write, false);
+    }
+
+    /// Promotes `call_id` from `InFlight` to `Answered` strictly when open and
+    /// carrying the matching unforgeable `claim_seq` capability.
+    pub(crate) fn answer_claim(&mut self, claim_seq: u64, write: ToolWrite) {
+        let Self::Open { next_seq, calls, .. } = self else {
+            return;
+        };
+        let call_id = write.call_id();
+        if call_id.is_empty() {
+            return;
+        }
+        if let Some(slot) = calls.get_mut(call_id)
+            && matches!(slot, CallSlot::InFlight { claim_seq: s } if *s == claim_seq)
+        {
+            let seq = *next_seq;
+            *next_seq += 1;
+            *slot = CallSlot::Answered { seq, write };
+        }
     }
 
     fn remove_if(&mut self, call_id: &str, pred: impl FnOnce(&CallSlot) -> bool) {

@@ -643,8 +643,8 @@ impl IntegratedRealtimeRunner {
         // holds as events arrive (a spoken decision, say) would otherwise
         // settle the earlier hold before learning the repeat superseded
         // it. The obtained event keeps its place behind the queued hold.
-        let event = match inner.runner.next_event().await? {
-            Ok(current) => {
+        let (event, mut lease) = match inner.runner.next_event_leased().await? {
+            Ok((current, lease)) => {
                 let mut pending = inner.pending_events.lock().unwrap_or_else(|e| e.into_inner());
                 if pending
                     .iter()
@@ -654,9 +654,9 @@ impl IntegratedRealtimeRunner {
                     let queued = pending.pop_front();
                     return Some(Ok(queued.expect("a hold was queued above")));
                 }
-                Ok(current)
+                (Ok(current), lease)
             }
-            Err(error) => Err(error),
+            Err(error) => (Err(error), None),
         };
 
         if let Ok(server_event) = &event {
@@ -712,6 +712,7 @@ impl IntegratedRealtimeRunner {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(call_id.clone());
+                let call_lease = lease.take();
                 if inner.concurrent_dispatch {
                     let task_inner = Arc::clone(inner);
                     let (call_id, name, arguments) =
@@ -728,6 +729,7 @@ impl IntegratedRealtimeRunner {
                                 &name,
                                 &arguments,
                                 Some(spawn_token.clone()),
+                                call_lease,
                             )
                             .await
                         {
@@ -753,7 +755,10 @@ impl IntegratedRealtimeRunner {
                         }
                     });
                     abort_inner.runner.set_tool_abort_handle(&abort_call_id, task.abort_handle());
-                } else if let Err(e) = inner.dispatch_with_policy(call_id, name, arguments).await {
+                } else if let Err(e) = inner
+                    .dispatch_with_policy_fenced(call_id, name, arguments, None, call_lease)
+                    .await
+                {
                     tracing::warn!(
                         tool = %name,
                         call_id = %call_id,
@@ -850,7 +855,7 @@ impl IntegratedRealtimeRunner {
             let call =
                 adk_core::GovernedCall::for_tool(tool.as_ref(), call_id.clone(), held.args.clone())
                     .resuming(held.request.clone());
-            let mut outcome = inner.governed_call(&tool, &ctx, call).await?;
+            let mut outcome = inner.governed_call(&tool, &ctx, call, None).await?;
             if outcome.held.is_some() {
                 // The decision was not live after all: the call stays held.
                 continue;
@@ -1097,26 +1102,17 @@ impl Inner {
     ///
     /// A name that is not a registered ADK tool is a native handler, and falls through to the
     /// runner's own dispatch. That bypass is now explicit rather than the default.
-    async fn dispatch_with_policy(
-        &self,
-        call_id: &str,
-        name: &str,
-        arguments: &serde_json::Value,
-    ) -> Result<()> {
-        self.dispatch_with_policy_fenced(call_id, name, arguments, None).await
-    }
-
-    /// [`dispatch_with_policy`](Self::dispatch_with_policy) under a fence
-    /// token (one the caller registered, or a fresh registration here): a
-    /// call fenced before it starts sends nothing, and a call fenced after
-    /// a non-idempotent start is answered outcome-unknown with no
-    /// follow-up response owed.
+    ///
+    /// Runs under a fence token (one the caller registered, or a fresh registration here): a
+    /// call fenced before it starts sends nothing, and a call fenced after a non-idempotent
+    /// start is answered outcome-unknown with no follow-up response owed.
     async fn dispatch_with_policy_fenced(
         &self,
         call_id: &str,
         name: &str,
         arguments: &serde_json::Value,
         fence_token: Option<tokio_util::sync::CancellationToken>,
+        mut lease: Option<crate::runner::ExecutionLease>,
     ) -> Result<()> {
         let own_token;
         let token = match &fence_token {
@@ -1132,8 +1128,11 @@ impl Inner {
             }
             return Ok(());
         }
-        let result = match self.evaluate_with_policy(call_id, name, arguments, token).await {
-            Ok(outcome) => outcome.settle(&self.runner, call_id, None).await,
+        let result = match self
+            .evaluate_with_policy(call_id, name, arguments, token, lease.as_mut())
+            .await
+        {
+            Ok(outcome) => outcome.settle(&self.runner, call_id, lease, Some(token)).await,
             Err(e) => Err(e),
         };
         if fence_token.is_none() {
@@ -1148,13 +1147,17 @@ impl Inner {
         name: &str,
         arguments: &serde_json::Value,
         token: &tokio_util::sync::CancellationToken,
+        lease: Option<&mut crate::runner::ExecutionLease>,
     ) -> Result<crate::runner::ToolEvalOutcome> {
         let Some(tool) = self.adk_tools.get(name).cloned() else {
             tracing::debug!(
                 tool = %name,
                 "no ADK tool by this name; dispatching as a native handler"
             );
-            return self.runner.evaluate_tool_call_fenced(call_id, name, arguments, token).await;
+            return self
+                .runner
+                .evaluate_tool_call_fenced(call_id, name, arguments, token, lease)
+                .await;
         };
 
         let arguments = match crate::runner::parse_tool_arguments(arguments) {
@@ -1173,7 +1176,7 @@ impl Inner {
         };
 
         let result =
-            self.execute_tool_with_plugins_fenced(&tool, &call, Some(token.clone())).await?;
+            self.execute_tool_with_plugins_fenced(&tool, &call, Some(token.clone()), lease).await?;
         if token.is_cancelled() && !adk_core::is_outcome_unknown(&result) {
             // Fenced before it finished: no output reaches the model.
             return Ok(crate::runner::ToolEvalOutcome::SilentAbort);
@@ -1189,7 +1192,7 @@ impl Inner {
         tool: &Arc<dyn adk_core::Tool>,
         call: &crate::events::ToolCall,
     ) -> Result<Value> {
-        self.execute_tool_with_plugins_fenced(tool, call, None).await
+        self.execute_tool_with_plugins_fenced(tool, call, None, None).await
     }
 
     async fn execute_tool_with_plugins_fenced(
@@ -1197,6 +1200,7 @@ impl Inner {
         tool: &Arc<dyn adk_core::Tool>,
         call: &crate::events::ToolCall,
         token: Option<tokio_util::sync::CancellationToken>,
+        lease: Option<&mut crate::runner::ExecutionLease>,
     ) -> Result<Value> {
         let ctx = self.create_tool_context_with_cancellation(&call.call_id, token);
 
@@ -1223,7 +1227,7 @@ impl Inner {
                 Ok(adk_plugin::BeforeToolCallResult::Continue(args)) => {
                     // The governed path sees the plugin-rewritten arguments.
                     let mut outcome =
-                        self.governed_execute(tool, &ctx, &call.call_id, args).await?;
+                        self.governed_execute(tool, &ctx, &call.call_id, args, lease).await?;
                     if outcome.held.is_some() {
                         // A held call has no result to screen; the after-tool pipeline runs
                         // when the call resumes.
@@ -1305,7 +1309,7 @@ impl Inner {
                 }
             }
         } else {
-            self.governed_execute(tool, &ctx, &call.call_id, call.arguments.clone()).await?
+            self.governed_execute(tool, &ctx, &call.call_id, call.arguments.clone(), lease).await?
         };
         // Screened after every plugin, so neither the transcript, the session, nor the model
         // sees a result the screen did not pass. A held call carries no result to screen.
@@ -1356,9 +1360,10 @@ impl Inner {
         ctx: &Arc<context::RealtimeToolContext>,
         call_id: &str,
         args: Value,
+        lease: Option<&mut crate::runner::ExecutionLease>,
     ) -> Result<GovernedOutcome> {
         let call = adk_core::GovernedCall::for_tool(tool.as_ref(), call_id, args);
-        self.governed_call(tool, ctx, call).await
+        self.governed_call(tool, ctx, call, lease).await
     }
 
     /// Runs `call` through the governed path: a held call is answered as pending with its
@@ -1368,10 +1373,16 @@ impl Inner {
         tool: &Arc<dyn adk_core::Tool>,
         ctx: &Arc<context::RealtimeToolContext>,
         call: adk_core::GovernedCall,
+        lease: Option<&mut crate::runner::ExecutionLease>,
     ) -> Result<GovernedOutcome> {
         let call_id = call.function_call_id.clone();
         Ok(match self.runner.authorize_tool_call(call).await? {
             adk_core::ToolAuthorization::Execute { args, .. } => {
+                if tool.effect() == adk_core::ToolEffect::NonIdempotent
+                    && let Some(lease) = lease
+                {
+                    lease.mark_non_idempotent_started(tool.name());
+                }
                 let timeout = self.runner.tool_timeout();
                 let execution = adk_core::ModelCallScope::within_tool(
                     ctx.as_ref(),

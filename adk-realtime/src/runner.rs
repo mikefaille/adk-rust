@@ -770,23 +770,35 @@ fn map_write_error_arc(err: Arc<RealtimeError>, certainty: DeliveryCertainty) ->
     }
 }
 
-/// Unforgeable linear execution witness carrying the `claim_seq` minted by
-/// `CallLedger::admit` for one admitted tool-execution task.
+enum LeasePhase {
+    PreEffect,
+    NonIdempotentStarted { tool_name: Box<str> },
+}
+
+/// Unforgeable 2-phase linear execution witness carrying the `claim_seq` minted
+/// by `CallLedger::admit` for one admitted tool-execution task.
 ///
-/// Dropping before a `ToolWrite` is computed rolls back strictly that claim
-/// via `CallLedger::rollback_claim`; once an output is computed,
-/// [`Self::into_ledger`] disarms rollback so settlement advances monotonically
-/// into `CallSlot::Answered` even if transport write fails during recovery.
+/// - Dropping in `PreEffect` rolls back strictly that claim via `CallLedger::rollback_claim`.
+/// - Dropping after [`Self::mark_non_idempotent_started`] settles `outcome_unknown`
+///   via `CallLedger::answer_claim` so warm recovery never double-executes side effects.
+/// - Once an output is computed, [`Self::into_ledger`] disarms drop handling so
+///   settlement advances monotonically into `CallSlot::Answered`.
 pub(crate) struct ExecutionLease {
     ledger: Option<SharedCallLedger>,
     call_id: Box<str>,
     claim_seq: u64,
+    phase: LeasePhase,
 }
 
 impl ExecutionLease {
     #[cfg(test)]
     pub(crate) fn new(ledger: SharedCallLedger, call_id: &str, claim_seq: u64) -> Self {
-        Self { ledger: Some(ledger), call_id: call_id.into(), claim_seq }
+        Self {
+            ledger: Some(ledger),
+            call_id: call_id.into(),
+            claim_seq,
+            phase: LeasePhase::PreEffect,
+        }
     }
 
     pub(crate) fn for_auto_respond(
@@ -799,7 +811,16 @@ impl ExecutionLease {
             return None;
         }
         let claim_seq = claim_seq?;
-        Some(Self { ledger: Some(ledger), call_id: call_id.into(), claim_seq })
+        Some(Self {
+            ledger: Some(ledger),
+            call_id: call_id.into(),
+            claim_seq,
+            phase: LeasePhase::PreEffect,
+        })
+    }
+
+    pub(crate) fn mark_non_idempotent_started(&mut self, tool_name: &str) {
+        self.phase = LeasePhase::NonIdempotentStarted { tool_name: tool_name.into() };
     }
 
     fn into_ledger(mut self) -> Option<SharedCallLedger> {
@@ -809,8 +830,21 @@ impl ExecutionLease {
 
 impl Drop for ExecutionLease {
     fn drop(&mut self) {
-        if let Some(ledger) = self.ledger.take() {
-            ledger.lock().rollback_claim(&self.call_id, self.claim_seq);
+        let Some(ledger) = self.ledger.take() else {
+            return;
+        };
+        match &self.phase {
+            LeasePhase::PreEffect => {
+                ledger.lock().rollback_claim(&self.call_id, self.claim_seq);
+            }
+            LeasePhase::NonIdempotentStarted { tool_name } => {
+                let output = adk_core::outcome_unknown_response(format!(
+                    "tool '{tool_name}' was interrupted after it started; its outcome is unknown"
+                ));
+                ledger
+                    .lock()
+                    .answer_claim(self.claim_seq, ToolWrite::output_only(&*self.call_id, output));
+            }
         }
     }
 }
@@ -841,6 +875,7 @@ impl ToolEvalOutcome {
         runner: &RealtimeRunner,
         call_id: &str,
         lease: Option<ExecutionLease>,
+        followup_token: Option<&CancellationToken>,
     ) -> Result<()> {
         let Self::Output { value, arm_followup } = self else {
             return Ok(());
@@ -854,7 +889,10 @@ impl ToolEvalOutcome {
         };
         let delivery =
             runner.deliver_tool_write(ToolWrite::output_only(call_id, value), ledger).await?;
-        if delivery == ToolDelivery::Sent && arm_followup {
+        if delivery == ToolDelivery::Sent
+            && arm_followup
+            && !followup_token.is_some_and(CancellationToken::is_cancelled)
+        {
             runner.pending_tool_response.store(true, Ordering::Release);
         }
         Ok(())
@@ -1485,6 +1523,20 @@ impl RealtimeRunner {
     /// change signals and automatically switches to newly published generations without blocking on
     /// graceful closure of older sessions. Connection losses trigger background recovery automatically.
     pub async fn next_event(&self) -> Option<Result<ServerEvent>> {
+        self.next_event_inner(false).await.map(|r| r.map(|(event, _)| event))
+    }
+
+    #[cfg(feature = "integration")]
+    pub(crate) async fn next_event_leased(
+        &self,
+    ) -> Option<Result<(ServerEvent, Option<ExecutionLease>)>> {
+        self.next_event_inner(true).await
+    }
+
+    async fn next_event_inner(
+        &self,
+        mint_lease: bool,
+    ) -> Option<Result<(ServerEvent, Option<ExecutionLease>)>> {
         loop {
             let mut watcher = self.supervisor.subscribe_generation();
             let gen_item = match self.supervisor.get_active_generation().await {
@@ -1515,10 +1567,27 @@ impl RealtimeRunner {
             {
                 Some(Ok(ServerEvent::PlannedRotation { time_left })) => {
                     let _ = self.handle_planned_rotation(current_gen_id, time_left.clone()).await;
-                    return Some(Ok(ServerEvent::PlannedRotation { time_left }));
+                    return Some(Ok((ServerEvent::PlannedRotation { time_left }, None)));
                 }
-                Some(Ok(event)) => match self.filter_replayed_tool_call(&gen_item, event) {
-                    Some(event) => return Some(Ok(event)),
+                Some(Ok(event)) => match self.classify_polled_event(&gen_item, event) {
+                    Some((event, claim_seq)) => {
+                        let lease = if mint_lease {
+                            match &event {
+                                ServerEvent::FunctionCallDone { call_id, .. } => {
+                                    ExecutionLease::for_auto_respond(
+                                        Arc::clone(&gen_item.call_ledger),
+                                        self.runner_config.auto_respond_tools,
+                                        call_id,
+                                        claim_seq,
+                                    )
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        return Some(Ok((event, lease)));
+                    }
                     None => continue,
                 },
                 Some(Err(e)) => {
@@ -1589,7 +1658,7 @@ impl RealtimeRunner {
 
     /// Send tool result.
     pub async fn send_tool_result(&self, call_id: &str, output: serde_json::Value) -> Result<()> {
-        ToolEvalOutcome::output(output).settle(self, call_id, None).await
+        ToolEvalOutcome::output(output).settle(self, call_id, None, None).await
     }
 
     /// Run with cancellation token.
@@ -1800,7 +1869,7 @@ impl RealtimeRunner {
         let token = self.register_tool_call_at(&call.call_id, &call.name, call.epoch);
         let _fence_guard = FenceGuard(self, call.call_id.clone());
 
-        let lease = ExecutionLease::for_auto_respond(
+        let mut lease = ExecutionLease::for_auto_respond(
             call_ledger,
             self.runner_config.auto_respond_tools,
             &call.call_id,
@@ -1823,10 +1892,16 @@ impl RealtimeRunner {
             Ok(())
         } else {
             match self
-                .evaluate_tool_call_fenced(&call.call_id, &call.name, &call.arguments, &token)
+                .evaluate_tool_call_fenced(
+                    &call.call_id,
+                    &call.name,
+                    &call.arguments,
+                    &token,
+                    lease.as_mut(),
+                )
                 .await
             {
-                Ok(outcome) => outcome.settle(self, &call.call_id, lease).await,
+                Ok(outcome) => outcome.settle(self, &call.call_id, lease, Some(&token)).await,
                 Err(e) => Err(e),
             }
         };
@@ -1869,6 +1944,7 @@ impl RealtimeRunner {
         self.apply_ledger_outcome(gen_item, outcome)
     }
 
+    #[cfg(test)]
     pub(crate) fn filter_replayed_tool_call(
         &self,
         gen_item: &SessionGeneration,
@@ -2305,10 +2381,11 @@ impl RealtimeRunner {
             Some(token) => (token, false),
             None => (self.register_tool_call(call_id, name), true),
         };
-        let result = match self.evaluate_tool_call_fenced(call_id, name, arguments, &token).await {
-            Ok(outcome) => outcome.settle(self, call_id, None).await,
-            Err(e) => Err(e),
-        };
+        let result =
+            match self.evaluate_tool_call_fenced(call_id, name, arguments, &token, None).await {
+                Ok(outcome) => outcome.settle(self, call_id, None, Some(&token)).await,
+                Err(e) => Err(e),
+            };
         if owns_entry {
             self.unregister_tool_call(call_id);
         }
@@ -2326,6 +2403,7 @@ impl RealtimeRunner {
         name: &str,
         arguments: &serde_json::Value,
         token: &CancellationToken,
+        lease: Option<&mut ExecutionLease>,
     ) -> Result<ToolEvalOutcome> {
         if token.is_cancelled() {
             return Ok(ToolEvalOutcome::SilentAbort);
@@ -2386,6 +2464,11 @@ impl RealtimeRunner {
                         // runs under the token: cancellation drops it.
                         if token.is_cancelled() {
                             return Ok(ToolEvalOutcome::SilentAbort);
+                        }
+                        if effect == adk_core::ToolEffect::NonIdempotent
+                            && let Some(lease) = lease
+                        {
+                            lease.mark_non_idempotent_started(name);
                         }
                         let call = ToolCall {
                             call_id: call_id.to_string(),

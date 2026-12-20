@@ -2385,8 +2385,11 @@ async fn send_audio_splits_large_16khz_burst_into_640_byte_frames_and_rejects_od
             Box::pin(async move {
                 let _ = read_client_json(&mut ws).await;
                 send_server_json(&mut ws, json!({ "event_type": "interaction.connected" })).await;
-                for _ in 0..3 {
+                loop {
                     let frame = read_client_json(&mut ws).await.unwrap();
+                    if frame["event_type"] == json!("input") {
+                        break;
+                    }
                     assert_eq!(frame["event_type"], json!("input.audio.append"));
                     let decoded = base64::engine::general_purpose::STANDARD
                         .decode(frame["data"].as_str().unwrap())
@@ -2413,11 +2416,13 @@ async fn send_audio_splits_large_16khz_burst_into_640_byte_frames_and_rejects_od
     // Empty chunk is a clean no-op.
     session.send_audio(&AudioChunk::new(Vec::new(), AudioFormat::pcm16_16khz())).await.unwrap();
 
-    // 1,920 bytes (60 ms @ 16 kHz mono PCM16LE) splits into 3 x 640-byte wire frames.
+    // 1,920 bytes (60 ms @ 16 kHz mono PCM16LE) splits into 3 x 640-byte wire frames;
+    // an ordered post-burst text frame proves no trailing duplicate audio frame was sent.
     session
         .send_audio(&AudioChunk::new(vec![0x22; 1920], AudioFormat::pcm16_16khz()))
         .await
         .unwrap();
+    session.send_text("after-burst").await.unwrap();
     tokio::time::timeout(Duration::from_secs(2), chunks_done.notified())
         .await
         .expect("server should receive all 3 chunked audio frames");
