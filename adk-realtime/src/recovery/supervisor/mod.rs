@@ -148,6 +148,11 @@ impl CoreCell {
         self.core.read().await
     }
 
+    #[cfg(test)]
+    fn try_read(&self) -> Option<tokio::sync::RwLockReadGuard<'_, SupervisorCore>> {
+        self.core.try_read().ok()
+    }
+
     async fn write<R>(&self, f: impl FnOnce(&mut SupervisorCore) -> R) -> R {
         let mut guard = self.core.write().await;
         let out = f(&mut guard);
@@ -1065,6 +1070,18 @@ impl RecoverySupervisor {
             generation: Option<Arc<SessionGeneration>>,
             core: Arc<CoreCell>,
         }
+        impl PendingGracefulEndGuard {
+            async fn clear_now(mut self) {
+                if let Some(generation) = self.generation.as_ref() {
+                    self.core.write(|_| generation.clear_graceful_end_pending()).await;
+                    self.generation = None;
+                }
+            }
+
+            fn disarm(mut self) {
+                self.generation = None;
+            }
+        }
         impl Drop for PendingGracefulEndGuard {
             fn drop(&mut self) {
                 if let Some(generation) = self.generation.take()
@@ -1113,27 +1130,25 @@ impl RecoverySupervisor {
                 .await?
         };
 
-        let mut rollback_guard = PendingGracefulEndGuard {
+        let rollback_guard = PendingGracefulEndGuard {
             generation: Some(Arc::clone(&active_arc)),
             core: Arc::clone(&self.core),
         };
         match op(Arc::clone(&active_arc.session)).await {
             Ok(true) => {
                 active_arc.commit_graceful_end();
-                rollback_guard.generation = None;
+                rollback_guard.disarm();
                 let effects =
                     self.core.write(|c| c.cancel_planned_for_generation(active_arc.id)).await;
                 self.execute_effects(effects).await;
                 Ok(true)
             }
             Ok(false) => {
-                rollback_guard.generation = None;
-                self.core.write(|_| active_arc.clear_graceful_end_pending()).await;
+                rollback_guard.clear_now().await;
                 Ok(false)
             }
             Err(err) => {
-                rollback_guard.generation = None;
-                self.core.write(|_| active_arc.clear_graceful_end_pending()).await;
+                rollback_guard.clear_now().await;
                 Err(wrap_non_expired_write_error(err, DeliveryCertainty::Indeterminate))
             }
         }

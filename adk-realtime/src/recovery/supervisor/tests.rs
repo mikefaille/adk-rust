@@ -26,6 +26,7 @@ struct StubSession {
     detach_behavior: DetachBehavior,
     complete_ok: bool,
     complete_expired: bool,
+    complete_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     on_send_tool_response: Option<OnSendToolResponse>,
     on_send_tool_output: Option<OnSendToolResponse>,
     delayed_output: Option<(&'static str, Duration)>,
@@ -47,6 +48,7 @@ impl StubSession {
             detach_behavior: DetachBehavior::Unsupported,
             complete_ok: false,
             complete_expired: false,
+            complete_gate: None,
             on_send_tool_response: None,
             on_send_tool_output: None,
             delayed_output: None,
@@ -125,6 +127,15 @@ impl StubSession {
 
     fn with_complete_expired(mut self) -> Self {
         self.complete_expired = true;
+        self
+    }
+
+    fn with_complete_gate(
+        mut self,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    ) -> Self {
+        self.complete_gate = Some((entered, release));
         self
     }
 
@@ -248,6 +259,10 @@ impl RealtimeSession for StubSession {
     }
 
     async fn complete_silently(&self) -> Result<bool> {
+        if let Some((entered, release)) = &self.complete_gate {
+            entered.notify_one();
+            release.notified().await;
+        }
         if self.complete_expired {
             Err(RealtimeError::InteractionExpired)
         } else {
@@ -3315,4 +3330,55 @@ async fn liveness_watch_rolls_back_graceful_closing_on_cancel_drop() {
     .expect("timed out waiting for Healthy(0) rollback after cancel drop")
     .unwrap();
     assert_eq!(*restored, crate::recovery::TransportLiveness::Healthy { generation: 0 });
+}
+
+#[tokio::test]
+async fn liveness_watch_rolls_back_when_clear_now_cancelled_under_lock_contention() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let initial_session = Arc::new(
+        StubSession::new("gen-0").with_complete_gate(Arc::clone(&entered), Arc::clone(&release)),
+    );
+    let policy = RecoveryPolicy::default();
+    let config = Arc::new(tokio::sync::RwLock::new(crate::config::RealtimeConfig::default()));
+    let supervisor =
+        Arc::new(RecoverySupervisor::with_initial_session(policy, config, initial_session));
+    let mut rx = supervisor.subscribe_liveness();
+    assert_eq!(*rx.borrow(), crate::recovery::TransportLiveness::Healthy { generation: 0 });
+
+    let sup_clone = Arc::clone(&supervisor);
+    let task = tokio::spawn(async move { sup_clone.complete_silently().await });
+
+    entered.notified().await;
+    assert_eq!(*rx.borrow(), crate::recovery::TransportLiveness::GracefulClosing { generation: 0 });
+
+    let read_guard = supervisor.core.read().await;
+    release.notify_one();
+    for _ in 0..32 {
+        if supervisor.core.try_read().is_none() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        supervisor.core.try_read().is_none(),
+        "expected task to park on contended CoreCell write lock inside clear_now"
+    );
+
+    task.abort();
+    let _ = task.await;
+    drop(read_guard);
+
+    let restored = *tokio::time::timeout(
+        Duration::from_secs(2),
+        rx.wait_for(|l| *l == crate::recovery::TransportLiveness::Healthy { generation: 0 }),
+    )
+    .await
+    .expect("timed out waiting for Healthy(0) rollback after clear_now cancel")
+    .unwrap();
+    assert_eq!(restored, crate::recovery::TransportLiveness::Healthy { generation: 0 });
+    assert!(
+        supervisor.admit_write().await.is_ok(),
+        "GracefulEndPending must be cleared so writes are admitted"
+    );
 }
