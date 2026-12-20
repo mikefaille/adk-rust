@@ -1304,8 +1304,12 @@ async fn test_stale_config_on_final_attempt_atomically_exhausts() {
 
     entered_notify.notified().await;
     {
-        let mut core = supervisor.core.write().await;
-        core.config.revision += 1;
+        supervisor
+            .core
+            .write(|core| {
+                core.config.revision += 1;
+            })
+            .await;
     }
 
     unblock_notify.notify_one();
@@ -1472,8 +1476,12 @@ async fn test_promoted_in_flight_planned_stale_config_with_max_attempts_one_gets
     entered_notify.notified().await;
 
     {
-        let mut core = supervisor.core.write().await;
-        core.config.revision += 1;
+        supervisor
+            .core
+            .write(|core| {
+                core.config.revision += 1;
+            })
+            .await;
     }
 
     let sup_fail = Arc::clone(&supervisor);
@@ -1799,10 +1807,14 @@ async fn unsupported_complete_silently_preserves_inflight_planned_rotation() {
         },
     ));
     {
-        let mut core = supervisor.core.write().await;
-        if let ManagedState::Serving { planned, .. } = &mut core.state {
-            *planned = Some(Arc::clone(&txn));
-        }
+        supervisor
+            .core
+            .write(|core| {
+                if let ManagedState::Serving { planned, .. } = &mut core.state {
+                    *planned = Some(Arc::clone(&txn));
+                }
+            })
+            .await;
     }
 
     assert!(!supervisor.complete_silently().await.unwrap());
@@ -1839,7 +1851,7 @@ async fn apply_attempt_result_waits_for_graceful_end_pending_and_refuses_prematu
             deadline: tokio::time::Instant::now() + Duration::from_secs(5),
         },
     ));
-    let core_lock = Arc::new(tokio::sync::RwLock::new(SupervisorCore {
+    let core_cell = Arc::new(super::CoreCell::new(SupervisorCore {
         state: ManagedState::Serving {
             active: Arc::clone(&active_gen),
             planned: Some(Arc::clone(&txn)),
@@ -1850,10 +1862,8 @@ async fn apply_attempt_result_waits_for_graceful_end_pending_and_refuses_prematu
         reconnected_epoch: Arc::new(AtomicU64::new(0)),
     }));
     let (generation_tx, generation_rx) = tokio::sync::watch::channel(1u64);
-    let (liveness_tx, _liveness_rx) =
-        tokio::sync::watch::channel(crate::recovery::TransportLiveness::Uninitialized);
 
-    let core_task = Arc::clone(&core_lock);
+    let core_task = Arc::clone(&core_cell);
     let txn_task = Arc::clone(&txn);
     let cand_dyn: Arc<dyn RealtimeSession> = candidate_session.clone();
     let publish_task = tokio::spawn(async move {
@@ -1868,7 +1878,6 @@ async fn apply_attempt_result_waits_for_graceful_end_pending_and_refuses_prematu
         RecoverySupervisor::apply_attempt_result(
             &core_task,
             &generation_tx,
-            &liveness_tx,
             &txn_task,
             ctx,
             Ok(RecoveredSession::new(cand_dyn, RecoveryContinuity::Resumed)),
@@ -1915,9 +1924,8 @@ async fn execute_graceful_end_and_promoted_fatal_preserve_unwrapped_interaction_
     // bare `InteractionExpired` on `admit_write`, `complete_silently`, and `suspend_detached`.
     supervisor
         .core
-        .write()
-        .await
-        .terminate_exhausted(None, Some(RealtimeError::InteractionExpired));
+        .write(|c| c.terminate_exhausted(None, Some(RealtimeError::InteractionExpired)))
+        .await;
     assert!(matches!(supervisor.admit_write().await, Err(RealtimeError::InteractionExpired)));
     assert!(matches!(supervisor.complete_silently().await, Err(RealtimeError::InteractionExpired)));
     assert!(matches!(supervisor.suspend_detached().await, Err(RealtimeError::InteractionExpired)));
@@ -2269,4 +2277,123 @@ async fn liveness_watch_tracks_serving_recovering_graceful_closing_and_rollback(
         let _ = rx.changed().await;
     }
     assert_eq!(*rx.borrow(), crate::recovery::TransportLiveness::Closed);
+}
+
+#[tokio::test]
+async fn liveness_watch_marks_graceful_closing_then_closed() {
+    struct DoneSession;
+    #[async_trait]
+    impl RealtimeSession for DoneSession {
+        fn session_id(&self) -> &str {
+            "done"
+        }
+        fn is_connected(&self) -> bool {
+            true
+        }
+        fn is_gracefully_ended(&self) -> bool {
+            false
+        }
+        async fn send_audio(&self, _audio: &AudioChunk) -> Result<()> {
+            Ok(())
+        }
+        async fn send_audio_base64(&self, _audio_base64: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn send_text(&self, _text: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn send_tool_response(&self, _response: ToolResponse) -> Result<()> {
+            Ok(())
+        }
+        async fn commit_audio(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn clear_audio(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn create_response(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn interrupt(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn send_event(&self, _event: ClientEvent) -> Result<()> {
+            Ok(())
+        }
+        async fn next_event(&self) -> Option<Result<ServerEvent>> {
+            None
+        }
+        fn events(
+            &self,
+        ) -> std::pin::Pin<Box<dyn futures::Stream<Item = Result<ServerEvent>> + Send + '_>>
+        {
+            Box::pin(futures::stream::empty())
+        }
+        async fn close(&self) -> Result<()> {
+            Ok(())
+        }
+        async fn complete_silently(&self) -> Result<bool> {
+            Ok(true)
+        }
+        async fn suspend_detached(&self) -> Result<bool> {
+            Ok(false)
+        }
+        async fn mutate_context(
+            &self,
+            _config: crate::config::RealtimeConfig,
+        ) -> Result<crate::session::ContextMutationOutcome> {
+            Ok(crate::session::ContextMutationOutcome::Applied)
+        }
+    }
+
+    let initial_session = Arc::new(DoneSession);
+    let policy = RecoveryPolicy::default();
+    let config = Arc::new(tokio::sync::RwLock::new(crate::config::RealtimeConfig::default()));
+    let supervisor =
+        Arc::new(RecoverySupervisor::with_initial_session(policy, config, initial_session));
+    let mut rx = supervisor.subscribe_liveness();
+    assert_eq!(*rx.borrow(), crate::recovery::TransportLiveness::Healthy { generation: 0 });
+
+    let ok = supervisor.complete_silently().await.unwrap();
+    assert!(ok);
+    assert_eq!(
+        supervisor.status().await,
+        crate::recovery::supervisor::core::TransportStatus::GracefulClosing
+    );
+    assert_eq!(*rx.borrow(), crate::recovery::TransportLiveness::GracefulClosing { generation: 0 });
+
+    let finalized = supervisor.finalize_graceful_end(0).await;
+    assert!(finalized);
+    for _ in 0..10 {
+        if *rx.borrow() == crate::recovery::TransportLiveness::Closed {
+            break;
+        }
+        let _ = rx.changed().await;
+    }
+    assert_eq!(*rx.borrow(), crate::recovery::TransportLiveness::Closed);
+}
+
+#[tokio::test]
+async fn liveness_watch_marks_recovering_then_exhausted() {
+    let initial_session = Arc::new(StubSession::new("gen-0"));
+    let policy = RecoveryPolicy::default()
+        .with_max_attempts(NonZeroU32::new(1).unwrap())
+        .with_deadline(Duration::from_secs(1));
+    let config = Arc::new(tokio::sync::RwLock::new(crate::config::RealtimeConfig::default()));
+    let supervisor =
+        Arc::new(RecoverySupervisor::with_initial_session(policy, config, initial_session));
+    let mut rx = supervisor.subscribe_liveness();
+    assert_eq!(*rx.borrow(), crate::recovery::TransportLiveness::Healthy { generation: 0 });
+
+    let res = supervisor
+        .report_failure(FailureReport { generation: 0, cause: RecoveryCause::UnexpectedEof })
+        .await;
+    assert!(res.is_err());
+    for _ in 0..20 {
+        if *rx.borrow() == crate::recovery::TransportLiveness::Exhausted {
+            break;
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(200), rx.changed()).await;
+    }
+    assert_eq!(*rx.borrow(), crate::recovery::TransportLiveness::Exhausted);
 }
