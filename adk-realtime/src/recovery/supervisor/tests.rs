@@ -31,6 +31,8 @@ struct StubSession {
     create_response_calls: Option<Arc<AtomicUsize>>,
     send_tool_response_entered: Option<Arc<tokio::sync::Notify>>,
     suppress_tool_delivery: bool,
+    queued_events: parking_lot::Mutex<std::collections::VecDeque<ServerEvent>>,
+    on_next_event: Option<Arc<dyn Fn() + Send + Sync>>,
     gracefully_ended: AtomicBool,
     closed: AtomicBool,
     detached: AtomicBool,
@@ -49,6 +51,8 @@ impl StubSession {
             create_response_calls: None,
             send_tool_response_entered: None,
             suppress_tool_delivery: false,
+            queued_events: parking_lot::Mutex::new(std::collections::VecDeque::new()),
+            on_next_event: None,
             gracefully_ended: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             detached: AtomicBool::new(false),
@@ -88,6 +92,17 @@ impl StubSession {
 
     fn with_create_response_counter(mut self, counter: Arc<AtomicUsize>) -> Self {
         self.create_response_calls = Some(counter);
+        self
+    }
+
+    fn with_queued_events(mut self, events: impl IntoIterator<Item = ServerEvent>) -> Self {
+        self.queued_events = parking_lot::Mutex::new(events.into_iter().collect());
+        self
+    }
+
+    #[cfg(feature = "integration")]
+    fn with_on_next_event(mut self, handler: impl Fn() + Send + Sync + 'static) -> Self {
+        self.on_next_event = Some(Arc::new(handler));
         self
     }
 
@@ -212,7 +227,11 @@ impl RealtimeSession for StubSession {
     }
 
     async fn next_event(&self) -> Option<Result<ServerEvent>> {
-        None
+        let ev = self.queued_events.lock().pop_front()?;
+        if let Some(cb) = &self.on_next_event {
+            cb();
+        }
+        Some(Ok(ev))
     }
 
     fn events(
@@ -2500,6 +2519,18 @@ fn call_ledger_confirmation_pending_upgrades_and_answer_claim_is_linear() {
     assert_eq!(ledger.admit("ni"), CallAdmission::Duplicate);
     ledger.answer_claim(seq, unknown.clone());
     assert_eq!(ledger.admit("ni"), CallAdmission::Reanswer(unknown));
+
+    // take_lease is exclusive: granted once for Unleased InFlight, None otherwise or when sealed.
+    let CallAdmission::Deliver { claim_seq: Some(lease_seq) } = ledger.admit("exclusive") else {
+        panic!("expected Deliver with claim_seq");
+    };
+    assert_eq!(ledger.take_lease("exclusive"), Some(lease_seq));
+    assert_eq!(ledger.take_lease("exclusive"), None);
+    assert_eq!(ledger.take_lease("missing"), None);
+    assert_eq!(ledger.take_lease("held"), None);
+    drop(ledger);
+    drop(owner);
+    assert_eq!(shared.lock().take_lease("exclusive"), None);
 }
 
 #[test]
@@ -2620,8 +2651,8 @@ async fn runner_idempotent_recovery_and_causal_reanswer_order() {
         .await
         .unwrap();
     let gen0 = runner.active_generation().await.unwrap();
-    assert!(runner.filter_replayed_tool_call(&gen0, make_fc("keep")).is_some());
-    assert!(runner.filter_replayed_tool_call(&gen0, make_fc("computed")).is_some());
+    assert!(runner.classify_polled_event(&gen0, make_fc("keep")).is_some());
+    assert!(runner.classify_polled_event(&gen0, make_fc("computed")).is_some());
     let computed_out = serde_json::json!({ "dispatched": true });
     assert!(
         runner
@@ -2629,7 +2660,7 @@ async fn runner_idempotent_recovery_and_causal_reanswer_order() {
             .await
             .is_err()
     );
-    assert!(runner.filter_replayed_tool_call(&gen0, make_fc("keep")).is_none());
+    assert!(runner.classify_polled_event(&gen0, make_fc("keep")).is_none());
     assert!(matches!(
         gen0.call_ledger.lock().admit("computed"),
         CallAdmission::Reanswer(write) if write.response.output == computed_out
@@ -2647,8 +2678,10 @@ async fn runner_idempotent_recovery_and_causal_reanswer_order() {
         .await
         .unwrap();
     let drop_gen = drop_runner.active_generation().await.unwrap();
-    let (_, claim_seq) = drop_runner.classify_polled_event(&drop_gen, make_fc("c_live")).unwrap();
-    let claim_seq = claim_seq.unwrap();
+    assert!(drop_runner.classify_polled_event(&drop_gen, make_fc("c_live")).is_some());
+    let live_lease = crate::runner::ExecutionLease::claim(&drop_gen.call_ledger, "c_live")
+        .expect("fresh InFlight claim must grant one exclusive lease");
+    assert!(crate::runner::ExecutionLease::claim(&drop_gen.call_ledger, "c_live").is_none());
     {
         let entered_fut = entered.notified();
         tokio::pin!(entered_fut);
@@ -2661,41 +2694,28 @@ async fn runner_idempotent_recovery_and_causal_reanswer_order() {
             _ = &mut send_fut => panic!("blocking send_tool_response must not complete"),
         }
     }
-    assert!(drop_runner.filter_replayed_tool_call(&drop_gen, make_fc("c_live")).is_none());
-    drop(crate::runner::ExecutionLease::new(
-        Arc::clone(&drop_gen.call_ledger),
-        "c_live",
-        claim_seq.wrapping_add(1),
-    ));
-    assert!(drop_runner.filter_replayed_tool_call(&drop_gen, make_fc("c_live")).is_none());
-    drop(crate::runner::ExecutionLease::new(
-        Arc::clone(&drop_gen.call_ledger),
-        "c_live",
-        claim_seq,
-    ));
-    assert!(drop_runner.filter_replayed_tool_call(&drop_gen, make_fc("c_live")).is_some());
+    assert!(drop_runner.classify_polled_event(&drop_gen, make_fc("c_live")).is_none());
+    drop(crate::runner::ExecutionLease::new(Arc::clone(&drop_gen.call_ledger), "c_live", u64::MAX));
+    assert!(drop_runner.classify_polled_event(&drop_gen, make_fc("c_live")).is_none());
+    drop(live_lease);
+    assert!(drop_runner.classify_polled_event(&drop_gen, make_fc("c_live")).is_some());
 
     // Dropping a non-idempotent ExecutionLease after start settles outcome_unknown
     // strictly for the matching claim_seq.
-    let (_, ni_seq) = drop_runner.classify_polled_event(&drop_gen, make_fc("c_nonidem")).unwrap();
-    let ni_seq = ni_seq.unwrap();
+    assert!(drop_runner.classify_polled_event(&drop_gen, make_fc("c_nonidem")).is_some());
+    let mut ni_lease = crate::runner::ExecutionLease::claim(&drop_gen.call_ledger, "c_nonidem")
+        .expect("fresh non-idempotent claim must grant one exclusive lease");
     {
         let mut wrong_lease = crate::runner::ExecutionLease::new(
             Arc::clone(&drop_gen.call_ledger),
             "c_nonidem",
-            ni_seq.wrapping_add(1),
+            u64::MAX,
         );
         wrong_lease.mark_non_idempotent_started("dispatch");
     }
     assert_eq!(drop_gen.call_ledger.lock().admit("c_nonidem"), CallAdmission::Duplicate);
-    {
-        let mut ni_lease = crate::runner::ExecutionLease::new(
-            Arc::clone(&drop_gen.call_ledger),
-            "c_nonidem",
-            ni_seq,
-        );
-        ni_lease.mark_non_idempotent_started("dispatch");
-    }
+    ni_lease.mark_non_idempotent_started("dispatch");
+    drop(ni_lease);
     assert!(matches!(
         drop_gen.call_ledger.lock().admit("c_nonidem"),
         CallAdmission::Reanswer(write) if adk_core::is_outcome_unknown(&write.response.output)
@@ -2709,7 +2729,7 @@ async fn runner_idempotent_recovery_and_causal_reanswer_order() {
         .await
         .unwrap();
     let sup_gen = sup_runner.active_generation().await.unwrap();
-    assert!(sup_runner.filter_replayed_tool_call(&sup_gen, make_fc("sup")).is_some());
+    assert!(sup_runner.classify_polled_event(&sup_gen, make_fc("sup")).is_some());
     sup_runner
         .send_tool_response(ToolResponse::new("sup", serde_json::json!({ "unsent": true })))
         .await
@@ -2749,15 +2769,15 @@ async fn runner_idempotent_recovery_and_causal_reanswer_order() {
         .await
         .unwrap();
     let out_gen = out_runner.active_generation().await.unwrap();
-    assert!(out_runner.filter_replayed_tool_call(&out_gen, make_fc("c1")).is_some());
-    assert!(out_runner.filter_replayed_tool_call(&out_gen, make_fc("c2")).is_some());
+    assert!(out_runner.classify_polled_event(&out_gen, make_fc("c1")).is_some());
+    assert!(out_runner.classify_polled_event(&out_gen, make_fc("c2")).is_some());
     out_runner.send_tool_result("c1", serde_json::json!({ "n": 1 })).await.unwrap();
     out_runner.send_tool_result("c2", serde_json::json!({ "n": 2 })).await.unwrap();
     let reanswer_done = done_notify.notified();
     tokio::pin!(reanswer_done);
     reanswer_done.as_mut().enable();
-    assert!(out_runner.filter_replayed_tool_call(&out_gen, make_fc("c1")).is_none());
-    assert!(out_runner.filter_replayed_tool_call(&out_gen, make_fc("c2")).is_none());
+    assert!(out_runner.classify_polled_event(&out_gen, make_fc("c1")).is_none());
+    assert!(out_runner.classify_polled_event(&out_gen, make_fc("c2")).is_none());
     tokio::time::timeout(Duration::from_secs(2), reanswer_done)
         .await
         .expect("Reanswer queue must drain both replayed calls via send_tool_output_checked");
@@ -2806,4 +2826,310 @@ async fn runner_idempotent_recovery_and_causal_reanswer_order() {
         1,
         "arm_followup: false must not clobber a sibling tool's pending_tool_response flag"
     );
+}
+
+#[tokio::test]
+async fn execution_lease_mid_write_and_pull_dispatch_laws() {
+    struct BlockingTool {
+        calls: AtomicUsize,
+        first_entered: Arc<tokio::sync::Notify>,
+        second_entered: Option<Arc<tokio::sync::Notify>>,
+    }
+
+    #[async_trait]
+    impl crate::runner::ToolHandler for BlockingTool {
+        async fn execute(&self, _call: &crate::events::ToolCall) -> Result<serde_json::Value> {
+            let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+            if idx == 0 {
+                self.first_entered.notify_one();
+            } else if let Some(second) = &self.second_entered {
+                second.notify_one();
+            }
+            futures::future::pending().await
+        }
+    }
+
+    let make_fc = |id: &str, name: &str| ServerEvent::FunctionCallDone {
+        event_id: format!("e-{id}"),
+        response_id: "r1".into(),
+        item_id: "i1".into(),
+        output_index: 0,
+        call_id: id.into(),
+        name: name.into(),
+        arguments: serde_json::json!({}),
+    };
+    let model: Arc<dyn crate::model::RealtimeModel> = Arc::new(StubModel);
+
+    // 1) Mid-write drop (LeasePhase::Computed): dropping settle while blocked in
+    // invoke_write promotes InFlight to Answered(write) instead of stranding InFlight.
+    let write_entered = Arc::new(tokio::sync::Notify::new());
+    let mid_runner =
+        crate::runner::RealtimeRunner::builder().model(Arc::clone(&model)).build().unwrap();
+    mid_runner
+        .set_initial_session(Arc::new(
+            StubSession::new("s-mid").with_blocking_send_tool_response(Arc::clone(&write_entered)),
+        ))
+        .await
+        .unwrap();
+    let mid_gen = mid_runner.active_generation().await.unwrap();
+    assert!(mid_runner.classify_polled_event(&mid_gen, make_fc("c_mid", "lookup")).is_some());
+    let mid_lease = crate::runner::ExecutionLease::claim(&mid_gen.call_ledger, "c_mid");
+    let mid_val = serde_json::json!({ "committed": "mid-write" });
+    {
+        let entered_fut = write_entered.notified();
+        tokio::pin!(entered_fut);
+        entered_fut.as_mut().enable();
+        let settle_fut = crate::runner::ToolEvalOutcome::output(mid_val.clone()).settle(
+            &mid_runner,
+            "c_mid",
+            mid_lease,
+            None,
+        );
+        tokio::pin!(settle_fut);
+        tokio::select! {
+            _ = entered_fut => {}
+            _ = &mut settle_fut => panic!("blocking send_tool_output_checked must not complete"),
+        }
+    }
+    assert_eq!(
+        mid_gen.call_ledger.lock().admit("c_mid"),
+        CallAdmission::Reanswer(ToolWrite::output_only("c_mid", mid_val))
+    );
+
+    // 2) Pull-based next_event() + dispatch_tool_call():
+    //    - retry-safe drop rolls back to Deliver;
+    //    - non-idempotent post-start drop settles outcome_unknown;
+    //    - concurrent second dispatch_tool_call cannot roll back the active owner.
+    let read_entered = Arc::new(tokio::sync::Notify::new());
+    let ni_entered = Arc::new(tokio::sync::Notify::new());
+    let race_first = Arc::new(tokio::sync::Notify::new());
+    let race_second = Arc::new(tokio::sync::Notify::new());
+    let pull_runner = crate::runner::RealtimeRunner::builder()
+        .model(model)
+        .tool(
+            crate::config::ToolDefinition::new("read_gate")
+                .with_effect(adk_core::ToolEffect::ReadOnly),
+            BlockingTool {
+                calls: AtomicUsize::new(0),
+                first_entered: Arc::clone(&read_entered),
+                second_entered: None,
+            },
+        )
+        .tool(
+            crate::config::ToolDefinition::new("write_gate")
+                .with_effect(adk_core::ToolEffect::NonIdempotent),
+            BlockingTool {
+                calls: AtomicUsize::new(0),
+                first_entered: Arc::clone(&ni_entered),
+                second_entered: None,
+            },
+        )
+        .tool(
+            crate::config::ToolDefinition::new("race_gate")
+                .with_effect(adk_core::ToolEffect::ReadOnly),
+            BlockingTool {
+                calls: AtomicUsize::new(0),
+                first_entered: Arc::clone(&race_first),
+                second_entered: Some(Arc::clone(&race_second)),
+            },
+        )
+        .build()
+        .unwrap();
+    pull_runner
+        .set_initial_session(Arc::new(StubSession::new("s-pull").with_queued_events([
+            make_fc("c_pre", "read_gate"),
+            make_fc("c_ni", "write_gate"),
+            make_fc("c_race", "race_gate"),
+        ])))
+        .await
+        .unwrap();
+    let pull_gen = pull_runner.active_generation().await.unwrap();
+
+    let empty_args = serde_json::json!({});
+
+    // 2a: Pre-effect retry-safe drop rolls back InFlight -> Deliver.
+    assert!(matches!(
+        pull_runner.next_event().await,
+        Some(Ok(ServerEvent::FunctionCallDone { .. }))
+    ));
+    {
+        let entered_fut = read_entered.notified();
+        tokio::pin!(entered_fut);
+        entered_fut.as_mut().enable();
+        let dispatch_fut = pull_runner.dispatch_tool_call("c_pre", "read_gate", &empty_args);
+        tokio::pin!(dispatch_fut);
+        tokio::select! {
+            _ = entered_fut => {}
+            _ = &mut dispatch_fut => panic!("blocking read_gate must not complete"),
+        }
+    }
+    assert!(matches!(
+        pull_gen.call_ledger.lock().admit("c_pre"),
+        CallAdmission::Deliver { claim_seq: Some(_) }
+    ));
+
+    // 2b: Non-idempotent post-start drop settles outcome_unknown.
+    assert!(matches!(
+        pull_runner.next_event().await,
+        Some(Ok(ServerEvent::FunctionCallDone { .. }))
+    ));
+    {
+        let entered_fut = ni_entered.notified();
+        tokio::pin!(entered_fut);
+        entered_fut.as_mut().enable();
+        let dispatch_fut = pull_runner.dispatch_tool_call("c_ni", "write_gate", &empty_args);
+        tokio::pin!(dispatch_fut);
+        tokio::select! {
+            _ = entered_fut => {}
+            _ = &mut dispatch_fut => panic!("blocking write_gate must not complete"),
+        }
+    }
+    assert!(matches!(
+        pull_gen.call_ledger.lock().admit("c_ni"),
+        CallAdmission::Reanswer(write) if adk_core::is_outcome_unknown(&write.response.output)
+    ));
+
+    // 2c: Concurrent unleased second dispatch_tool_call drop cannot release active owner.
+    assert!(matches!(
+        pull_runner.next_event().await,
+        Some(Ok(ServerEvent::FunctionCallDone { .. }))
+    ));
+    {
+        let f1_entered = race_first.notified();
+        tokio::pin!(f1_entered);
+        f1_entered.as_mut().enable();
+        let fut1 = pull_runner.dispatch_tool_call("c_race", "race_gate", &empty_args);
+        tokio::pin!(fut1);
+        tokio::select! {
+            _ = f1_entered => {}
+            _ = &mut fut1 => panic!("first race_gate call must not complete"),
+        }
+        {
+            let f2_entered = race_second.notified();
+            tokio::pin!(f2_entered);
+            f2_entered.as_mut().enable();
+            let fut2 = pull_runner.dispatch_tool_call("c_race", "race_gate", &empty_args);
+            tokio::pin!(fut2);
+            tokio::select! {
+                _ = f2_entered => {}
+                _ = &mut fut2 => panic!("second race_gate call must not complete"),
+            }
+        }
+        assert_eq!(pull_gen.call_ledger.lock().admit("c_race"), CallAdmission::Duplicate);
+    }
+    assert!(matches!(
+        pull_gen.call_ledger.lock().admit("c_race"),
+        CallAdmission::Deliver { claim_seq: Some(_) }
+    ));
+}
+
+#[cfg(feature = "integration")]
+#[tokio::test]
+async fn deferred_provider_preserves_and_drops_execution_lease() {
+    let make_fc = |id: &str| ServerEvent::FunctionCallDone {
+        event_id: format!("e-{id}"),
+        response_id: "r1".into(),
+        item_id: "i1".into(),
+        output_index: 0,
+        call_id: id.into(),
+        name: "echo".into(),
+        arguments: serde_json::json!({}),
+    };
+    let model: Arc<dyn crate::model::RealtimeModel> = Arc::new(StubModel);
+    let inner_runner = Arc::new(
+        crate::runner::RealtimeRunner::builder()
+            .model(model)
+            .tool_fn(crate::config::ToolDefinition::new("echo"), |_| {
+                Ok(serde_json::json!({ "ok": true }))
+            })
+            .build()
+            .unwrap(),
+    );
+    let pending_slot: Arc<std::sync::OnceLock<std::sync::Weak<crate::integration::Inner>>> =
+        Arc::new(std::sync::OnceLock::new());
+    let injected = Arc::new(AtomicBool::new(false));
+    let slot_cb = Arc::clone(&pending_slot);
+    let injected_cb = Arc::clone(&injected);
+    inner_runner
+        .set_initial_session(Arc::new(
+            StubSession::new("s-deferred")
+                .with_queued_events([make_fc("c_def"), make_fc("c_def_drop")])
+                .with_on_next_event(move || {
+                    if !injected_cb.swap(true, Ordering::SeqCst)
+                        && let Some(weak) = slot_cb.get()
+                        && let Some(inner) = weak.upgrade()
+                    {
+                        inner.pending_events.lock().unwrap_or_else(|e| e.into_inner()).push_back(
+                            crate::integration::PendingEvent::Synthetic(
+                                ServerEvent::ToolConfirmationRequested {
+                                    call_id: "hold-1".into(),
+                                    request: adk_core::ToolConfirmationRequest::new(
+                                        "approve",
+                                        serde_json::json!({}),
+                                    ),
+                                },
+                            ),
+                        );
+                    }
+                }),
+        ))
+        .await
+        .unwrap();
+    let gen0 = inner_runner.active_generation().await.unwrap();
+    let runner_keepalive = Arc::clone(&inner_runner);
+    let inner = Arc::new(crate::integration::Inner {
+        runner: inner_runner,
+        session_service: None,
+        memory_service: None,
+        plugin_manager: None,
+        aggregator: tokio::sync::RwLock::new(crate::integration::TranscriptAggregator::new()),
+        identity: crate::integration::SessionIdentity {
+            app_name: "app".into(),
+            user_id: "user".into(),
+            session_id: "sess".into(),
+        },
+        config: crate::integration::IntegrationConfig::default(),
+        adk_tools: std::collections::HashMap::new(),
+        request_context: None,
+        pending_events: Default::default(),
+        connected_calls: Default::default(),
+        concurrent_dispatch: false,
+        #[cfg(feature = "guardrails")]
+        output_guardrails: None,
+    });
+    let _ = pending_slot.set(Arc::downgrade(&inner));
+    let integrated = crate::integration::IntegratedRealtimeRunner::from_arc_inner(inner);
+
+    // 1) First poll returns the preempting hold while keeping c_def leased (Duplicate).
+    assert!(matches!(
+        integrated.next_event().await,
+        Some(Ok(ServerEvent::ToolConfirmationRequested { call_id, .. })) if call_id == "hold-1"
+    ));
+    assert_eq!(gen0.call_ledger.lock().admit("c_def"), CallAdmission::Duplicate);
+
+    // 2) Second poll pops DeferredProvider(c_def), dispatches it with its lease, and settles.
+    assert!(matches!(
+        integrated.next_event().await,
+        Some(Ok(ServerEvent::FunctionCallDone { call_id, .. })) if call_id == "c_def"
+    ));
+    assert_eq!(
+        gen0.call_ledger.lock().admit("c_def"),
+        CallAdmission::Reanswer(ToolWrite::output_only("c_def", serde_json::json!({ "ok": true })))
+    );
+
+    // 3) Dropping an IntegratedRealtimeRunner with a queued DeferredProvider rolls back its claim
+    // even while the underlying RealtimeRunner (and its open EpochLedger) stays alive.
+    injected.store(false, Ordering::SeqCst);
+    assert!(matches!(
+        integrated.next_event().await,
+        Some(Ok(ServerEvent::ToolConfirmationRequested { call_id, .. })) if call_id == "hold-1"
+    ));
+    assert_eq!(gen0.call_ledger.lock().admit("c_def_drop"), CallAdmission::Duplicate);
+    drop(integrated);
+    assert!(!gen0.call_ledger.lock().is_sealed());
+    assert!(matches!(
+        gen0.call_ledger.lock().admit("c_def_drop"),
+        CallAdmission::Deliver { claim_seq: Some(_) }
+    ));
+    drop(runner_keepalive);
 }

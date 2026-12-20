@@ -186,6 +186,12 @@ pub struct IntegratedRealtimeRunner {
     pub(crate) inner: Arc<Inner>,
 }
 
+/// Queued runner event returned by `next_event` before polling the provider again.
+pub(crate) enum PendingEvent {
+    Synthetic(ServerEvent),
+    DeferredProvider { event: ServerEvent, lease: Option<crate::runner::ExecutionLease> },
+}
+
 /// The runner's state, shared with the tasks that dispatch tools concurrently.
 pub(crate) struct Inner {
     /// The underlying realtime runner handling transport and tool execution.
@@ -212,8 +218,8 @@ pub(crate) struct Inner {
     /// (spec 3.1 §7.17).
     pub(crate) request_context: Option<adk_core::RequestContext>,
     /// Runner-level events `next_event` returns before polling the provider again: a hold
-    /// a dispatch surfaced.
-    pub(crate) pending_events: std::sync::Mutex<VecDeque<ServerEvent>>,
+    /// a dispatch surfaced, or a deferred provider event whose linear lease stays live.
+    pub(crate) pending_events: std::sync::Mutex<VecDeque<PendingEvent>>,
     /// Call IDs the current provider session issued, so a resumed call's result goes back
     /// as a tool output when the provider still knows the call and as text otherwise.
     pub(crate) connected_calls: std::sync::Mutex<HashSet<String>>,
@@ -330,6 +336,12 @@ impl IntegratedRealtimeRunner {
     #[cfg(test)]
     pub(crate) fn from_inner(inner: Inner) -> Self {
         Self { inner: Arc::new(inner) }
+    }
+
+    /// Wraps a shared `Arc<Inner>`, allowing test hooks to observe or inject pending events.
+    #[cfg(test)]
+    pub(crate) fn from_arc_inner(inner: Arc<Inner>) -> Self {
+        Self { inner }
     }
 
     /// The session identity every service interaction is scoped to.
@@ -631,32 +643,38 @@ impl IntegratedRealtimeRunner {
     /// ```
     pub async fn next_event(&self) -> Option<Result<ServerEvent>> {
         let inner = &self.inner;
-        if let Some(event) =
-            inner.pending_events.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
-        {
-            return Some(Ok(event));
-        }
+        let popped = inner.pending_events.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
 
         // A concurrently dispatched call may have surfaced its hold while
         // this call waited on the provider. That hold must reach the caller
         // before the provider event just obtained: a caller that acts on
         // holds as events arrive (a spoken decision, say) would otherwise
         // settle the earlier hold before learning the repeat superseded
-        // it. The obtained event keeps its place behind the queued hold.
-        let (event, mut lease) = match inner.runner.next_event_leased().await? {
-            Ok((current, lease)) => {
-                let mut pending = inner.pending_events.lock().unwrap_or_else(|e| e.into_inner());
-                if pending
-                    .iter()
-                    .any(|queued| matches!(queued, ServerEvent::ToolConfirmationRequested { .. }))
-                {
-                    pending.push_back(current);
-                    let queued = pending.pop_front();
-                    return Some(Ok(queued.expect("a hold was queued above")));
+        // it. The obtained event keeps its place (and lease) behind the queued hold.
+        let (event, mut lease) = match popped {
+            Some(PendingEvent::Synthetic(event)) => return Some(Ok(event)),
+            Some(PendingEvent::DeferredProvider { event, lease }) => (Ok(event), lease),
+            None => match inner.runner.next_event_leased().await? {
+                Ok((current, lease)) => {
+                    let mut pending =
+                        inner.pending_events.lock().unwrap_or_else(|e| e.into_inner());
+                    if pending.iter().any(|queued| {
+                        matches!(
+                            queued,
+                            PendingEvent::Synthetic(ServerEvent::ToolConfirmationRequested { .. })
+                        )
+                    }) {
+                        pending.push_back(PendingEvent::DeferredProvider { event: current, lease });
+                        match pending.pop_front().expect("a hold was queued above") {
+                            PendingEvent::Synthetic(event) => return Some(Ok(event)),
+                            PendingEvent::DeferredProvider { event, lease } => (Ok(event), lease),
+                        }
+                    } else {
+                        (Ok(current), lease)
+                    }
                 }
-                (Ok(current), lease)
-            }
-            Err(error) => (Err(error), None),
+                Err(error) => (Err(error), None),
+            },
         };
 
         if let Ok(server_event) = &event {
@@ -680,11 +698,11 @@ impl IntegratedRealtimeRunner {
                     && !matches!(server_event, ServerEvent::InputTranscriptCompleted { .. })
                 {
                     inner.pending_events.lock().unwrap_or_else(|e| e.into_inner()).push_back(
-                        ServerEvent::InputTranscriptCompleted {
+                        PendingEvent::Synthetic(ServerEvent::InputTranscriptCompleted {
                             item_id: "aggregated".to_string(),
                             content_index: 0,
                             transcript: transcript.clone(),
-                        },
+                        }),
                     );
                 }
                 inner.handle_aggregated_event(agg_event).await;
@@ -1551,7 +1569,10 @@ impl Inner {
             "tool call held for confirmation; surfaced as a realtime event"
         );
         self.pending_events.lock().unwrap_or_else(|e| e.into_inner()).push_back(
-            ServerEvent::ToolConfirmationRequested { call_id: call_id.to_string(), request },
+            PendingEvent::Synthetic(ServerEvent::ToolConfirmationRequested {
+                call_id: call_id.to_string(),
+                request,
+            }),
         );
     }
 

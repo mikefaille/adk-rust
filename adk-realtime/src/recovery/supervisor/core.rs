@@ -715,7 +715,7 @@ impl ToolWrite {
 #[must_use]
 #[derive(Debug)]
 pub(crate) enum LedgerOutcome {
-    Forward { event: ServerEvent, claim_seq: Option<u64> },
+    Forward(ServerEvent),
     SuppressDuplicate { call_id: String },
     Reanswer(ToolWrite),
 }
@@ -783,10 +783,19 @@ pub(crate) enum CallAdmission {
     Reanswer(ToolWrite),
 }
 
+/// Tracks whether an `InFlight` claim has already been exclusively leased to an
+/// execution task (`Leased`) or is still awaiting its owner (`Unleased`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClaimOwner {
+    Unleased,
+    Leased,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum CallSlot {
-    /// Holds the unique capability sequence `seq` minted by [`CallLedger::admit`].
-    InFlight { claim_seq: u64 },
+    /// Holds the unique capability sequence `claim_seq` minted by [`CallLedger::admit`]
+    /// and its exclusive lease ownership state.
+    InFlight { claim_seq: u64, owner: ClaimOwner },
     /// Monotone terminal value for this `call_id` (first-write-wins).
     Answered { seq: u64, write: ToolWrite },
 }
@@ -819,7 +828,7 @@ fn evict_one_if_full(calls: &mut HashMap<Box<str>, CallSlot>, cap: usize) {
         .iter()
         .min_by_key(|(_, slot)| match slot {
             CallSlot::Answered { seq, .. } => (false, *seq),
-            CallSlot::InFlight { claim_seq } => (true, *claim_seq),
+            CallSlot::InFlight { claim_seq, .. } => (true, *claim_seq),
         })
         .map(|(k, _)| k.clone());
     if let Some(key) = victim {
@@ -839,16 +848,16 @@ impl CallLedger {
                 for id in call_ids {
                     self.cancel_one(id.as_str());
                 }
-                LedgerOutcome::Forward { event, claim_seq: None }
+                LedgerOutcome::Forward(event)
             }
             ServerEvent::FunctionCallDone { call_id, .. } => match self.admit(call_id) {
-                CallAdmission::Deliver { claim_seq } => LedgerOutcome::Forward { event, claim_seq },
+                CallAdmission::Deliver { .. } => LedgerOutcome::Forward(event),
                 CallAdmission::Duplicate => {
                     LedgerOutcome::SuppressDuplicate { call_id: call_id.clone() }
                 }
                 CallAdmission::Reanswer(write) => LedgerOutcome::Reanswer(write),
             },
-            _ => LedgerOutcome::Forward { event, claim_seq: None },
+            _ => LedgerOutcome::Forward(event),
         }
     }
 
@@ -866,9 +875,30 @@ impl CallLedger {
                 evict_one_if_full(calls, *cap);
                 let claim_seq = *next_seq;
                 *next_seq += 1;
-                calls.insert(call_id.into(), CallSlot::InFlight { claim_seq });
+                calls.insert(
+                    call_id.into(),
+                    CallSlot::InFlight { claim_seq, owner: ClaimOwner::Unleased },
+                );
                 CallAdmission::Deliver { claim_seq: Some(claim_seq) }
             }
+        }
+    }
+
+    /// Exclusively transfers lease ownership of an `Unleased` `InFlight` claim.
+    ///
+    /// Returns `Some(claim_seq)` strictly once per admitted call; subsequent callers,
+    /// absent/answered calls, and sealed ledgers receive `None`.
+    pub(crate) fn take_lease(&mut self, call_id: &str) -> Option<u64> {
+        let Self::Open { calls, .. } = self else {
+            return None;
+        };
+        if let Some(CallSlot::InFlight { claim_seq, owner: owner @ ClaimOwner::Unleased }) =
+            calls.get_mut(call_id)
+        {
+            *owner = ClaimOwner::Leased;
+            Some(*claim_seq)
+        } else {
+            None
         }
     }
 
@@ -931,7 +961,7 @@ impl CallLedger {
             return;
         }
         if let Some(slot) = calls.get_mut(call_id)
-            && matches!(slot, CallSlot::InFlight { claim_seq: s } if *s == claim_seq)
+            && matches!(slot, CallSlot::InFlight { claim_seq: s, .. } if *s == claim_seq)
         {
             let seq = *next_seq;
             *next_seq += 1;
@@ -953,7 +983,7 @@ impl CallLedger {
     pub(crate) fn rollback_claim(&mut self, call_id: &str, claim_seq: u64) {
         self.remove_if(
             call_id,
-            |slot| matches!(slot, CallSlot::InFlight { claim_seq: s } if *s == claim_seq),
+            |slot| matches!(slot, CallSlot::InFlight { claim_seq: s, .. } if *s == claim_seq),
         );
     }
 
