@@ -109,6 +109,7 @@ pub(crate) struct RecoverySupervisor {
     reconnected_epoch: Arc<AtomicU64>,
     replacement_lock: Arc<tokio::sync::Mutex<()>>,
     generation_tx: tokio::sync::watch::Sender<u64>,
+    liveness_tx: tokio::sync::watch::Sender<crate::recovery::TransportLiveness>,
     #[cfg(any(test, feature = "recovery-test-utils"))]
     test_recovery_barrier:
         Arc<parking_lot::Mutex<Option<Arc<crate::recovery::TestRecoveryBarrier>>>>,
@@ -122,18 +123,21 @@ impl RecoverySupervisor {
     ) -> Self {
         let (generation_tx, _) = tokio::sync::watch::channel(0);
         let reconnected_epoch = Arc::new(AtomicU64::new(0));
+        let core = SupervisorCore {
+            state: ManagedState::Uninitialized,
+            config: ConfigSnapshot { config: initial_config, revision: 0 },
+            next_generation_id: 0,
+            next_txn_id: 1,
+            reconnected_epoch: Arc::clone(&reconnected_epoch),
+        };
+        let (liveness_tx, _) = tokio::sync::watch::channel(core.liveness());
         Self {
             policy,
-            core: Arc::new(tokio::sync::RwLock::new(SupervisorCore {
-                state: ManagedState::Uninitialized,
-                config: ConfigSnapshot { config: initial_config, revision: 0 },
-                next_generation_id: 0,
-                next_txn_id: 1,
-                reconnected_epoch: Arc::clone(&reconnected_epoch),
-            })),
+            core: Arc::new(tokio::sync::RwLock::new(core)),
             reconnected_epoch,
             replacement_lock: Arc::new(tokio::sync::Mutex::new(())),
             generation_tx,
+            liveness_tx,
             #[cfg(any(test, feature = "recovery-test-utils"))]
             test_recovery_barrier: Arc::new(parking_lot::Mutex::new(None)),
         }
@@ -153,18 +157,21 @@ impl RecoverySupervisor {
         let (generation_tx, _) = tokio::sync::watch::channel(0);
         let reconnected_epoch = Arc::new(AtomicU64::new(0));
         let gen_0 = Arc::new(SessionGeneration::new(0, initial_session));
+        let core = SupervisorCore {
+            state: ManagedState::Serving { active: gen_0, planned: None },
+            config: ConfigSnapshot { config: initial_cfg, revision: 0 },
+            next_generation_id: 1,
+            next_txn_id: 1,
+            reconnected_epoch: Arc::clone(&reconnected_epoch),
+        };
+        let (liveness_tx, _) = tokio::sync::watch::channel(core.liveness());
         Self {
             policy,
-            core: Arc::new(tokio::sync::RwLock::new(SupervisorCore {
-                state: ManagedState::Serving { active: gen_0, planned: None },
-                config: ConfigSnapshot { config: initial_cfg, revision: 0 },
-                next_generation_id: 1,
-                next_txn_id: 1,
-                reconnected_epoch: Arc::clone(&reconnected_epoch),
-            })),
+            core: Arc::new(tokio::sync::RwLock::new(core)),
             reconnected_epoch,
             replacement_lock: Arc::new(tokio::sync::Mutex::new(())),
             generation_tx,
+            liveness_tx,
             #[cfg(any(test, feature = "recovery-test-utils"))]
             test_recovery_barrier: Arc::new(parking_lot::Mutex::new(None)),
         }
@@ -251,7 +258,12 @@ impl RecoverySupervisor {
         &self,
         session: Arc<dyn RealtimeSession>,
     ) -> Result<SessionGeneration> {
-        let (gen_item, effects) = self.core.write().await.set_initial_session(session)?;
+        let (gen_item, effects) = {
+            let mut core = self.core.write().await;
+            let out = core.set_initial_session(session)?;
+            Self::sync_liveness(&core, &self.liveness_tx);
+            out
+        };
         self.execute_effects(effects).await;
         Ok(gen_item)
     }
@@ -259,6 +271,27 @@ impl RecoverySupervisor {
     /// Retrieve a watcher for generation change signals.
     pub(crate) fn subscribe_generation(&self) -> tokio::sync::watch::Receiver<u64> {
         self.generation_tx.subscribe()
+    }
+
+    pub(crate) fn subscribe_liveness(
+        &self,
+    ) -> tokio::sync::watch::Receiver<crate::recovery::TransportLiveness> {
+        self.liveness_tx.subscribe()
+    }
+
+    fn sync_liveness(
+        core: &SupervisorCore,
+        liveness_tx: &tokio::sync::watch::Sender<crate::recovery::TransportLiveness>,
+    ) {
+        let next = core.liveness();
+        liveness_tx.send_if_modified(|current| {
+            if *current != next {
+                *current = next;
+                true
+            } else {
+                false
+            }
+        });
     }
 
     /// Continuity classification of the currently active session generation, if any.
@@ -918,7 +951,12 @@ impl RecoverySupervisor {
 
     /// Close the session gracefully and mark supervisor as closed.
     pub(crate) async fn close(&self) -> Result<()> {
-        let effects = self.core.write().await.close_all();
+        let effects = {
+            let mut core = self.core.write().await;
+            let effects = core.close_all();
+            Self::sync_liveness(&core, &self.liveness_tx);
+            effects
+        };
         self.execute_effects(effects).await;
         Ok(())
     }
@@ -942,11 +980,23 @@ impl RecoverySupervisor {
     {
         struct PendingGracefulEndGuard {
             generation: Option<Arc<SessionGeneration>>,
+            core: Arc<tokio::sync::RwLock<SupervisorCore>>,
+            liveness_tx: tokio::sync::watch::Sender<crate::recovery::TransportLiveness>,
         }
         impl Drop for PendingGracefulEndGuard {
             fn drop(&mut self) {
                 if let Some(generation) = self.generation.take() {
                     generation.clear_graceful_end_pending();
+                    if let Ok(core_guard) = self.core.try_read() {
+                        RecoverySupervisor::sync_liveness(&core_guard, &self.liveness_tx);
+                    } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        let core = Arc::clone(&self.core);
+                        let liveness_tx = self.liveness_tx.clone();
+                        handle.spawn(async move {
+                            let core_guard = core.read().await;
+                            RecoverySupervisor::sync_liveness(&core_guard, &liveness_tx);
+                        });
+                    }
                 }
             }
         }
@@ -974,18 +1024,28 @@ impl RecoverySupervisor {
                             DeliveryCertainty::NotAttempted,
                         ));
                     }
-                    Arc::clone(active)
+                    let active = Arc::clone(active);
+                    Self::sync_liveness(&core, &self.liveness_tx);
+                    active
                 }
             }
         };
 
-        let mut rollback_guard =
-            PendingGracefulEndGuard { generation: Some(Arc::clone(&active_arc)) };
+        let mut rollback_guard = PendingGracefulEndGuard {
+            generation: Some(Arc::clone(&active_arc)),
+            core: Arc::clone(&self.core),
+            liveness_tx: self.liveness_tx.clone(),
+        };
         match op(Arc::clone(&active_arc.session)).await {
             Ok(true) => {
                 active_arc.commit_graceful_end();
                 rollback_guard.generation = None;
-                let effects = self.core.write().await.cancel_planned_for_generation(active_arc.id);
+                let effects = {
+                    let mut core = self.core.write().await;
+                    let effects = core.cancel_planned_for_generation(active_arc.id);
+                    Self::sync_liveness(&core, &self.liveness_tx);
+                    effects
+                };
                 self.execute_effects(effects).await;
                 Ok(true)
             }
@@ -1004,7 +1064,12 @@ impl RecoverySupervisor {
     /// has been drained to EOF. Returns `true` when this call transitioned
     /// `gen_id` into `Terminal`.
     pub(crate) async fn finalize_graceful_end(&self, gen_id: u64) -> bool {
-        let (finalized, effects) = self.core.write().await.finalize_graceful_end(gen_id);
+        let (finalized, effects) = {
+            let mut core = self.core.write().await;
+            let out = core.finalize_graceful_end(gen_id);
+            Self::sync_liveness(&core, &self.liveness_tx);
+            out
+        };
         self.execute_effects(effects).await;
         finalized
     }

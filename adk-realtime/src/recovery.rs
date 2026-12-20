@@ -82,6 +82,29 @@ pub enum RecoveryDisposition {
     Fatal,
 }
 
+/// Push projection of managed realtime transport liveness.
+///
+/// Distinguishes broken/retrying transports (`Recovering`) from intentional
+/// graceful shutdown drains (`GracefulClosing`) so downstream media sinks
+/// never treat a `complete_silently()` usage drain as dead-air recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TransportLiveness {
+    /// Supervisor created; initial session not yet installed.
+    #[default]
+    Uninitialized,
+    /// Active generation open and serving traffic (includes background make-before-break prep).
+    Healthy { generation: u64 },
+    /// Active transport failed or detached for break-before-make rotation; supervisor retrying.
+    Recovering { generation: u64 },
+    /// Caller-initiated `complete_silently()` or `suspend_detached()` in flight
+    /// (`GracefulEndPending`) or draining final buffered usage (`GracefulEnded`).
+    GracefulClosing { generation: u64 },
+    /// Clean explicit close or finalized graceful end (absorbing terminal).
+    Closed,
+    /// Recovery attempts or fatal error exhausted the session (absorbing terminal).
+    Exhausted,
+}
+
 /// What the managed runner knows about whether a failed write crossed the raw
 /// provider invocation boundary.
 ///

@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 use crate::error::{RealtimeError, Result};
 use crate::recovery::{
     RealtimeRecovery, RecoveredSession, RecoveryCause, RecoveryContinuity, RecoveryDisposition,
-    RecoveryPolicy,
+    RecoveryPolicy, TransportLiveness,
 };
 use crate::session::RealtimeSession;
 
@@ -27,6 +27,7 @@ pub(crate) enum TransportStatus {
     Uninitialized,
     Healthy,
     Recovering,
+    GracefulClosing,
     Closed,
     Exhausted,
 }
@@ -618,21 +619,40 @@ impl SupervisorCore {
         self.reconnected_epoch.fetch_add(1, Ordering::AcqRel) + 1
     }
 
-    pub fn status(&self) -> TransportStatus {
+    pub fn liveness(&self) -> TransportLiveness {
         match &self.state {
-            ManagedState::Uninitialized => TransportStatus::Uninitialized,
-            ManagedState::Serving { active, .. } => {
-                if active.is_writable() {
-                    TransportStatus::Healthy
-                } else {
-                    TransportStatus::Recovering
+            ManagedState::Uninitialized => TransportLiveness::Uninitialized,
+            ManagedState::Serving { active, .. } => match active.phase() {
+                GenerationPhase::Open => {
+                    if active.session.is_gracefully_ended() {
+                        TransportLiveness::GracefulClosing { generation: active.id }
+                    } else {
+                        TransportLiveness::Healthy { generation: active.id }
+                    }
                 }
-            }
-            ManagedState::Recovering { .. } => TransportStatus::Recovering,
-            ManagedState::Terminal { reason, .. } => match reason {
-                TerminalReason::ExplicitClose => TransportStatus::Closed,
-                TerminalReason::Exhausted { .. } => TransportStatus::Exhausted,
+                GenerationPhase::GracefulEndPending | GenerationPhase::GracefulEnded => {
+                    TransportLiveness::GracefulClosing { generation: active.id }
+                }
+                GenerationPhase::Failed => TransportLiveness::Recovering { generation: active.id },
             },
+            ManagedState::Recovering { failed, .. } => {
+                TransportLiveness::Recovering { generation: failed.id }
+            }
+            ManagedState::Terminal { reason, .. } => match reason {
+                TerminalReason::ExplicitClose => TransportLiveness::Closed,
+                TerminalReason::Exhausted { .. } => TransportLiveness::Exhausted,
+            },
+        }
+    }
+
+    pub fn status(&self) -> TransportStatus {
+        match self.liveness() {
+            TransportLiveness::Uninitialized => TransportStatus::Uninitialized,
+            TransportLiveness::Healthy { .. } => TransportStatus::Healthy,
+            TransportLiveness::Recovering { .. } => TransportStatus::Recovering,
+            TransportLiveness::GracefulClosing { .. } => TransportStatus::GracefulClosing,
+            TransportLiveness::Closed => TransportStatus::Closed,
+            TransportLiveness::Exhausted => TransportStatus::Exhausted,
         }
     }
 
