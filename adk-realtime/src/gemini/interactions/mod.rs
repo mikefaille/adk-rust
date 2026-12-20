@@ -91,6 +91,7 @@ use crate::recovery::{
 };
 use crate::session::{
     BoxedSession, ContextMutationOutcome, DisconnectReason, RealtimeLifecycle, RealtimeSession,
+    ToolDelivery,
 };
 
 use super::{GEMINI_VOICES, normalize_model_id};
@@ -1154,6 +1155,10 @@ impl RealtimeSession for GeminiInteractionsSession {
     }
 
     async fn send_tool_response(&self, response: ToolResponse) -> Result<()> {
+        self.send_tool_response_checked(response).await.map(|_| ())
+    }
+
+    async fn send_tool_response_checked(&self, response: ToolResponse) -> Result<ToolDelivery> {
         struct ToolResponseSendGuard<'a> {
             core: &'a ParkingMutex<ProtocolCore>,
             call_id: &'a str,
@@ -1180,7 +1185,7 @@ impl RealtimeSession for GeminiInteractionsSession {
                     call_id = %response.call_id,
                     "dropping duplicate, settled, or interrupted Live Interactions tool response"
                 );
-                return Ok(());
+                return Ok(ToolDelivery::Suppressed);
             }
         };
 
@@ -1198,7 +1203,11 @@ impl RealtimeSession for GeminiInteractionsSession {
         .await?;
         guard.armed = false;
         self.protocol.core.lock().commit_tool_response_sent(&response.call_id);
-        Ok(())
+        Ok(ToolDelivery::Sent)
+    }
+
+    async fn send_tool_output_checked(&self, response: ToolResponse) -> Result<ToolDelivery> {
+        self.send_tool_response_checked(response).await
     }
 
     async fn begin_activity(&self) -> Result<()> {

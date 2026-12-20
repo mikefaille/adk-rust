@@ -28,13 +28,15 @@ pub(crate) use core::parse_duration_string;
 #[cfg(test)]
 pub(crate) use core::{
     AttemptBudget, AttemptContext, AttemptKind, AttemptTransition, CALL_LEDGER_CAPACITY,
-    CallAdmission, CallLedger, ConfigSnapshot, GenerationEvent, GenerationPhase, ManagedState,
-    ReplacementPhase, ReplacementTxn, SupervisorCore, SupervisorEffect,
+    CallAdmission, CallLedger, ConfigSnapshot, EpochLedger, GenerationEvent, GenerationPhase,
+    LedgerOutcome, ManagedState, RecordedAnswer, ReplacementPhase, ReplacementTxn,
+    SharedCallLedger, SupervisorCore, SupervisorEffect, ToolWriteKind,
 };
 #[cfg(not(test))]
 pub(crate) use core::{
-    AttemptContext, AttemptKind, AttemptTransition, CallAdmission, CallLedger, ConfigSnapshot,
-    ManagedState, ReplacementTxn, SupervisorCore, SupervisorEffect,
+    AttemptContext, AttemptKind, AttemptTransition, ConfigSnapshot, LedgerOutcome, ManagedState,
+    RecordedAnswer, ReplacementTxn, SharedCallLedger, SupervisorCore, SupervisorEffect,
+    ToolWriteKind,
 };
 pub(crate) use core::{FailureReport, RecoveryOutcome, SessionGeneration, TransportStatus};
 
@@ -130,7 +132,6 @@ impl RecoverySupervisor {
                 next_generation_id: 0,
                 next_txn_id: 1,
                 reconnected_epoch: Arc::clone(&reconnected_epoch),
-                call_ledger: CallLedger::default(),
             })),
             reconnected_epoch,
             replacement_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -153,16 +154,22 @@ impl RecoverySupervisor {
         };
         let (generation_tx, _) = tokio::sync::watch::channel(0);
         let reconnected_epoch = Arc::new(AtomicU64::new(0));
-        let gen_0 = Arc::new(SessionGeneration::new(0, initial_session));
+        let (call_ledger, shared_ledger) = EpochLedger::new_pair();
+        let gen_0 = Arc::new(SessionGeneration::with_continuity_and_ledger(
+            0,
+            initial_session,
+            None,
+            0,
+            shared_ledger,
+        ));
         Self {
             policy,
             core: Arc::new(tokio::sync::RwLock::new(SupervisorCore {
-                state: ManagedState::Serving { active: gen_0, planned: None },
+                state: ManagedState::Serving { active: gen_0, planned: None, call_ledger },
                 config: ConfigSnapshot { config: initial_cfg, revision: 0 },
                 next_generation_id: 1,
                 next_txn_id: 1,
                 reconnected_epoch: Arc::clone(&reconnected_epoch),
-                call_ledger: CallLedger::default(),
             })),
             reconnected_epoch,
             replacement_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -1011,22 +1018,7 @@ impl RecoverySupervisor {
         finalized
     }
 
-    pub(crate) async fn admit_tool_call(&self, call_id: &str) -> CallAdmission {
-        self.core.write().await.call_ledger.admit(call_id)
-    }
-
-    pub(crate) async fn record_tool_answer(&self, call_id: &str, output: serde_json::Value) {
-        self.core.write().await.call_ledger.answer(call_id, output);
-    }
-
-    pub(crate) async fn cancel_tool_calls(&self, call_ids: &[crate::events::ToolCallId]) {
-        let mut core = self.core.write().await;
-        for id in call_ids {
-            core.call_ledger.cancel_one(id.as_str());
-        }
-    }
-
-    pub(crate) async fn reset_call_ledger(&self) {
-        self.core.write().await.call_ledger.clear();
+    pub(crate) async fn current_call_ledger(&self) -> Option<SharedCallLedger> {
+        self.core.read().await.state.call_ledger()
     }
 }

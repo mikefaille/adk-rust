@@ -15,11 +15,12 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{RealtimeError, Result};
+use crate::events::{ServerEvent, ToolResponse};
 use crate::recovery::{
     RealtimeRecovery, RecoveredSession, RecoveryCause, RecoveryContinuity, RecoveryDisposition,
     RecoveryPolicy,
 };
-use crate::session::RealtimeSession;
+use crate::session::{RealtimeSession, ToolDelivery};
 
 /// Transport status projection of the supervisor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -91,8 +92,8 @@ pub(crate) fn step_generation_phase(
     }
 }
 
-/// A session generation paired with its monotonic ID, continuity, and shared
-/// [`GenerationPhase`] watch channel.
+/// A session generation paired with its monotonic ID, continuity, shared
+/// [`CallLedger`], and [`GenerationPhase`] watch channel.
 #[derive(Clone)]
 pub(crate) struct SessionGeneration {
     pub(crate) id: u64,
@@ -100,22 +101,49 @@ pub(crate) struct SessionGeneration {
     pub(crate) continuity: Option<RecoveryContinuity>,
     /// Snapshot of `SupervisorCore::reconnected_epoch` when this generation was published.
     pub(crate) reconnected_epoch: u64,
+    /// Shared replay-suppression ledger (same `Arc` across `Resumed`, fresh on `Reconnected`).
+    pub(crate) call_ledger: SharedCallLedger,
     phase_tx: Arc<tokio::sync::watch::Sender<GenerationPhase>>,
 }
 
 impl SessionGeneration {
+    #[cfg(test)]
     pub fn new(id: u64, session: Arc<dyn RealtimeSession>) -> Self {
         Self::with_continuity(id, session, None, 0)
     }
 
+    #[cfg(test)]
     pub fn with_continuity(
         id: u64,
         session: Arc<dyn RealtimeSession>,
         continuity: Option<RecoveryContinuity>,
         reconnected_epoch: u64,
     ) -> Self {
+        Self::with_continuity_and_ledger(
+            id,
+            session,
+            continuity,
+            reconnected_epoch,
+            Arc::new(parking_lot::Mutex::new(CallLedger::default())),
+        )
+    }
+
+    pub(crate) fn with_continuity_and_ledger(
+        id: u64,
+        session: Arc<dyn RealtimeSession>,
+        continuity: Option<RecoveryContinuity>,
+        reconnected_epoch: u64,
+        call_ledger: SharedCallLedger,
+    ) -> Self {
         let (phase_tx, _) = tokio::sync::watch::channel(GenerationPhase::Open);
-        Self { id, session, continuity, reconnected_epoch, phase_tx: Arc::new(phase_tx) }
+        Self {
+            id,
+            session,
+            continuity,
+            reconnected_epoch,
+            call_ledger,
+            phase_tx: Arc::new(phase_tx),
+        }
     }
 
     pub(crate) fn phase(&self) -> GenerationPhase {
@@ -511,9 +539,20 @@ impl<'a> AttemptContext<'a> {
 /// Closed algebraic state machine for supervisor transport lifecycle.
 pub(crate) enum ManagedState {
     Uninitialized,
-    Serving { active: Arc<SessionGeneration>, planned: Option<Arc<ReplacementTxn>> },
-    Recovering { failed: Arc<SessionGeneration>, txn: Arc<ReplacementTxn> },
-    Terminal { reason: TerminalReason, _last_generation: Option<Arc<SessionGeneration>> },
+    Serving {
+        active: Arc<SessionGeneration>,
+        planned: Option<Arc<ReplacementTxn>>,
+        call_ledger: EpochLedger,
+    },
+    Recovering {
+        failed: Arc<SessionGeneration>,
+        txn: Arc<ReplacementTxn>,
+        call_ledger: EpochLedger,
+    },
+    Terminal {
+        reason: TerminalReason,
+        _last_generation: Option<Arc<SessionGeneration>>,
+    },
 }
 
 #[allow(dead_code)]
@@ -538,6 +577,37 @@ impl ManagedState {
         match self {
             Self::Serving { active, .. } => Some(active),
             _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn call_ledger(&self) -> Option<SharedCallLedger> {
+        match self {
+            Self::Serving { call_ledger, .. } | Self::Recovering { call_ledger, .. } => {
+                call_ledger.shared()
+            }
+            Self::Uninitialized | Self::Terminal { .. } => None,
+        }
+    }
+
+    /// Exhaustive continuity projection: carries the live [`EpochLedger`] across
+    /// `Resumed` and constructs a fresh pair on initial or cold `Reconnected`
+    /// publication (overwriting `self` drops and automatically seals the old ledger).
+    pub(crate) fn next_epoch_ledger(
+        &mut self,
+        continuity: Option<RecoveryContinuity>,
+    ) -> (EpochLedger, SharedCallLedger) {
+        match continuity {
+            Some(RecoveryContinuity::Resumed) => match self {
+                Self::Serving { call_ledger, .. } | Self::Recovering { call_ledger, .. } => {
+                    match call_ledger.shared() {
+                        Some(shared) => (call_ledger.carry(), shared),
+                        None => EpochLedger::new_pair(),
+                    }
+                }
+                Self::Uninitialized | Self::Terminal { .. } => EpochLedger::new_pair(),
+            },
+            None | Some(RecoveryContinuity::Reconnected) => EpochLedger::new_pair(),
         }
     }
 }
@@ -608,6 +678,81 @@ pub(super) enum AttemptStep {
 /// Maximum number of tool call IDs retained in [`CallLedger`] for replay suppression.
 pub(crate) const CALL_LEDGER_CAPACITY: usize = 128;
 
+/// Wire write flavor recorded alongside a settled tool answer so `Reanswer`
+/// replays through the exact same session method.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolWriteKind {
+    Response,
+    OutputOnly,
+}
+
+impl ToolWriteKind {
+    pub(crate) async fn send(
+        self,
+        session: &dyn RealtimeSession,
+        response: ToolResponse,
+    ) -> Result<ToolDelivery> {
+        match self {
+            Self::Response => session.send_tool_response_checked(response).await,
+            Self::OutputOnly => session.send_tool_output_checked(response).await,
+        }
+    }
+}
+
+/// First wire-committed tool answer retained for replay re-answering.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RecordedAnswer {
+    pub(crate) kind: ToolWriteKind,
+    pub(crate) output: serde_json::Value,
+}
+
+/// Pure outcome produced by [`CallLedger::classify_event`].
+#[must_use]
+#[derive(Debug)]
+pub(crate) enum LedgerOutcome {
+    Forward(ServerEvent),
+    SuppressDuplicate { call_id: String },
+    Reanswer { call_id: String, answer: RecordedAnswer },
+}
+
+/// Shared synchronous handle to a generation's [`CallLedger`].
+pub(crate) type SharedCallLedger = Arc<parking_lot::Mutex<CallLedger>>;
+
+/// Authoritative RAII owner stored inside [`ManagedState::{Serving, Recovering}`].
+///
+/// Dropping an `EpochLedger` without moving it via [`Self::carry`] transitions
+/// the shared ledger to [`CallLedger::Sealed`], freeing resident entries and
+/// rejecting late writes from stale tasks by ownership alone.
+pub(crate) struct EpochLedger(Option<SharedCallLedger>);
+
+impl EpochLedger {
+    pub(crate) fn new_pair() -> (Self, SharedCallLedger) {
+        let shared = Arc::new(parking_lot::Mutex::new(CallLedger::default()));
+        (Self(Some(Arc::clone(&shared))), shared)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_shared(shared: SharedCallLedger) -> Self {
+        Self(Some(shared))
+    }
+
+    pub(crate) fn shared(&self) -> Option<SharedCallLedger> {
+        self.0.as_ref().map(Arc::clone)
+    }
+
+    pub(crate) fn carry(&mut self) -> Self {
+        Self(self.0.take())
+    }
+}
+
+impl Drop for EpochLedger {
+    fn drop(&mut self) {
+        if let Some(shared) = self.0.take() {
+            *shared.lock() = CallLedger::Sealed;
+        }
+    }
+}
+
 /// Decision returned by [`CallLedger::admit`] when a provider delivers `FunctionCallDone`.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum CallAdmission {
@@ -616,24 +761,24 @@ pub(crate) enum CallAdmission {
     /// Replay of a call still in flight: suppress it so it runs at most once.
     Duplicate,
     /// Replay of an already-answered call: resend its recorded output without re-running.
-    Reanswer(serde_json::Value),
+    Reanswer(RecordedAnswer),
 }
 
 #[derive(Debug, Clone, PartialEq)]
-enum CallLedgerState {
+pub(crate) enum CallLedgerState {
     InFlight,
-    Answered(serde_json::Value),
+    Answered(RecordedAnswer),
 }
 
 /// Bounded replay-suppression ledger tracking in-flight and settled tool calls.
 ///
-/// Evicts the oldest `Answered` entry first when full, falling back to the
-/// oldest `InFlight` entry only when every slot is still running.
+/// Owned by [`EpochLedger`] inside [`ManagedState::{Serving, Recovering}`] and
+/// shared via [`SharedCallLedger`] with [`SessionGeneration`] so event
+/// classification, `InFlightLease`, and `Drop` run synchronously with zero `.await`.
 #[derive(Debug)]
-pub(crate) struct CallLedger {
-    order: VecDeque<String>,
-    calls: HashMap<String, CallLedgerState>,
-    cap: usize,
+pub(crate) enum CallLedger {
+    Open { order: VecDeque<String>, calls: HashMap<String, CallLedgerState>, cap: usize },
+    Sealed,
 }
 
 impl Default for CallLedger {
@@ -642,65 +787,122 @@ impl Default for CallLedger {
     }
 }
 
+fn insert_open(
+    order: &mut VecDeque<String>,
+    calls: &mut HashMap<String, CallLedgerState>,
+    cap: usize,
+    call_id: &str,
+    state: CallLedgerState,
+) {
+    if calls.len() >= cap {
+        let pos = order
+            .iter()
+            .position(|id| matches!(calls.get(id), Some(CallLedgerState::Answered(_))))
+            .unwrap_or(0);
+        if let Some(evicted) = order.remove(pos) {
+            calls.remove(&evicted);
+        }
+    }
+    order.push_back(call_id.to_string());
+    calls.insert(call_id.to_string(), state);
+}
+
 impl CallLedger {
     pub(crate) fn with_capacity(cap: usize) -> Self {
-        Self { order: VecDeque::new(), calls: HashMap::new(), cap: cap.max(1) }
+        Self::Open { order: VecDeque::new(), calls: HashMap::new(), cap: cap.max(1) }
+    }
+
+    /// Pure event classification with zero I/O, logging, or task spawning.
+    pub(crate) fn classify_event(&mut self, event: ServerEvent) -> LedgerOutcome {
+        match &event {
+            ServerEvent::ToolCallCancelled { call_ids } => {
+                for id in call_ids {
+                    self.cancel_one(id.as_str());
+                }
+                LedgerOutcome::Forward(event)
+            }
+            ServerEvent::FunctionCallDone { call_id, .. } => match self.admit(call_id) {
+                CallAdmission::Deliver => LedgerOutcome::Forward(event),
+                CallAdmission::Duplicate => {
+                    LedgerOutcome::SuppressDuplicate { call_id: call_id.clone() }
+                }
+                CallAdmission::Reanswer(answer) => {
+                    LedgerOutcome::Reanswer { call_id: call_id.clone(), answer }
+                }
+            },
+            _ => LedgerOutcome::Forward(event),
+        }
     }
 
     pub(crate) fn admit(&mut self, call_id: &str) -> CallAdmission {
+        let Self::Open { order, calls, cap } = self else {
+            return CallAdmission::Deliver;
+        };
         if call_id.is_empty() {
             return CallAdmission::Deliver;
         }
-        match self.calls.get(call_id) {
+        match calls.get(call_id) {
             Some(CallLedgerState::InFlight) => CallAdmission::Duplicate,
-            Some(CallLedgerState::Answered(output)) => CallAdmission::Reanswer(output.clone()),
+            Some(CallLedgerState::Answered(answer)) => CallAdmission::Reanswer(answer.clone()),
             None => {
-                self.insert(call_id, CallLedgerState::InFlight);
+                insert_open(order, calls, *cap, call_id, CallLedgerState::InFlight);
                 CallAdmission::Deliver
             }
         }
     }
 
-    pub(crate) fn answer(&mut self, call_id: &str, output: serde_json::Value) {
+    pub(crate) fn answer(&mut self, call_id: &str, answer: RecordedAnswer) {
+        let Self::Open { order, calls, cap } = self else {
+            return;
+        };
         if call_id.is_empty() {
             return;
         }
-        if let Some(state) = self.calls.get_mut(call_id) {
-            *state = CallLedgerState::Answered(output);
-        } else {
-            self.insert(call_id, CallLedgerState::Answered(output));
+        match calls.get_mut(call_id) {
+            // First-write-wins: preserve the wire-committed output so a late
+            // stale/no-op Ok(()) cannot overwrite an already-settled answer.
+            Some(CallLedgerState::Answered(_)) => {}
+            Some(state @ CallLedgerState::InFlight) => {
+                *state = CallLedgerState::Answered(answer);
+            }
+            None => {
+                insert_open(order, calls, *cap, call_id, CallLedgerState::Answered(answer));
+            }
+        }
+    }
+
+    /// Removes `call_id` strictly when open and still
+    /// [`CallLedgerState::InFlight`]. Never erases an `Answered` entry.
+    pub(crate) fn rollback_in_flight(&mut self, call_id: &str) {
+        let Self::Open { order, calls, .. } = self else {
+            return;
+        };
+        if matches!(calls.get(call_id), Some(CallLedgerState::InFlight)) {
+            calls.remove(call_id);
+            order.retain(|id| id != call_id);
         }
     }
 
     pub(crate) fn cancel_one(&mut self, call_id: &str) {
-        if self.calls.remove(call_id).is_some() {
-            self.order.retain(|id| id != call_id);
+        let Self::Open { order, calls, .. } = self else {
+            return;
+        };
+        if calls.remove(call_id).is_some() {
+            order.retain(|id| id != call_id);
         }
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.calls.clear();
-        self.order.clear();
     }
 
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.calls.len()
+        match self {
+            Self::Open { calls, .. } => calls.len(),
+            Self::Sealed => 0,
+        }
     }
 
-    fn insert(&mut self, call_id: &str, state: CallLedgerState) {
-        if self.calls.len() >= self.cap {
-            let pos = self
-                .order
-                .iter()
-                .position(|id| matches!(self.calls.get(id), Some(CallLedgerState::Answered(_))))
-                .unwrap_or(0);
-            if let Some(evicted) = self.order.remove(pos) {
-                self.calls.remove(&evicted);
-            }
-        }
-        self.order.push_back(call_id.to_string());
-        self.calls.insert(call_id.to_string(), state);
+    #[cfg(test)]
+    pub(crate) fn is_sealed(&self) -> bool {
+        matches!(self, Self::Sealed)
     }
 }
 
@@ -711,7 +913,6 @@ pub(crate) struct SupervisorCore {
     pub(crate) next_generation_id: u64,
     pub(crate) next_txn_id: u64,
     pub(crate) reconnected_epoch: Arc<AtomicU64>,
-    pub(crate) call_ledger: CallLedger,
 }
 
 impl SupervisorCore {
@@ -771,11 +972,18 @@ impl SupervisorCore {
                 "cannot set initial session unless supervisor status is strictly Uninitialized",
             ));
         }
-        self.call_ledger.clear();
         let gen_id = self.next_generation_id;
         self.next_generation_id += 1;
-        let gen_item = Arc::new(SessionGeneration::new(gen_id, session));
-        self.state = ManagedState::Serving { active: Arc::clone(&gen_item), planned: None };
+        let (call_ledger, shared_ledger) = EpochLedger::new_pair();
+        let gen_item = Arc::new(SessionGeneration::with_continuity_and_ledger(
+            gen_id,
+            session,
+            None,
+            0,
+            shared_ledger,
+        ));
+        self.state =
+            ManagedState::Serving { active: Arc::clone(&gen_item), planned: None, call_ledger };
         Ok(((*gen_item).clone(), vec![SupervisorEffect::BroadcastGeneration(gen_id)]))
     }
 
@@ -787,13 +995,13 @@ impl SupervisorCore {
     ) -> (Arc<SessionGeneration>, Vec<SupervisorEffect>) {
         let mut effects = Vec::with_capacity(3);
         let old_session = match &mut self.state {
-            ManagedState::Serving { active, planned } => {
+            ManagedState::Serving { active, planned, .. } => {
                 if let Some(p) = planned.take() {
                     effects.push(SupervisorEffect::CancelPlanned(p.cancel_token.clone()));
                 }
                 Some(active.session.clone())
             }
-            ManagedState::Recovering { failed, txn } => {
+            ManagedState::Recovering { failed, txn, .. } => {
                 effects.push(SupervisorEffect::CancelPlanned(txn.cancel_token.clone()));
                 Some(failed.session.clone())
             }
@@ -807,9 +1015,16 @@ impl SupervisorCore {
         } else {
             self.reconnected_epoch.load(Ordering::Acquire)
         };
-        let new_gen =
-            Arc::new(SessionGeneration::with_continuity(next_gen, session, continuity, epoch));
-        self.state = ManagedState::Serving { active: Arc::clone(&new_gen), planned: None };
+        let (call_ledger, shared_ledger) = self.state.next_epoch_ledger(continuity);
+        let new_gen = Arc::new(SessionGeneration::with_continuity_and_ledger(
+            next_gen,
+            session,
+            continuity,
+            epoch,
+            shared_ledger,
+        ));
+        self.state =
+            ManagedState::Serving { active: Arc::clone(&new_gen), planned: None, call_ledger };
 
         effects.push(SupervisorEffect::BroadcastGeneration(next_gen));
         if let Some(old) = old_session {
@@ -895,7 +1110,7 @@ impl SupervisorCore {
                     PlannedStep::Immediate(Err(RealtimeError::NotConnected))
                 }
             }
-            ManagedState::Serving { active, planned } => {
+            ManagedState::Serving { active, planned, call_ledger } => {
                 if report_generation < active.id {
                     return PlannedStep::Immediate(Ok(RecoveryOutcome::Stale(
                         active.session.clone(),
@@ -951,12 +1166,14 @@ impl SupervisorCore {
                     .is_some_and(|r| r.requires_detach_before_attach());
                 if break_before_make {
                     active_arc.fail();
+                    let call_ledger = call_ledger.carry();
                     let phase = ReplacementPhase::Recovering { cause, deadline };
                     let txn = Arc::new(ReplacementTxn::new(txn_id, active_arc.id + 1, phase));
                     let outcome_rx = txn.outcome_rx.clone();
                     self.state = ManagedState::Recovering {
                         failed: Arc::clone(&active_arc),
                         txn: Arc::clone(&txn),
+                        call_ledger,
                     };
                     PlannedStep::AwaitTxn {
                         txn: Arc::clone(&txn),
@@ -997,7 +1214,7 @@ impl SupervisorCore {
             ManagedState::Uninitialized => {
                 ReactiveStep::Immediate(Err(RealtimeError::NotConnected))
             }
-            ManagedState::Recovering { failed, txn } => {
+            ManagedState::Recovering { failed, txn, .. } => {
                 if report.generation < failed.id {
                     ReactiveStep::Immediate(Ok(RecoveryOutcome::Stale(failed.session.clone())))
                 } else if report.generation > failed.id {
@@ -1013,7 +1230,7 @@ impl SupervisorCore {
                     }
                 }
             }
-            ManagedState::Serving { active, planned } => {
+            ManagedState::Serving { active, planned, call_ledger } => {
                 if report.generation < active.id {
                     return ReactiveStep::Immediate(Ok(RecoveryOutcome::Stale(
                         active.session.clone(),
@@ -1028,6 +1245,7 @@ impl SupervisorCore {
 
                 active.fail();
                 let active_arc = Arc::clone(active);
+                let call_ledger = call_ledger.carry();
                 let deadline = now + policy_window;
                 if let Some(planned_txn) = planned.take() {
                     planned_txn.update_phase(ReplacementPhase::Recovering {
@@ -1036,7 +1254,11 @@ impl SupervisorCore {
                     });
                     let txn = Arc::clone(&planned_txn);
                     let outcome_rx = txn.outcome_rx.clone();
-                    self.state = ManagedState::Recovering { failed: active_arc, txn: planned_txn };
+                    self.state = ManagedState::Recovering {
+                        failed: active_arc,
+                        txn: planned_txn,
+                        call_ledger,
+                    };
                     ReactiveStep::AwaitTxn { txn, outcome_rx, effects: Vec::new() }
                 } else {
                     let txn_id = self.next_txn_id;
@@ -1047,6 +1269,7 @@ impl SupervisorCore {
                     self.state = ManagedState::Recovering {
                         failed: Arc::clone(&active_arc),
                         txn: Arc::clone(&txn),
+                        call_ledger,
                     };
                     ReactiveStep::AwaitTxn {
                         txn: Arc::clone(&txn),
@@ -1082,7 +1305,7 @@ impl SupervisorCore {
                 guard_directive: CandidateGuardDirective::None,
                 effects: vec![publish_outcome(Err(RealtimeError::NotConnected))],
             },
-            ManagedState::Serving { active, planned } => {
+            ManagedState::Serving { active, planned, .. } => {
                 if active.id != ctx.originating_gen_id {
                     return AttemptStep::Decided {
                         transition: AttemptTransition::Terminal,
@@ -1167,7 +1390,7 @@ impl SupervisorCore {
                     }
                 }
             }
-            ManagedState::Recovering { failed, txn: cur_txn } => {
+            ManagedState::Recovering { failed, txn: cur_txn, .. } => {
                 if cur_txn.id != txn.id {
                     return AttemptStep::Decided {
                         transition: AttemptTransition::Terminal,
@@ -1219,14 +1442,18 @@ impl SupervisorCore {
                         } else {
                             self.reconnected_epoch.load(Ordering::Acquire)
                         };
+                        let (call_ledger, shared_ledger) =
+                            self.state.next_epoch_ledger(Some(continuity));
                         let session = recovered.session.clone();
-                        let new_gen = Arc::new(SessionGeneration::with_continuity(
+                        let new_gen = Arc::new(SessionGeneration::with_continuity_and_ledger(
                             next_gen,
                             session.clone(),
                             Some(continuity),
                             epoch,
+                            shared_ledger,
                         ));
-                        self.state = ManagedState::Serving { active: new_gen, planned: None };
+                        self.state =
+                            ManagedState::Serving { active: new_gen, planned: None, call_ledger };
                         AttemptStep::Decided {
                             transition: AttemptTransition::Published,
                             guard_directive: CandidateGuardDirective::Disarm,
@@ -1294,7 +1521,7 @@ impl SupervisorCore {
         originating_gen_id: u64,
         txn: &Arc<ReplacementTxn>,
     ) -> Vec<SupervisorEffect> {
-        if let ManagedState::Recovering { ref failed, txn: ref cur_txn } = self.state
+        if let ManagedState::Recovering { ref failed, txn: ref cur_txn, .. } = self.state
             && cur_txn.id == txn.id
         {
             tracing::warn!(
@@ -1335,14 +1562,14 @@ impl SupervisorCore {
             },
         );
         let old_session = match prev {
-            ManagedState::Serving { active, planned } => {
+            ManagedState::Serving { active, planned, .. } => {
                 active.fail();
                 if let Some(p) = planned {
                     effects.push(SupervisorEffect::CancelPlanned(p.cancel_token.clone()));
                 }
                 Some(active.session.clone())
             }
-            ManagedState::Recovering { failed, txn } => {
+            ManagedState::Recovering { failed, txn, .. } => {
                 effects.push(SupervisorEffect::CancelPlanned(txn.cancel_token.clone()));
                 Some(failed.session.clone())
             }
@@ -1356,7 +1583,7 @@ impl SupervisorCore {
     }
 
     pub(super) fn cancel_planned_for_generation(&mut self, gen_id: u64) -> Vec<SupervisorEffect> {
-        if let ManagedState::Serving { active, planned } = &mut self.state
+        if let ManagedState::Serving { active, planned, .. } = &mut self.state
             && active.id == gen_id
             && let Some(p) = planned.take()
         {
@@ -1366,7 +1593,7 @@ impl SupervisorCore {
     }
 
     pub(super) fn finalize_graceful_end(&mut self, gen_id: u64) -> (bool, Vec<SupervisorEffect>) {
-        if let ManagedState::Serving { active, planned } = &mut self.state
+        if let ManagedState::Serving { active, planned, .. } = &mut self.state
             && active.id == gen_id
             && (active.is_graceful_end() || active.session.is_gracefully_ended())
         {
