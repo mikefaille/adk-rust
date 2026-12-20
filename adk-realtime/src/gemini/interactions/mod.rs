@@ -58,6 +58,7 @@
 mod protocol;
 mod wire;
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
@@ -114,6 +115,7 @@ pub const GEMINI_INTERACTIONS_WS_URL: &str =
 pub const GEMINI_INTERACTIONS_DEFAULT_MODEL: &str = "models/gemini-live-1";
 
 const WRITER_CHANNEL_CAPACITY: usize = 256;
+const INPUT_AUDIO_FRAME_BYTES: usize = 640; // 20 ms @ 16 kHz mono PCM16LE
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const COMPLETE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITER_ENQUEUE_TIMEOUT: Duration = Duration::from_millis(500);
@@ -1080,9 +1082,19 @@ impl RealtimeSession for GeminiInteractionsSession {
     }
 
     async fn send_audio(&self, audio: &AudioChunk) -> Result<()> {
-        let b64 = match (audio.format.encoding, audio.format.sample_rate, audio.format.channels) {
+        let pcm_16k: Cow<'_, [u8]> = match (
+            audio.format.encoding,
+            audio.format.sample_rate,
+            audio.format.channels,
+        ) {
             (AudioEncoding::Pcm16, 16000, 1) => {
-                base64::engine::general_purpose::STANDARD.encode(&audio.data)
+                if !audio.data.len().is_multiple_of(2) {
+                    return Err(RealtimeError::audio(format!(
+                        "16kHz PCM16 chunk must have even byte length, got {}",
+                        audio.data.len()
+                    )));
+                }
+                Cow::Borrowed(&audio.data)
             }
             (AudioEncoding::Pcm16, 8000, 1) => {
                 if !audio.data.len().is_multiple_of(2) {
@@ -1098,7 +1110,7 @@ impl RealtimeSession for GeminiInteractionsSession {
                     pcm16_16k.extend_from_slice(sample);
                     pcm16_16k.extend_from_slice(sample);
                 }
-                base64::engine::general_purpose::STANDARD.encode(&pcm16_16k)
+                Cow::Owned(pcm16_16k)
             }
             (AudioEncoding::G711Ulaw, 8000, 1) => {
                 let samples_8k = crate::audio::g711::decode_ulaw_frame(&audio.data);
@@ -1108,7 +1120,7 @@ impl RealtimeSession for GeminiInteractionsSession {
                     pcm16_16k.extend_from_slice(&le);
                     pcm16_16k.extend_from_slice(&le);
                 }
-                base64::engine::general_purpose::STANDARD.encode(&pcm16_16k)
+                Cow::Owned(pcm16_16k)
             }
             _ => {
                 return Err(RealtimeError::audio(format!(
@@ -1117,7 +1129,16 @@ impl RealtimeSession for GeminiInteractionsSession {
                 )));
             }
         };
-        self.send_audio_base64(&b64).await
+        if pcm_16k.is_empty() {
+            return Ok(());
+        }
+        // Chunk bursts into <= 640-byte (20 ms @ 16 kHz mono PCM16LE) wire frames
+        // with zero buffering latency on smaller chunks.
+        for chunk in pcm_16k.chunks(INPUT_AUDIO_FRAME_BYTES) {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(chunk);
+            self.send_audio_base64(&b64).await?;
+        }
+        Ok(())
     }
 
     async fn send_audio_base64(&self, audio_base64: &str) -> Result<()> {
@@ -1133,21 +1154,41 @@ impl RealtimeSession for GeminiInteractionsSession {
     }
 
     async fn send_tool_response(&self, response: ToolResponse) -> Result<()> {
-        // Peek under the lock first so a failed enqueue (for example during a
-        // mid-tool WebSocket drop right before `recover()`) leaves `call_id`
-        // intact in `pending_calls` for Generation N+1 carry-over.
-        let plan = self.protocol.core.lock().peek_tool_response(&response.call_id)?;
+        struct ToolResponseSendGuard<'a> {
+            core: &'a ParkingMutex<ProtocolCore>,
+            call_id: &'a str,
+            armed: bool,
+        }
+
+        impl Drop for ToolResponseSendGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.core.lock().rollback_tool_response_send(self.call_id);
+                }
+            }
+        }
+
+        // Transition `Pending -> Sending` under the lock so concurrent
+        // duplicate sends drop cleanly as `DropStale`, while RAII rollback
+        // restores `Pending` on enqueue error or future cancellation so
+        // Generation N+1 carry-over stays intact across mid-tool drops.
+        let plan = self.protocol.core.lock().begin_tool_response(&response.call_id)?;
         let name = match plan {
             ToolResponsePlan::Send { name } => name,
             ToolResponsePlan::DropStale => {
                 tracing::debug!(
                     call_id = %response.call_id,
-                    "dropping stale tool response for interrupted Live Interactions tool call"
+                    "dropping duplicate, settled, or interrupted Live Interactions tool response"
                 );
                 return Ok(());
             }
         };
 
+        let mut guard = ToolResponseSendGuard {
+            core: &self.protocol.core,
+            call_id: &response.call_id,
+            armed: true,
+        };
         self.send_frame(&ClientFrame::FunctionResult {
             call_id: &response.call_id,
             name: &name,
@@ -1155,6 +1196,7 @@ impl RealtimeSession for GeminiInteractionsSession {
             result: &response.output,
         })
         .await?;
+        guard.armed = false;
         self.protocol.core.lock().commit_tool_response_sent(&response.call_id);
         Ok(())
     }

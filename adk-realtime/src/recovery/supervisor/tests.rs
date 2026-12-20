@@ -16,6 +16,8 @@ enum DetachBehavior {
     FailExpired,
 }
 
+type OnSendToolResponse = Arc<dyn Fn(ToolResponse) -> Result<()> + Send + Sync>;
+
 /// Unified configurable test double replacing repeated 15-method mock
 /// `RealtimeSession` boilerplate across supervisor unit and concurrency suites.
 struct StubSession {
@@ -23,6 +25,7 @@ struct StubSession {
     recovery: Option<Arc<dyn RealtimeRecovery>>,
     detach_behavior: DetachBehavior,
     complete_expired: bool,
+    on_send_tool_response: Option<OnSendToolResponse>,
     gracefully_ended: AtomicBool,
     closed: AtomicBool,
     detached: AtomicBool,
@@ -35,10 +38,19 @@ impl StubSession {
             recovery: None,
             detach_behavior: DetachBehavior::Unsupported,
             complete_expired: false,
+            on_send_tool_response: None,
             gracefully_ended: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             detached: AtomicBool::new(false),
         }
+    }
+
+    fn with_on_send_tool_response(
+        mut self,
+        handler: impl Fn(ToolResponse) -> Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        self.on_send_tool_response = Some(Arc::new(handler));
+        self
     }
 
     fn with_recovery(mut self, recovery: Arc<dyn RealtimeRecovery>) -> Self {
@@ -95,8 +107,11 @@ impl RealtimeSession for StubSession {
         Ok(())
     }
 
-    async fn send_tool_response(&self, _response: ToolResponse) -> Result<()> {
-        Ok(())
+    async fn send_tool_response(&self, response: ToolResponse) -> Result<()> {
+        match &self.on_send_tool_response {
+            Some(handler) => handler(response),
+            None => Ok(()),
+        }
     }
 
     async fn commit_audio(&self) -> Result<()> {
@@ -1848,6 +1863,7 @@ async fn apply_attempt_result_waits_for_graceful_end_pending_and_refuses_prematu
         next_generation_id: 2,
         next_txn_id: 11,
         reconnected_epoch: Arc::new(AtomicU64::new(0)),
+        call_ledger: CallLedger::default(),
     }));
     let (generation_tx, generation_rx) = tokio::sync::watch::channel(1u64);
 
@@ -2108,6 +2124,7 @@ proptest! {
             next_generation_id: 0,
             next_txn_id: 1,
             reconnected_epoch: Arc::clone(&epoch),
+            call_ledger: CallLedger::default(),
         };
 
         let mut terminal_locked = false;
@@ -2199,4 +2216,150 @@ proptest! {
             prop_assert_eq!(core.admit_write().is_ok(), expected_admit);
         }
     }
+}
+
+#[test]
+fn call_ledger_suppresses_duplicates_reanswers_settled_and_evicts_answered_first() {
+    let mut ledger = CallLedger::with_capacity(2);
+    assert_eq!(ledger.admit("c1"), CallAdmission::Deliver);
+    assert_eq!(ledger.admit("c1"), CallAdmission::Duplicate);
+    assert_eq!(ledger.admit("c2"), CallAdmission::Deliver);
+
+    // Answer c1; c2 remains in flight.
+    ledger.answer("c1", serde_json::json!({ "ok": 1 }));
+    assert_eq!(ledger.admit("c1"), CallAdmission::Reanswer(serde_json::json!({ "ok": 1 })));
+    assert_eq!(ledger.admit("c2"), CallAdmission::Duplicate);
+
+    // Adding c3 evicts answered c1 before in-flight c2.
+    assert_eq!(ledger.admit("c3"), CallAdmission::Deliver);
+    assert_eq!(ledger.len(), 2);
+    assert_eq!(ledger.admit("c2"), CallAdmission::Duplicate);
+
+    // Cancelling c2 frees it so a subsequent delivery is admitted.
+    ledger.cancel_one("c2");
+    assert_eq!(ledger.admit("c2"), CallAdmission::Deliver);
+
+    // Empty call IDs are always delivered without polluting the ledger.
+    assert_eq!(ledger.admit(""), CallAdmission::Deliver);
+    assert_eq!(ledger.admit(""), CallAdmission::Deliver);
+
+    // Clear resets everything.
+    ledger.clear();
+    assert_eq!(ledger.len(), 0);
+}
+
+#[test]
+fn call_ledger_capacity_default_is_bounded() {
+    let mut ledger = CallLedger::default();
+    for i in 0..(CALL_LEDGER_CAPACITY + 20) {
+        let id = format!("call-{i}");
+        assert_eq!(ledger.admit(&id), CallAdmission::Deliver);
+        ledger.answer(&id, serde_json::json!({ "i": i }));
+    }
+    assert_eq!(ledger.len(), CALL_LEDGER_CAPACITY);
+}
+
+proptest! {
+    #[test]
+    fn prop_call_ledger_never_exceeds_capacity_and_suppresses_in_flight(
+        ops in prop::collection::vec(
+            (0u8..3u8, 0u8..8u8),
+            1..80
+        ),
+    ) {
+        let mut ledger = CallLedger::with_capacity(4);
+        for (op, idx) in ops {
+            let id = format!("k{idx}");
+            match op {
+                0 => { let _ = ledger.admit(&id); }
+                1 => ledger.answer(&id, serde_json::json!({ "idx": idx })),
+                _ => ledger.cancel_one(&id),
+            }
+            prop_assert!(ledger.len() <= 4);
+        }
+    }
+}
+
+#[tokio::test]
+async fn runner_suppresses_replayed_in_flight_call_and_reanswers_after_settlement() {
+    struct ReplayStubModel(Arc<StubSession>);
+
+    #[async_trait]
+    impl crate::model::RealtimeModel for ReplayStubModel {
+        fn provider(&self) -> &str {
+            "stub"
+        }
+        fn model_id(&self) -> &str {
+            "stub-model"
+        }
+        fn supports_realtime(&self) -> bool {
+            true
+        }
+        fn supported_input_formats(&self) -> Vec<crate::audio::AudioFormat> {
+            vec![]
+        }
+        fn supported_output_formats(&self) -> Vec<crate::audio::AudioFormat> {
+            vec![]
+        }
+        fn available_voices(&self) -> Vec<&'static str> {
+            vec![]
+        }
+        async fn connect(
+            &self,
+            _config: crate::config::RealtimeConfig,
+        ) -> Result<crate::session::BoxedSession> {
+            Ok(Box::new(StubSession::new(&self.0.id)))
+        }
+    }
+
+    let sent_responses =
+        Arc::new(parking_lot::Mutex::new(Vec::<crate::events::ToolResponse>::new()));
+    let sent_clone = Arc::clone(&sent_responses);
+    let session =
+        Arc::new(StubSession::new("call-ledger-s0").with_on_send_tool_response(move |resp| {
+            sent_clone.lock().push(resp);
+            Ok(())
+        }));
+    let model: Arc<dyn crate::model::RealtimeModel> =
+        Arc::new(ReplayStubModel(Arc::clone(&session)));
+    let runner = crate::runner::RealtimeRunner::builder().model(model).build().unwrap();
+    runner.set_initial_session(session).await.unwrap();
+
+    let replay_event = crate::events::ServerEvent::FunctionCallDone {
+        event_id: "e1".into(),
+        response_id: "r1".into(),
+        item_id: "i1".into(),
+        output_index: 0,
+        call_id: "call_replay".into(),
+        name: "lookup".into(),
+        arguments: serde_json::json!({}),
+    };
+
+    // First delivery admitted; second delivery while in flight suppressed.
+    assert!(runner.filter_replayed_tool_call(replay_event.clone()).await.is_some());
+    assert!(runner.filter_replayed_tool_call(replay_event.clone()).await.is_none());
+
+    // After wire write succeeds via send_tool_response, replay is suppressed and
+    // re-answered asynchronously with the recorded output.
+    runner
+        .send_tool_response(crate::events::ToolResponse::new(
+            "call_replay",
+            serde_json::json!({ "slots": 2 }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(sent_responses.lock().len(), 1);
+    assert!(runner.filter_replayed_tool_call(replay_event).await.is_none());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if sent_responses.lock().len() == 2 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("replayed settled call must be re-answered asynchronously");
+    assert_eq!(sent_responses.lock()[1].call_id, "call_replay");
+    assert_eq!(sent_responses.lock()[1].output, serde_json::json!({ "slots": 2 }));
 }

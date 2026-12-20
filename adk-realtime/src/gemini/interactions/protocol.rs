@@ -210,15 +210,30 @@ pub(super) enum PollLifecycle {
     ReadTransport,
 }
 
-/// Typed peek verdict for [`ProtocolCore::peek_tool_response`].
+/// Typed transition verdict for [`ProtocolCore::begin_tool_response`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ToolResponsePlan {
-    /// Active tool call: serialize and send `function_result` with `name`, then
-    /// commit via [`ProtocolCore::commit_tool_response_sent`].
+    /// Active tool call transitioned `Pending -> Sending`: serialize and send
+    /// `function_result` with `name`, then commit via
+    /// [`ProtocolCore::commit_tool_response_sent`] (or roll back via
+    /// [`ProtocolCore::rollback_tool_response_send`] on error/cancellation).
     Send { name: String },
-    /// Tool call was cancelled by `"output.interrupted"` while executing locally;
-    /// drop silently (`Ok(())`) without sending `"name": ""` on the wire.
+    /// Tool call is already `Sending` (concurrent duplicate), settled, or cancelled
+    /// by `"output.interrupted"`; drop silently (`Ok(())`) without sending a
+    /// duplicate or `"name": ""` on the wire.
     DropStale,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingCallState {
+    Pending,
+    Sending,
+}
+
+#[derive(Debug, Clone)]
+struct PendingCall {
+    name: String,
+    state: PendingCallState,
 }
 
 /// Worst-case $O(1)$ bounded FIFO tombstone set of interrupted `call_id`s.
@@ -364,7 +379,7 @@ pub(super) struct ProtocolCore {
     model_turn_active: bool,
     active_audio_stream_id: Option<String>,
     transcripts: HashMap<String, TranscriptBuffer>,
-    pending_calls: HashMap<String, String>,
+    pending_calls: HashMap<String, PendingCall>,
     max_pending_calls: usize,
     abandoned_calls: AbandonedCalls,
     speech_active: bool,
@@ -596,11 +611,21 @@ impl ProtocolCore {
             && !self.has_open_user_transcript()
     }
 
-    /// Peek how `send_tool_response` should handle `call_id` without mutating
-    /// `pending_calls` until writer enqueue succeeds.
-    pub(super) fn peek_tool_response(&self, call_id: &str) -> Result<ToolResponsePlan> {
-        if let Some(name) = self.pending_calls.get(call_id) {
-            return Ok(ToolResponsePlan::Send { name: name.clone() });
+    /// Begin sending a `function_result` for `call_id`, transitioning
+    /// `Pending -> Sending` so concurrent duplicate sends drop cleanly as
+    /// [`ToolResponsePlan::DropStale`] instead of starting a second paid turn.
+    ///
+    /// On enqueue failure or future cancellation, callers MUST call
+    /// [`Self::rollback_tool_response_send`] to restore `Sending -> Pending`.
+    pub(super) fn begin_tool_response(&mut self, call_id: &str) -> Result<ToolResponsePlan> {
+        if let Some(entry) = self.pending_calls.get_mut(call_id) {
+            return match entry.state {
+                PendingCallState::Pending => {
+                    entry.state = PendingCallState::Sending;
+                    Ok(ToolResponsePlan::Send { name: entry.name.clone() })
+                }
+                PendingCallState::Sending => Ok(ToolResponsePlan::DropStale),
+            };
         }
         if self.abandoned_calls.contains(call_id) {
             return Ok(ToolResponsePlan::DropStale);
@@ -610,20 +635,38 @@ impl ProtocolCore {
         )))
     }
 
+    /// Roll back an uncommitted `Sending` transition back to `Pending` when
+    /// writer enqueue fails or the `send_tool_response` future is cancelled.
+    pub(super) fn rollback_tool_response_send(&mut self, call_id: &str) {
+        if let Some(entry) = self.pending_calls.get_mut(call_id)
+            && entry.state == PendingCallState::Sending
+        {
+            entry.state = PendingCallState::Pending;
+        }
+    }
+
     /// Commit a successfully enqueued `function_result`, removing `call_id` from
-    /// `pending_calls` and marking `model_turn_active = true` unless an
-    /// intervening `"output.interrupted"` already abandoned the call.
+    /// `pending_calls`, recording a settled tombstone in `abandoned_calls` so
+    /// post-commit duplicates also hit `DropStale`, and marking
+    /// `model_turn_active = true` unless an intervening `"output.interrupted"`
+    /// already abandoned the call.
     pub(super) fn commit_tool_response_sent(&mut self, call_id: &str) {
         if self.pending_calls.remove(call_id).is_some() {
+            self.abandoned_calls.insert(call_id.to_string());
             self.model_turn_active = true;
         }
     }
 
     /// Snapshot pending/abandoned tool-call state before warm `recover()` on the
-    /// same `interaction_id`.
+    /// same `interaction_id`. Any in-flight `Sending` entries flatten to
+    /// `(call_id, name)` so they reset to `Pending` on restore.
     pub(super) fn snapshot_tool_correlation(&self) -> ToolCorrelationSnapshot {
         ToolCorrelationSnapshot {
-            pending_calls: self.pending_calls.clone(),
+            pending_calls: self
+                .pending_calls
+                .iter()
+                .map(|(call_id, entry)| (call_id.clone(), entry.name.clone()))
+                .collect(),
             abandoned_calls: self.abandoned_calls.clone(),
         }
     }
@@ -633,7 +676,9 @@ impl ProtocolCore {
     pub(super) fn restore_tool_correlation(&mut self, snapshot: ToolCorrelationSnapshot) {
         for (call_id, name) in snapshot.pending_calls {
             if self.pending_calls.len() < self.max_pending_calls {
-                self.pending_calls.entry(call_id).or_insert(name);
+                self.pending_calls
+                    .entry(call_id)
+                    .or_insert(PendingCall { name, state: PendingCallState::Pending });
             }
         }
         for call_id in snapshot.abandoned_calls.order {
@@ -932,7 +977,10 @@ impl ProtocolCore {
                         self.max_pending_calls
                     )));
                 }
-                self.pending_calls.insert(call_id.clone(), name.clone());
+                self.pending_calls.entry(call_id.clone()).or_insert_with(|| PendingCall {
+                    name: name.clone(),
+                    state: PendingCallState::Pending,
+                });
                 self.emitted_output_in_turn = true;
                 if self.active_audio_stream_id.is_none() {
                     self.model_turn_active = false;
@@ -1220,9 +1268,13 @@ mod tests {
         res.unwrap();
         let _ = out;
         assert_eq!(
-            core.peek_tool_response("call_1").unwrap(),
+            core.begin_tool_response("call_1").unwrap(),
             ToolResponsePlan::Send { name: "lookup".into() }
         );
+        // Concurrent second send while `Sending` drops cleanly as stale.
+        assert_eq!(core.begin_tool_response("call_1").unwrap(), ToolResponsePlan::DropStale);
+        // Rollback restores `Pending` for retry/recovery.
+        core.rollback_tool_response_send("call_1");
 
         // Barge-in `output.interrupted` clears model turn, arms `speech_active = true`,
         // and moves `call_1` to `abandoned_calls` (`DropStale`) with zero heap allocation
@@ -1231,10 +1283,10 @@ mod tests {
         res.unwrap();
         assert_eq!(out, IngestOutcome::Applied(Vec::new()));
         assert!(!core.is_turn_idle());
-        assert_eq!(core.peek_tool_response("call_1").unwrap(), ToolResponsePlan::DropStale);
+        assert_eq!(core.begin_tool_response("call_1").unwrap(), ToolResponsePlan::DropStale);
 
         // Truly unknown `call_id` fails closed with `Err(Protocol)` (never `"name": ""`).
-        let err = core.peek_tool_response("call_bogus").unwrap_err();
+        let err = core.begin_tool_response("call_bogus").unwrap_err();
         assert!(matches!(err, RealtimeError::Protocol(_)), "{err:?}");
 
         // User transcript completes -> idle restored.
@@ -1283,20 +1335,32 @@ mod tests {
         let err = res.unwrap_err();
         assert!(matches!(err, RealtimeError::Protocol(_)), "{err:?}");
 
-        // Peek without commit leaves `c1` intact for warm recovery carry-over.
+        // Begin send marks `Sending` (deduplicating concurrent callers), yet
+        // snapshot flattens back to `Pending` for warm recovery carry-over.
         assert_eq!(
-            core.peek_tool_response("c1").unwrap(),
+            core.begin_tool_response("c1").unwrap(),
             ToolResponsePlan::Send { name: "fn_one".into() }
         );
+        assert_eq!(core.begin_tool_response("c1").unwrap(), ToolResponsePlan::DropStale);
         let snap = core.snapshot_tool_correlation();
+        // Rollback on the original session restores `Pending` as well.
+        core.rollback_tool_response_send("c1");
+        assert_eq!(
+            core.begin_tool_response("c1").unwrap(),
+            ToolResponsePlan::Send { name: "fn_one".into() }
+        );
         let mut recovered = ProtocolCore::with_limits(true, 2, 4);
         recovered.restore_tool_correlation(snap);
         assert_eq!(
-            recovered.peek_tool_response("c1").unwrap(),
+            recovered.begin_tool_response("c1").unwrap(),
             ToolResponsePlan::Send { name: "fn_one".into() }
         );
         recovered.commit_tool_response_sent("c1");
-        assert!(recovered.peek_tool_response("c1").is_err());
+        // Post-commit duplicate drops cleanly via settled tombstone instead of
+        // failing as unknown or starting a duplicate paid turn.
+        assert_eq!(recovered.begin_tool_response("c1").unwrap(), ToolResponsePlan::DropStale);
+        // Truly unknown `call_id` still fails closed.
+        assert!(recovered.begin_tool_response("c_unknown").is_err());
         assert!(!recovered.is_turn_idle(), "committed tool response marks model_turn_active");
     }
 

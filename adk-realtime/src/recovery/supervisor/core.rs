@@ -6,6 +6,7 @@
 //! [`SupervisorEffect`] commands for the async shell in [`super`] to interpret
 //! outside locks.
 
+use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -604,6 +605,105 @@ pub(super) enum AttemptStep {
     },
 }
 
+/// Maximum number of tool call IDs retained in [`CallLedger`] for replay suppression.
+pub(crate) const CALL_LEDGER_CAPACITY: usize = 128;
+
+/// Decision returned by [`CallLedger::admit`] when a provider delivers `FunctionCallDone`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum CallAdmission {
+    /// First time seeing this `call_id`: deliver it for authorization and execution.
+    Deliver,
+    /// Replay of a call still in flight: suppress it so it runs at most once.
+    Duplicate,
+    /// Replay of an already-answered call: resend its recorded output without re-running.
+    Reanswer(serde_json::Value),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum CallLedgerState {
+    InFlight,
+    Answered(serde_json::Value),
+}
+
+/// Bounded replay-suppression ledger tracking in-flight and settled tool calls.
+///
+/// Evicts the oldest `Answered` entry first when full, falling back to the
+/// oldest `InFlight` entry only when every slot is still running.
+#[derive(Debug)]
+pub(crate) struct CallLedger {
+    order: VecDeque<String>,
+    calls: HashMap<String, CallLedgerState>,
+    cap: usize,
+}
+
+impl Default for CallLedger {
+    fn default() -> Self {
+        Self::with_capacity(CALL_LEDGER_CAPACITY)
+    }
+}
+
+impl CallLedger {
+    pub(crate) fn with_capacity(cap: usize) -> Self {
+        Self { order: VecDeque::new(), calls: HashMap::new(), cap: cap.max(1) }
+    }
+
+    pub(crate) fn admit(&mut self, call_id: &str) -> CallAdmission {
+        if call_id.is_empty() {
+            return CallAdmission::Deliver;
+        }
+        match self.calls.get(call_id) {
+            Some(CallLedgerState::InFlight) => CallAdmission::Duplicate,
+            Some(CallLedgerState::Answered(output)) => CallAdmission::Reanswer(output.clone()),
+            None => {
+                self.insert(call_id, CallLedgerState::InFlight);
+                CallAdmission::Deliver
+            }
+        }
+    }
+
+    pub(crate) fn answer(&mut self, call_id: &str, output: serde_json::Value) {
+        if call_id.is_empty() {
+            return;
+        }
+        if let Some(state) = self.calls.get_mut(call_id) {
+            *state = CallLedgerState::Answered(output);
+        } else {
+            self.insert(call_id, CallLedgerState::Answered(output));
+        }
+    }
+
+    pub(crate) fn cancel_one(&mut self, call_id: &str) {
+        if self.calls.remove(call_id).is_some() {
+            self.order.retain(|id| id != call_id);
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.calls.clear();
+        self.order.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.calls.len()
+    }
+
+    fn insert(&mut self, call_id: &str, state: CallLedgerState) {
+        if self.calls.len() >= self.cap {
+            let pos = self
+                .order
+                .iter()
+                .position(|id| matches!(self.calls.get(id), Some(CallLedgerState::Answered(_))))
+                .unwrap_or(0);
+            if let Some(evicted) = self.order.remove(pos) {
+                self.calls.remove(&evicted);
+            }
+        }
+        self.order.push_back(call_id.to_string());
+        self.calls.insert(call_id.to_string(), state);
+    }
+}
+
 /// Pure synchronous supervisor state machine protected under one `RwLock`.
 pub(crate) struct SupervisorCore {
     pub(crate) state: ManagedState,
@@ -611,6 +711,7 @@ pub(crate) struct SupervisorCore {
     pub(crate) next_generation_id: u64,
     pub(crate) next_txn_id: u64,
     pub(crate) reconnected_epoch: Arc<AtomicU64>,
+    pub(crate) call_ledger: CallLedger,
 }
 
 impl SupervisorCore {
@@ -670,6 +771,7 @@ impl SupervisorCore {
                 "cannot set initial session unless supervisor status is strictly Uninitialized",
             ));
         }
+        self.call_ledger.clear();
         let gen_id = self.next_generation_id;
         self.next_generation_id += 1;
         let gen_item = Arc::new(SessionGeneration::new(gen_id, session));

@@ -745,6 +745,7 @@ impl RealtimeRunner {
         if self.supervisor.status().await == TransportStatus::Uninitialized {
             let _ = self.supervisor.set_initial_session(session_arc).await?;
         } else {
+            self.supervisor.reset_call_ledger().await;
             let _ =
                 self.supervisor.publish_replacement(session_arc, config_snapshot.revision).await?;
         }
@@ -1342,7 +1343,10 @@ impl RealtimeRunner {
                     let _ = self.handle_planned_rotation(current_gen_id, time_left.clone()).await;
                     return Some(Ok(ServerEvent::PlannedRotation { time_left }));
                 }
-                Some(Ok(event)) => return Some(Ok(event)),
+                Some(Ok(event)) => match self.filter_replayed_tool_call(event).await {
+                    Some(event) => return Some(Ok(event)),
+                    None => continue,
+                },
                 Some(Err(e)) => {
                     match self
                         .report_read_failure(
@@ -1395,7 +1399,11 @@ impl RealtimeRunner {
 
     /// Send tool response.
     pub async fn send_tool_response(&self, response: ToolResponse) -> Result<()> {
-        self.invoke_write(|s| async move { s.send_tool_response(response).await }).await
+        let call_id = response.call_id.clone();
+        let output = response.output.clone();
+        self.invoke_write(|s| async move { s.send_tool_response(response).await }).await?;
+        self.supervisor.record_tool_answer(&call_id, output).await;
+        Ok(())
     }
 
     /// Execute tool call.
@@ -1413,6 +1421,7 @@ impl RealtimeRunner {
         if !self.runner_config.auto_respond_tools {
             return Ok(());
         }
+        let recorded_output = output.clone();
         let response = ToolResponse { call_id: call_id.to_string(), output, scheduling: None };
         if let Err(e) =
             self.invoke_write(|s| async move { s.send_tool_output(response).await }).await
@@ -1420,6 +1429,7 @@ impl RealtimeRunner {
             self.tool_output_failed.store(true, Ordering::Release);
             return Err(e);
         }
+        self.supervisor.record_tool_answer(call_id, recorded_output).await;
         self.pending_tool_response.store(true, Ordering::Release);
         Ok(())
     }
@@ -1511,6 +1521,9 @@ impl RealtimeRunner {
                     let event_res = self.meter_polled(event_res).await;
                     match event_res {
                         Some(Ok(event)) => {
+                            let Some(event) = self.filter_replayed_tool_call(event).await else {
+                                continue;
+                            };
                             if let Some(call) =
                                 self.handle_event_for_generation(event, Some(current_gen_id)).await?
                             {
@@ -1641,6 +1654,56 @@ impl RealtimeRunner {
     #[cfg(test)]
     async fn handle_event(&self, event: ServerEvent) -> Result<Option<PendingToolCall>> {
         self.handle_event_for_generation(event, None).await
+    }
+
+    /// Suppress replayed in-flight tool calls and asynchronously re-answer
+    /// replayed settled tool calls via the supervisor's bounded [`CallLedger`].
+    pub(crate) async fn filter_replayed_tool_call(
+        &self,
+        event: ServerEvent,
+    ) -> Option<ServerEvent> {
+        match &event {
+            ServerEvent::ToolCallCancelled { call_ids } => {
+                self.supervisor.cancel_tool_calls(call_ids).await;
+                Some(event)
+            }
+            ServerEvent::FunctionCallDone { call_id, .. } => {
+                match self.supervisor.admit_tool_call(call_id).await {
+                    crate::recovery::supervisor::CallAdmission::Deliver => Some(event),
+                    crate::recovery::supervisor::CallAdmission::Duplicate => {
+                        tracing::debug!(
+                            tool.call_id = %call_id,
+                            "suppressing replayed in-flight tool call"
+                        );
+                        None
+                    }
+                    crate::recovery::supervisor::CallAdmission::Reanswer(output) => {
+                        tracing::debug!(
+                            tool.call_id = %call_id,
+                            "re-answering replayed settled tool call"
+                        );
+                        let supervisor = Arc::clone(&self.supervisor);
+                        let response = ToolResponse::new(call_id.clone(), output);
+                        tokio::spawn(async move {
+                            if let Ok(gen_item) = supervisor.admit_write().await {
+                                let call_id = response.call_id.clone();
+                                if let Err(err) =
+                                    gen_item.session.send_tool_response(response).await
+                                {
+                                    tracing::warn!(
+                                        tool.call_id = %call_id,
+                                        error = crate::recovery::error_category(&err),
+                                        "failed to re-answer replayed tool call"
+                                    );
+                                }
+                            }
+                        });
+                        None
+                    }
+                }
+            }
+            _ => Some(event),
+        }
     }
 
     /// Process a single event tagged with its source generation ID.
@@ -2073,6 +2136,7 @@ impl RealtimeRunner {
                 "error": "circuit_breaker_open"
             });
             if self.runner_config.auto_respond_tools && !token.is_cancelled() {
+                let recorded_output = result.clone();
                 let response =
                     ToolResponse { call_id: call_id.to_string(), output: result, scheduling: None };
                 if let Err(e) =
@@ -2081,6 +2145,7 @@ impl RealtimeRunner {
                     self.tool_output_failed.store(true, Ordering::Release);
                     return Err(e);
                 }
+                self.supervisor.record_tool_answer(call_id, recorded_output).await;
                 self.pending_tool_response.store(true, Ordering::Release);
             }
             return Ok(());
@@ -2093,6 +2158,7 @@ impl RealtimeRunner {
                     "error": format!("Tool '{name}' was not run: {reason}")
                 });
                 if self.runner_config.auto_respond_tools && !token.is_cancelled() {
+                    let recorded_output = result.clone();
                     let response = ToolResponse {
                         call_id: call_id.to_string(),
                         output: result,
@@ -2105,6 +2171,7 @@ impl RealtimeRunner {
                         self.tool_output_failed.store(true, Ordering::Release);
                         return Err(e);
                     }
+                    self.supervisor.record_tool_answer(call_id, recorded_output).await;
                     self.pending_tool_response.store(true, Ordering::Release);
                 }
                 return Ok(());
@@ -2254,6 +2321,7 @@ impl RealtimeRunner {
         }
 
         if self.runner_config.auto_respond_tools {
+            let recorded_output = result.clone();
             let response =
                 ToolResponse { call_id: call_id.to_string(), output: result, scheduling: None };
             if let Err(e) =
@@ -2262,6 +2330,7 @@ impl RealtimeRunner {
                 self.tool_output_failed.store(true, Ordering::Release);
                 return Err(e);
             }
+            self.supervisor.record_tool_answer(call_id, recorded_output).await;
             if !fenced_outcome_unknown {
                 self.pending_tool_response.store(true, Ordering::Release);
             }

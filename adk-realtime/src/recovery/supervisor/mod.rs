@@ -27,14 +27,14 @@ pub use core::error_category;
 pub(crate) use core::parse_duration_string;
 #[cfg(test)]
 pub(crate) use core::{
-    AttemptBudget, AttemptContext, AttemptKind, AttemptTransition, ConfigSnapshot, GenerationEvent,
-    GenerationPhase, ManagedState, ReplacementPhase, ReplacementTxn, SupervisorCore,
-    SupervisorEffect,
+    AttemptBudget, AttemptContext, AttemptKind, AttemptTransition, CALL_LEDGER_CAPACITY,
+    CallAdmission, CallLedger, ConfigSnapshot, GenerationEvent, GenerationPhase, ManagedState,
+    ReplacementPhase, ReplacementTxn, SupervisorCore, SupervisorEffect,
 };
 #[cfg(not(test))]
 pub(crate) use core::{
-    AttemptContext, AttemptKind, AttemptTransition, ConfigSnapshot, ManagedState, ReplacementTxn,
-    SupervisorCore, SupervisorEffect,
+    AttemptContext, AttemptKind, AttemptTransition, CallAdmission, CallLedger, ConfigSnapshot,
+    ManagedState, ReplacementTxn, SupervisorCore, SupervisorEffect,
 };
 pub(crate) use core::{FailureReport, RecoveryOutcome, SessionGeneration, TransportStatus};
 
@@ -130,6 +130,7 @@ impl RecoverySupervisor {
                 next_generation_id: 0,
                 next_txn_id: 1,
                 reconnected_epoch: Arc::clone(&reconnected_epoch),
+                call_ledger: CallLedger::default(),
             })),
             reconnected_epoch,
             replacement_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -161,6 +162,7 @@ impl RecoverySupervisor {
                 next_generation_id: 1,
                 next_txn_id: 1,
                 reconnected_epoch: Arc::clone(&reconnected_epoch),
+                call_ledger: CallLedger::default(),
             })),
             reconnected_epoch,
             replacement_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -1007,5 +1009,24 @@ impl RecoverySupervisor {
         let (finalized, effects) = self.core.write().await.finalize_graceful_end(gen_id);
         self.execute_effects(effects).await;
         finalized
+    }
+
+    pub(crate) async fn admit_tool_call(&self, call_id: &str) -> CallAdmission {
+        self.core.write().await.call_ledger.admit(call_id)
+    }
+
+    pub(crate) async fn record_tool_answer(&self, call_id: &str, output: serde_json::Value) {
+        self.core.write().await.call_ledger.answer(call_id, output);
+    }
+
+    pub(crate) async fn cancel_tool_calls(&self, call_ids: &[crate::events::ToolCallId]) {
+        let mut core = self.core.write().await;
+        for id in call_ids {
+            core.call_ledger.cancel_one(id.as_str());
+        }
+    }
+
+    pub(crate) async fn reset_call_ledger(&self) {
+        self.core.write().await.call_ledger.clear();
     }
 }
