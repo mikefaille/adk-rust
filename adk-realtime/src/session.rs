@@ -82,6 +82,17 @@ pub trait RealtimeLifecycle: Send + Sync {
     ) -> tokio::sync::watch::Receiver<Option<std::time::Instant>>;
 }
 
+/// Whether a tool response/output write was accepted for wire transmission or
+/// deliberately suppressed by the session (for example, a duplicate/interrupted
+/// Live Interactions call).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolDelivery {
+    /// The tool response/output was accepted for wire transmission.
+    Sent,
+    /// The session deliberately suppressed the write without sending on the wire.
+    Suppressed,
+}
+
 #[async_trait]
 pub trait RealtimeSession: Send + Sync {
     /// Get the session ID.
@@ -169,6 +180,17 @@ pub trait RealtimeSession: Send + Sync {
     /// separate the two.
     async fn send_tool_output(&self, response: ToolResponse) -> Result<()> {
         self.send_tool_response(response).await
+    }
+
+    /// Send a tool/function response and report whether it was transmitted or suppressed.
+    async fn send_tool_response_checked(&self, response: ToolResponse) -> Result<ToolDelivery> {
+        self.send_tool_response(response).await.map(|()| ToolDelivery::Sent)
+    }
+
+    /// Send a tool/function output without triggering a response and report
+    /// whether it was transmitted or suppressed.
+    async fn send_tool_output_checked(&self, response: ToolResponse) -> Result<ToolDelivery> {
+        self.send_tool_output(response).await.map(|()| ToolDelivery::Sent)
     }
 
     /// Report that a manually delimited input turn has begun.

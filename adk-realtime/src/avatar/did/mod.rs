@@ -280,7 +280,9 @@ impl AvatarProvider for DIDProvider {
             Err(e) => {
                 tracing::warn!(
                     session_id = %session_id,
-                    error = %e,
+                    is_timeout = e.is_timeout(),
+                    is_connect = e.is_connect(),
+                    status = ?e.status().map(|s| s.as_u16()),
                     "d-id: stop session API request failed"
                 );
             }

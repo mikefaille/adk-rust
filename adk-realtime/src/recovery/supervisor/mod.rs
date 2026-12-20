@@ -27,20 +27,22 @@ pub use core::error_category;
 pub(crate) use core::parse_duration_string;
 #[cfg(test)]
 pub(crate) use core::{
-    AttemptBudget, AttemptContext, AttemptKind, AttemptTransition, ConfigSnapshot, GenerationEvent,
-    GenerationPhase, ManagedState, ReplacementPhase, ReplacementTxn, SupervisorCore,
-    SupervisorEffect,
+    AttemptBudget, AttemptContext, AttemptKind, AttemptTransition, CALL_LEDGER_CAPACITY,
+    CallAdmission, CallSlot, ConfigSnapshot, EpochLedger, GenerationEvent, GenerationPhase,
+    LedgerOutcome, LiveEpoch, LiveMode, ManagedState, ReplacementPhase, ReplacementTxn,
+    SharedCallLedger, SupervisorCore, SupervisorEffect, ToolWrite,
 };
 #[cfg(not(test))]
 pub(crate) use core::{
-    AttemptContext, AttemptKind, AttemptTransition, ConfigSnapshot, ManagedState, ReplacementTxn,
-    SupervisorCore, SupervisorEffect,
+    AttemptContext, AttemptKind, AttemptTransition, CALL_LEDGER_CAPACITY, ConfigSnapshot,
+    LedgerOutcome, LiveEpoch, LiveMode, ManagedState, ReplacementTxn, SharedCallLedger,
+    SupervisorCore, SupervisorEffect, ToolWrite,
 };
 pub(crate) use core::{FailureReport, RecoveryOutcome, SessionGeneration, TransportStatus};
 
 use core::{
-    AttemptStep, CandidateGuardDirective, PlannedStep, ReactiveStep, ResumptionStep,
-    fatal_cause_terminal_error, terminal_error_projection,
+    AttemptDecision, CandidateGuardDirective, Step, TxnStep, fatal_cause_terminal_error,
+    terminal_error_projection,
 };
 
 /// Detach a rejected candidate on single-client stateful transports before
@@ -102,6 +104,17 @@ fn wrap_non_expired_write_error(err: RealtimeError, certainty: DeliveryCertainty
     }
 }
 
+fn wrap_non_expired_write_error_arc(
+    err: Arc<RealtimeError>,
+    certainty: DeliveryCertainty,
+) -> RealtimeError {
+    if matches!(&*err, RealtimeError::InteractionExpired) {
+        RealtimeError::InteractionExpired
+    } else {
+        RealtimeError::write_failed(err, certainty)
+    }
+}
+
 /// The algebraic recovery supervisor.
 pub(crate) struct RecoverySupervisor {
     policy: RecoveryPolicy,
@@ -152,11 +165,16 @@ impl RecoverySupervisor {
         };
         let (generation_tx, _) = tokio::sync::watch::channel(0);
         let reconnected_epoch = Arc::new(AtomicU64::new(0));
-        let gen_0 = Arc::new(SessionGeneration::new(0, initial_session));
+        let ledger = EpochLedger::new();
+        let generation = ledger.bind_generation(0, initial_session, None, 0);
         Self {
             policy,
             core: Arc::new(tokio::sync::RwLock::new(SupervisorCore {
-                state: ManagedState::Serving { active: gen_0, planned: None },
+                state: ManagedState::Live(LiveEpoch {
+                    generation,
+                    ledger,
+                    mode: LiveMode::Serving { planned: None },
+                }),
                 config: ConfigSnapshot { config: initial_cfg, revision: 0 },
                 next_generation_id: 1,
                 next_txn_id: 1,
@@ -280,9 +298,9 @@ impl RecoverySupervisor {
     pub(crate) async fn is_connected(&self) -> bool {
         let core = self.core.read().await;
         match &core.state {
-            ManagedState::Serving { active, .. } => {
-                active.is_writable() && active.session.is_connected()
-            }
+            ManagedState::Live(LiveEpoch {
+                generation, mode: LiveMode::Serving { .. }, ..
+            }) => generation.is_writable() && generation.session.is_connected(),
             _ => false,
         }
     }
@@ -294,10 +312,12 @@ impl RecoverySupervisor {
         let session = {
             let core = self.core.read().await;
             match &core.state {
-                ManagedState::Serving { active, .. }
-                    if active.is_writable() && active.session.is_connected() =>
-                {
-                    Arc::clone(&active.session)
+                ManagedState::Live(LiveEpoch {
+                    generation,
+                    mode: LiveMode::Serving { .. },
+                    ..
+                }) if generation.is_writable() && generation.session.is_connected() => {
+                    Arc::clone(&generation.session)
                 }
                 _ => return false,
             }
@@ -313,6 +333,44 @@ impl RecoverySupervisor {
     /// Admit a write operation before invoking the raw session.
     pub(crate) async fn admit_write(&self) -> Result<SessionGeneration> {
         self.core.read().await.admit_write()
+    }
+
+    /// Single managed write invocation boundary with optional ledger-epoch scoping.
+    ///
+    /// Returns `Ok(None)` without invoking `op` when `expected_ledger` is given
+    /// and the currently admitted generation belongs to a different epoch.
+    pub(crate) async fn invoke_write_scoped<F, Fut, T>(
+        &self,
+        expected_ledger: Option<&SharedCallLedger>,
+        op: F,
+    ) -> Result<Option<T>>
+    where
+        F: FnOnce(Arc<dyn RealtimeSession>) -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        let gen_item = self
+            .admit_write()
+            .await
+            .map_err(|e| wrap_non_expired_write_error(e, DeliveryCertainty::NotAttempted))?;
+        if expected_ledger.is_some_and(|expected| !Arc::ptr_eq(&gen_item.call_ledger, expected)) {
+            return Ok(None);
+        }
+
+        match op(Arc::clone(&gen_item.session)).await {
+            Ok(res) => Ok(Some(res)),
+            Err(err) => {
+                let err_arc = Arc::new(err);
+                gen_item.wait_graceful_end_pending().await;
+                if !(gen_item.is_graceful_end() || gen_item.session.is_gracefully_ended()) {
+                    let report = FailureReport {
+                        generation: gen_item.id,
+                        cause: RecoveryCause::WriteFailed(err_arc.clone()),
+                    };
+                    let _ = self.report_failure(report).await;
+                }
+                Err(wrap_non_expired_write_error_arc(err_arc, DeliveryCertainty::Indeterminate))
+            }
+        }
     }
 
     /// Mutate the canonical configuration atomically and return the new snapshot.
@@ -346,6 +404,33 @@ impl RecoverySupervisor {
         Ok(gen_item)
     }
 
+    async fn run_step_on<T>(
+        core_lock: &tokio::sync::RwLock<SupervisorCore>,
+        mut step_fn: impl FnMut(&mut SupervisorCore) -> Step<T>,
+    ) -> T {
+        loop {
+            let wait_gen = match step_fn(&mut *core_lock.write().await) {
+                Step::Ready(out) => return out,
+                Step::WaitGracefulEnd(g) => g,
+            };
+            wait_gen.wait_graceful_end_pending().await;
+        }
+    }
+
+    async fn run_step<T>(&self, step_fn: impl FnMut(&mut SupervisorCore) -> Step<T>) -> T {
+        Self::run_step_on(&self.core, step_fn).await
+    }
+
+    async fn resolve_txn(&self, step: TxnStep) -> Result<RecoveryOutcome> {
+        let (txn, effects) = match step {
+            TxnStep::Immediate(res) => return res,
+            TxnStep::Await { txn, effects } => (txn, effects),
+        };
+        self.execute_effects(effects).await;
+        let mut outcome_rx = txn.outcome_rx.clone();
+        Self::await_txn_outcome(&mut outcome_rx, &txn).await
+    }
+
     /// Execute an intentional context resumption under the supervisor using a connection factory.
     pub(crate) async fn execute_resumption_with<F, Fut>(
         &self,
@@ -376,10 +461,15 @@ impl RecoverySupervisor {
                 ManagedState::Terminal { reason, .. } => {
                     return Err(terminal_error_projection(reason));
                 }
-                ManagedState::Uninitialized | ManagedState::Recovering { .. } => {
+                ManagedState::Uninitialized
+                | ManagedState::Live(LiveEpoch { mode: LiveMode::Recovering { .. }, .. }) => {
                     return Err(RealtimeError::NotConnected);
                 }
-                ManagedState::Serving { active, .. } => active.id,
+                ManagedState::Live(LiveEpoch {
+                    generation,
+                    mode: LiveMode::Serving { .. },
+                    ..
+                }) => generation.id,
             }
         };
 
@@ -389,20 +479,11 @@ impl RecoverySupervisor {
         let new_session_arc = connect_fn().await?;
         let mut candidate_guard = CandidateCleanupGuard::new(new_session_arc.clone());
 
-        let (generation, effects) = loop {
-            let step = self.core.write().await.try_commit_resumption(
-                current_active_id,
-                &queued_snapshot,
-                &new_session_arc,
-            );
-            match step {
-                ResumptionStep::WaitGracefulEnd(pending_active) => {
-                    pending_active.wait_graceful_end_pending().await;
-                }
-                ResumptionStep::Committed { generation, effects } => break (generation, effects),
-                ResumptionStep::Rejected(err) => return Err(err),
-            }
-        };
+        let (generation, effects) = self
+            .run_step(|core| {
+                core.try_commit_resumption(current_active_id, &queued_snapshot, &new_session_arc)
+            })
+            .await?;
 
         candidate_guard.disarm();
         self.execute_effects(effects).await;
@@ -415,26 +496,17 @@ impl RecoverySupervisor {
         report_generation: u64,
         cause: RecoveryCause,
     ) -> Result<RecoveryOutcome> {
-        let (txn, mut outcome_rx, effects) = loop {
-            let step = self.core.write().await.begin_planned_replacement(
-                report_generation,
-                cause.clone(),
-                tokio::time::Instant::now(),
-                self.policy.deadline(),
-            );
-            match step {
-                PlannedStep::WaitGracefulEnd(wait_gen) => {
-                    wait_gen.wait_graceful_end_pending().await;
-                }
-                PlannedStep::Immediate(res) => return res,
-                PlannedStep::AwaitTxn { txn, outcome_rx, effects } => {
-                    break (txn, outcome_rx, effects);
-                }
-            }
-        };
-
-        self.execute_effects(effects).await;
-        Self::await_txn_outcome(&mut outcome_rx, &txn).await
+        let step = self
+            .run_step(|core| {
+                core.begin_planned_replacement(
+                    report_generation,
+                    cause.clone(),
+                    tokio::time::Instant::now(),
+                    self.policy.deadline(),
+                )
+            })
+            .await;
+        self.resolve_txn(step).await
     }
 
     /// Report a failure in the active session.
@@ -444,13 +516,7 @@ impl RecoverySupervisor {
             tokio::time::Instant::now(),
             self.policy.deadline(),
         );
-        let (txn, mut outcome_rx, effects) = match step {
-            ReactiveStep::Immediate(res) => return res,
-            ReactiveStep::AwaitTxn { txn, outcome_rx, effects } => (txn, outcome_rx, effects),
-        };
-
-        self.execute_effects(effects).await;
-        Self::await_txn_outcome(&mut outcome_rx, &txn).await
+        self.resolve_txn(step).await
     }
 
     async fn await_txn_outcome(
@@ -886,17 +952,8 @@ impl RecoverySupervisor {
             Err(_) => None,
         };
 
-        let (transition, guard_directive, effects) = loop {
-            let step = core_lock.write().await.step_attempt_result(txn, &ctx, &result);
-            match step {
-                AttemptStep::WaitGracefulEnd(pending_active) => {
-                    pending_active.wait_graceful_end_pending().await;
-                }
-                AttemptStep::Decided { transition, guard_directive, effects } => {
-                    break (transition, guard_directive, effects);
-                }
-            }
-        };
+        let AttemptDecision { transition, guard_directive, effects } =
+            Self::run_step_on(core_lock, |core| core.step_attempt_result(txn, &ctx, &result)).await;
 
         match guard_directive {
             CandidateGuardDirective::None => {}
@@ -954,7 +1011,8 @@ impl RecoverySupervisor {
         let active_arc = {
             let mut core = self.core.write().await;
             match &mut core.state {
-                ManagedState::Uninitialized | ManagedState::Recovering { .. } => {
+                ManagedState::Uninitialized
+                | ManagedState::Live(LiveEpoch { mode: LiveMode::Recovering { .. }, .. }) => {
                     return Err(RealtimeError::write_failed(
                         Arc::new(RealtimeError::NotConnected),
                         DeliveryCertainty::NotAttempted,
@@ -967,7 +1025,11 @@ impl RecoverySupervisor {
                         DeliveryCertainty::NotAttempted,
                     ));
                 }
-                ManagedState::Serving { active, .. } => {
+                ManagedState::Live(LiveEpoch {
+                    generation: active,
+                    mode: LiveMode::Serving { .. },
+                    ..
+                }) => {
                     if !active.is_writable() || !active.begin_graceful_end_pending() {
                         return Err(RealtimeError::write_failed(
                             Arc::new(RealtimeError::NotConnected),
@@ -1007,5 +1069,9 @@ impl RecoverySupervisor {
         let (finalized, effects) = self.core.write().await.finalize_graceful_end(gen_id);
         self.execute_effects(effects).await;
         finalized
+    }
+
+    pub(crate) async fn current_call_ledger(&self) -> Option<SharedCallLedger> {
+        self.core.read().await.state.call_ledger()
     }
 }

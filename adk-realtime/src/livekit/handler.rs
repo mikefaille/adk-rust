@@ -60,7 +60,7 @@ impl RemainderState {
         if self.pending_bytes.is_empty() {
             let complete_len = audio.len() - (audio.len() % channel_frame_bytes);
             self.store_remainder(&audio[complete_len..], item_id);
-            return decode_pcm16(&audio[..complete_len]);
+            return crate::audio::decode_pcm16_le(&audio[..complete_len]);
         }
 
         let bytes_needed = channel_frame_bytes - self.pending_bytes.len();
@@ -102,27 +102,9 @@ fn channel_frame_bytes(num_channels: u32) -> Option<usize> {
     usize::try_from(num_channels).ok()?.checked_mul(size_of::<i16>()).filter(|bytes| *bytes != 0)
 }
 
-fn decode_pcm16(audio: &[u8]) -> Cow<'_, [i16]> {
-    debug_assert!(audio.len().is_multiple_of(size_of::<i16>()));
-
-    #[cfg(target_endian = "little")]
-    if let Ok(aligned_slice) = bytemuck::try_cast_slice::<u8, i16>(audio) {
-        return Cow::Borrowed(aligned_slice);
-    }
-
-    Cow::Owned(
-        audio
-            .chunks_exact(size_of::<i16>())
-            .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
-            .collect(),
-    )
-}
-
 fn append_pcm16_samples(samples: &mut Vec<i16>, audio: &[u8]) {
     debug_assert!(audio.len().is_multiple_of(size_of::<i16>()));
-    samples.extend(
-        audio.chunks_exact(size_of::<i16>()).map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]])),
-    );
+    samples.extend(audio.as_chunks::<2>().0.iter().map(|&chunk| i16::from_le_bytes(chunk)));
 }
 
 /// Wraps an inner [`EventHandler`] and intercepts `on_audio` to push PCM16 data
@@ -204,8 +186,13 @@ impl<H: EventHandler> EventHandler for LiveKitEventHandler<H> {
             num_channels: self.num_channels,
             samples_per_channel,
         };
-        if let Err(e) = self.audio_source.capture_frame(&frame).await {
-            tracing::warn!(error = %e, "Failed to push audio to LiveKit NativeAudioSource");
+        if let Err(_e) = self.audio_source.capture_frame(&frame).await {
+            tracing::warn!(
+                error.category = "livekit_capture_frame",
+                samples_per_channel,
+                sample_rate = self.sample_rate,
+                "Failed to push audio to LiveKit NativeAudioSource"
+            );
         }
         Ok(())
     }
@@ -395,7 +382,7 @@ mod tests {
     #[test]
     fn arbitrary_chunk_boundaries_preserve_multichannel_stream() {
         let audio: Vec<u8> = (0..48).collect();
-        let expected = decode_pcm16(&audio).into_owned();
+        let expected = crate::audio::decode_pcm16_le(&audio).into_owned();
 
         for num_channels in 1..=4 {
             let frame_bytes = channel_frame_bytes(num_channels).unwrap();

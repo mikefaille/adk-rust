@@ -58,6 +58,7 @@
 mod protocol;
 mod wire;
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
@@ -90,6 +91,7 @@ use crate::recovery::{
 };
 use crate::session::{
     BoxedSession, ContextMutationOutcome, DisconnectReason, RealtimeLifecycle, RealtimeSession,
+    ToolDelivery,
 };
 
 use super::{GEMINI_VOICES, normalize_model_id};
@@ -114,6 +116,7 @@ pub const GEMINI_INTERACTIONS_WS_URL: &str =
 pub const GEMINI_INTERACTIONS_DEFAULT_MODEL: &str = "models/gemini-live-1";
 
 const WRITER_CHANNEL_CAPACITY: usize = 256;
+const INPUT_AUDIO_FRAME_BYTES: usize = 640; // 20 ms @ 16 kHz mono PCM16LE
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const COMPLETE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITER_ENQUEUE_TIMEOUT: Duration = Duration::from_millis(500);
@@ -147,6 +150,53 @@ impl ProtocolCell {
     fn record_server_close(&self, disconnect: DisconnectReason, expired: bool) {
         self.core.lock().record_server_close(disconnect, expired);
         self.changed.notify_waiters();
+    }
+
+    /// Transition `Pending -> Sending` under the lock and return an affine
+    /// [`ToolSendClaim`] witness that commits on [`ToolSendClaim::commit`] or
+    /// rolls back to `Pending` on drop. Returns `Ok(None)` for `DropStale`.
+    fn claim_tool_send<'a>(&'a self, call_id: &'a str) -> Result<Option<ToolSendClaim<'a>>> {
+        match self.core.lock().begin_tool_response(call_id)? {
+            ToolResponsePlan::Send { name } => {
+                Ok(Some(ToolSendClaim { core: &self.core, call_id: Some(call_id), name }))
+            }
+            ToolResponsePlan::DropStale => {
+                tracing::debug!(
+                    call_id = %call_id,
+                    "dropping duplicate, settled, or interrupted Live Interactions tool response"
+                );
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// Linear affine witness for an in-flight Live Interactions `function_result`.
+struct ToolSendClaim<'a> {
+    core: &'a ParkingMutex<ProtocolCore>,
+    call_id: Option<&'a str>,
+    name: String,
+}
+
+impl ToolSendClaim<'_> {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Consumes the claim on confirmed enqueue, transitioning `Sending -> Settled`.
+    fn commit(mut self) -> ToolDelivery {
+        if let Some(call_id) = self.call_id.take() {
+            self.core.lock().commit_tool_response_sent(call_id);
+        }
+        ToolDelivery::Sent
+    }
+}
+
+impl Drop for ToolSendClaim<'_> {
+    fn drop(&mut self) {
+        if let Some(call_id) = self.call_id.take() {
+            self.core.lock().rollback_tool_response_send(call_id);
+        }
     }
 }
 
@@ -1080,9 +1130,19 @@ impl RealtimeSession for GeminiInteractionsSession {
     }
 
     async fn send_audio(&self, audio: &AudioChunk) -> Result<()> {
-        let b64 = match (audio.format.encoding, audio.format.sample_rate, audio.format.channels) {
+        let pcm_16k: Cow<'_, [u8]> = match (
+            audio.format.encoding,
+            audio.format.sample_rate,
+            audio.format.channels,
+        ) {
             (AudioEncoding::Pcm16, 16000, 1) => {
-                base64::engine::general_purpose::STANDARD.encode(&audio.data)
+                if !audio.data.len().is_multiple_of(2) {
+                    return Err(RealtimeError::audio(format!(
+                        "16kHz PCM16 chunk must have even byte length, got {}",
+                        audio.data.len()
+                    )));
+                }
+                Cow::Borrowed(&audio.data)
             }
             (AudioEncoding::Pcm16, 8000, 1) => {
                 if !audio.data.len().is_multiple_of(2) {
@@ -1098,7 +1158,7 @@ impl RealtimeSession for GeminiInteractionsSession {
                     pcm16_16k.extend_from_slice(sample);
                     pcm16_16k.extend_from_slice(sample);
                 }
-                base64::engine::general_purpose::STANDARD.encode(&pcm16_16k)
+                Cow::Owned(pcm16_16k)
             }
             (AudioEncoding::G711Ulaw, 8000, 1) => {
                 let samples_8k = crate::audio::g711::decode_ulaw_frame(&audio.data);
@@ -1108,7 +1168,7 @@ impl RealtimeSession for GeminiInteractionsSession {
                     pcm16_16k.extend_from_slice(&le);
                     pcm16_16k.extend_from_slice(&le);
                 }
-                base64::engine::general_purpose::STANDARD.encode(&pcm16_16k)
+                Cow::Owned(pcm16_16k)
             }
             _ => {
                 return Err(RealtimeError::audio(format!(
@@ -1117,7 +1177,16 @@ impl RealtimeSession for GeminiInteractionsSession {
                 )));
             }
         };
-        self.send_audio_base64(&b64).await
+        if pcm_16k.is_empty() {
+            return Ok(());
+        }
+        // Chunk bursts into <= 640-byte (20 ms @ 16 kHz mono PCM16LE) wire frames
+        // with zero buffering latency on smaller chunks.
+        for chunk in pcm_16k.chunks(INPUT_AUDIO_FRAME_BYTES) {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(chunk);
+            self.send_audio_base64(&b64).await?;
+        }
+        Ok(())
     }
 
     async fn send_audio_base64(&self, audio_base64: &str) -> Result<()> {
@@ -1133,30 +1202,25 @@ impl RealtimeSession for GeminiInteractionsSession {
     }
 
     async fn send_tool_response(&self, response: ToolResponse) -> Result<()> {
-        // Peek under the lock first so a failed enqueue (for example during a
-        // mid-tool WebSocket drop right before `recover()`) leaves `call_id`
-        // intact in `pending_calls` for Generation N+1 carry-over.
-        let plan = self.protocol.core.lock().peek_tool_response(&response.call_id)?;
-        let name = match plan {
-            ToolResponsePlan::Send { name } => name,
-            ToolResponsePlan::DropStale => {
-                tracing::debug!(
-                    call_id = %response.call_id,
-                    "dropping stale tool response for interrupted Live Interactions tool call"
-                );
-                return Ok(());
-            }
-        };
+        self.send_tool_response_checked(response).await.map(|_| ())
+    }
 
+    async fn send_tool_response_checked(&self, response: ToolResponse) -> Result<ToolDelivery> {
+        let Some(claim) = self.protocol.claim_tool_send(&response.call_id)? else {
+            return Ok(ToolDelivery::Suppressed);
+        };
         self.send_frame(&ClientFrame::FunctionResult {
             call_id: &response.call_id,
-            name: &name,
+            name: claim.name(),
             is_error: false,
             result: &response.output,
         })
         .await?;
-        self.protocol.core.lock().commit_tool_response_sent(&response.call_id);
-        Ok(())
+        Ok(claim.commit())
+    }
+
+    async fn send_tool_output_checked(&self, response: ToolResponse) -> Result<ToolDelivery> {
+        self.send_tool_response_checked(response).await
     }
 
     async fn begin_activity(&self) -> Result<()> {
