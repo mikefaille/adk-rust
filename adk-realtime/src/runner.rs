@@ -1059,6 +1059,17 @@ impl RealtimeRunner {
         self.supervisor.subscribe_generation()
     }
 
+    /// Subscribe to push transport-liveness projections from the managed supervisor.
+    ///
+    /// Distinguishes `Recovering` (dead/retrying transport) from `GracefulClosing`
+    /// (intentional `complete_silently()`/`suspend_detached()` drain) so downstream
+    /// sinks can gate reconnect comfort noise without polling.
+    pub fn subscribe_liveness(
+        &self,
+    ) -> tokio::sync::watch::Receiver<crate::recovery::TransportLiveness> {
+        self.supervisor.subscribe_liveness()
+    }
+
     /// Continuity classification (`Resumed` vs `Reconnected`) of the active session
     /// generation, or `None` for the initial session.
     ///

@@ -18,7 +18,7 @@ use crate::error::{RealtimeError, Result};
 use crate::events::{ServerEvent, ToolResponse};
 use crate::recovery::{
     RealtimeRecovery, RecoveredSession, RecoveryCause, RecoveryContinuity, RecoveryDisposition,
-    RecoveryPolicy,
+    RecoveryPolicy, TransportLiveness,
 };
 use crate::session::{RealtimeSession, ToolDelivery};
 
@@ -29,6 +29,7 @@ pub(crate) enum TransportStatus {
     Uninitialized,
     Healthy,
     Recovering,
+    GracefulClosing,
     Closed,
     Exhausted,
 }
@@ -1027,21 +1028,44 @@ impl SupervisorCore {
         self.reconnected_epoch.fetch_add(1, Ordering::AcqRel) + 1
     }
 
-    pub fn status(&self) -> TransportStatus {
+    pub fn liveness(&self) -> TransportLiveness {
         match &self.state {
-            ManagedState::Uninitialized => TransportStatus::Uninitialized,
+            ManagedState::Uninitialized => TransportLiveness::Uninitialized,
             ManagedState::Live(live) => match &live.mode {
-                LiveMode::Serving { .. } if live.generation.is_writable() => {
-                    TransportStatus::Healthy
-                }
-                LiveMode::Serving { .. } | LiveMode::Recovering { .. } => {
-                    TransportStatus::Recovering
+                LiveMode::Serving { .. } => match live.generation.phase() {
+                    GenerationPhase::Open => {
+                        if live.generation.session.is_gracefully_ended() {
+                            TransportLiveness::GracefulClosing { generation: live.generation.id }
+                        } else {
+                            TransportLiveness::Healthy { generation: live.generation.id }
+                        }
+                    }
+                    GenerationPhase::GracefulEndPending | GenerationPhase::GracefulEnded => {
+                        TransportLiveness::GracefulClosing { generation: live.generation.id }
+                    }
+                    GenerationPhase::Failed => {
+                        TransportLiveness::Recovering { generation: live.generation.id }
+                    }
+                },
+                LiveMode::Recovering { .. } => {
+                    TransportLiveness::Recovering { generation: live.generation.id }
                 }
             },
             ManagedState::Terminal { reason, .. } => match reason {
-                TerminalReason::ExplicitClose => TransportStatus::Closed,
-                TerminalReason::Exhausted { .. } => TransportStatus::Exhausted,
+                TerminalReason::ExplicitClose => TransportLiveness::Closed,
+                TerminalReason::Exhausted { .. } => TransportLiveness::Exhausted,
             },
+        }
+    }
+
+    pub fn status(&self) -> TransportStatus {
+        match self.liveness() {
+            TransportLiveness::Uninitialized => TransportStatus::Uninitialized,
+            TransportLiveness::Healthy { .. } => TransportStatus::Healthy,
+            TransportLiveness::Recovering { .. } => TransportStatus::Recovering,
+            TransportLiveness::GracefulClosing { .. } => TransportStatus::GracefulClosing,
+            TransportLiveness::Closed => TransportStatus::Closed,
+            TransportLiveness::Exhausted => TransportStatus::Exhausted,
         }
     }
 

@@ -146,7 +146,7 @@ pub use events::{ClientEvent, ServerEvent, ToolCall, ToolResponse};
 pub use model::{BoxedModel, RealtimeModel};
 pub use recovery::{
     DeliveryCertainty, RealtimeRecovery, RecoveredSession, RecoveryCause, RecoveryContext,
-    RecoveryContinuity, RecoveryDisposition, RecoveryPolicy,
+    RecoveryContinuity, RecoveryDisposition, RecoveryPolicy, TransportLiveness,
 };
 pub use runner::RealtimeRunner;
 pub use session::{

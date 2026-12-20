@@ -115,10 +115,63 @@ fn wrap_non_expired_write_error_arc(
     }
 }
 
+pub(super) struct CoreCell {
+    core: tokio::sync::RwLock<SupervisorCore>,
+    liveness_tx: tokio::sync::watch::Sender<crate::recovery::TransportLiveness>,
+}
+
+impl CoreCell {
+    fn new(core: SupervisorCore) -> Self {
+        let (liveness_tx, _) = tokio::sync::watch::channel(core.liveness());
+        Self { core: tokio::sync::RwLock::new(core), liveness_tx }
+    }
+
+    fn subscribe_liveness(
+        &self,
+    ) -> tokio::sync::watch::Receiver<crate::recovery::TransportLiveness> {
+        self.liveness_tx.subscribe()
+    }
+
+    fn sync_liveness(&self, core: &SupervisorCore) {
+        let next = core.liveness();
+        self.liveness_tx.send_if_modified(|cur| {
+            if *cur != next {
+                *cur = next;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    async fn read(&self) -> tokio::sync::RwLockReadGuard<'_, SupervisorCore> {
+        self.core.read().await
+    }
+
+    #[cfg(test)]
+    fn try_read(&self) -> Option<tokio::sync::RwLockReadGuard<'_, SupervisorCore>> {
+        self.core.try_read().ok()
+    }
+
+    async fn write<R>(&self, f: impl FnOnce(&mut SupervisorCore) -> R) -> R {
+        let mut guard = self.core.write().await;
+        let out = f(&mut guard);
+        self.sync_liveness(&guard);
+        out
+    }
+
+    fn try_write<R>(&self, f: impl FnOnce(&mut SupervisorCore) -> R) -> Option<R> {
+        let mut guard = self.core.try_write().ok()?;
+        let out = f(&mut guard);
+        self.sync_liveness(&guard);
+        Some(out)
+    }
+}
+
 /// The algebraic recovery supervisor.
 pub(crate) struct RecoverySupervisor {
     policy: RecoveryPolicy,
-    core: Arc<tokio::sync::RwLock<SupervisorCore>>,
+    core: Arc<CoreCell>,
     reconnected_epoch: Arc<AtomicU64>,
     replacement_lock: Arc<tokio::sync::Mutex<()>>,
     generation_tx: tokio::sync::watch::Sender<u64>,
@@ -135,15 +188,16 @@ impl RecoverySupervisor {
     ) -> Self {
         let (generation_tx, _) = tokio::sync::watch::channel(0);
         let reconnected_epoch = Arc::new(AtomicU64::new(0));
+        let core = SupervisorCore {
+            state: ManagedState::Uninitialized,
+            config: ConfigSnapshot { config: initial_config, revision: 0 },
+            next_generation_id: 0,
+            next_txn_id: 1,
+            reconnected_epoch: Arc::clone(&reconnected_epoch),
+        };
         Self {
             policy,
-            core: Arc::new(tokio::sync::RwLock::new(SupervisorCore {
-                state: ManagedState::Uninitialized,
-                config: ConfigSnapshot { config: initial_config, revision: 0 },
-                next_generation_id: 0,
-                next_txn_id: 1,
-                reconnected_epoch: Arc::clone(&reconnected_epoch),
-            })),
+            core: Arc::new(CoreCell::new(core)),
             reconnected_epoch,
             replacement_lock: Arc::new(tokio::sync::Mutex::new(())),
             generation_tx,
@@ -167,19 +221,20 @@ impl RecoverySupervisor {
         let reconnected_epoch = Arc::new(AtomicU64::new(0));
         let ledger = EpochLedger::new();
         let generation = ledger.bind_generation(0, initial_session, None, 0);
+        let core = SupervisorCore {
+            state: ManagedState::Live(LiveEpoch {
+                generation,
+                ledger,
+                mode: LiveMode::Serving { planned: None },
+            }),
+            config: ConfigSnapshot { config: initial_cfg, revision: 0 },
+            next_generation_id: 1,
+            next_txn_id: 1,
+            reconnected_epoch: Arc::clone(&reconnected_epoch),
+        };
         Self {
             policy,
-            core: Arc::new(tokio::sync::RwLock::new(SupervisorCore {
-                state: ManagedState::Live(LiveEpoch {
-                    generation,
-                    ledger,
-                    mode: LiveMode::Serving { planned: None },
-                }),
-                config: ConfigSnapshot { config: initial_cfg, revision: 0 },
-                next_generation_id: 1,
-                next_txn_id: 1,
-                reconnected_epoch: Arc::clone(&reconnected_epoch),
-            })),
+            core: Arc::new(CoreCell::new(core)),
             reconnected_epoch,
             replacement_lock: Arc::new(tokio::sync::Mutex::new(())),
             generation_tx,
@@ -269,7 +324,7 @@ impl RecoverySupervisor {
         &self,
         session: Arc<dyn RealtimeSession>,
     ) -> Result<SessionGeneration> {
-        let (gen_item, effects) = self.core.write().await.set_initial_session(session)?;
+        let (gen_item, effects) = self.core.write(|c| c.set_initial_session(session)).await?;
         self.execute_effects(effects).await;
         Ok(gen_item)
     }
@@ -277,6 +332,12 @@ impl RecoverySupervisor {
     /// Retrieve a watcher for generation change signals.
     pub(crate) fn subscribe_generation(&self) -> tokio::sync::watch::Receiver<u64> {
         self.generation_tx.subscribe()
+    }
+
+    pub(crate) fn subscribe_liveness(
+        &self,
+    ) -> tokio::sync::watch::Receiver<crate::recovery::TransportLiveness> {
+        self.core.subscribe_liveness()
     }
 
     /// Continuity classification of the currently active session generation, if any.
@@ -378,10 +439,13 @@ impl RecoverySupervisor {
     where
         F: FnOnce(&mut crate::config::RealtimeConfig),
     {
-        let mut core = self.core.write().await;
-        mutate(&mut core.config.config);
-        core.config.revision = core.config.revision.wrapping_add(1);
-        core.config.clone()
+        self.core
+            .write(|core| {
+                mutate(&mut core.config.config);
+                core.config.revision = core.config.revision.wrapping_add(1);
+                core.config.clone()
+            })
+            .await
     }
 
     /// Get coherent configuration and revision snapshot.
@@ -398,18 +462,18 @@ impl RecoverySupervisor {
         let _flight_permit = self.replacement_lock.lock().await;
         let mut candidate_guard = CandidateCleanupGuard::new(new_session.clone());
         let (gen_item, effects) =
-            self.core.write().await.publish_replacement(new_session, expected_revision)?;
+            self.core.write(|c| c.publish_replacement(new_session, expected_revision)).await?;
         candidate_guard.disarm();
         self.execute_effects(effects).await;
         Ok(gen_item)
     }
 
     async fn run_step_on<T>(
-        core_lock: &tokio::sync::RwLock<SupervisorCore>,
+        core_cell: &CoreCell,
         mut step_fn: impl FnMut(&mut SupervisorCore) -> Step<T>,
     ) -> T {
         loop {
-            let wait_gen = match step_fn(&mut *core_lock.write().await) {
+            let wait_gen = match core_cell.write(&mut step_fn).await {
                 Step::Ready(out) => return out,
                 Step::WaitGracefulEnd(g) => g,
             };
@@ -511,11 +575,16 @@ impl RecoverySupervisor {
 
     /// Report a failure in the active session.
     pub(crate) async fn report_failure(&self, report: FailureReport) -> Result<RecoveryOutcome> {
-        let step = self.core.write().await.begin_reactive_recovery(
-            report,
-            tokio::time::Instant::now(),
-            self.policy.deadline(),
-        );
+        let step = self
+            .core
+            .write(|c| {
+                c.begin_reactive_recovery(
+                    report,
+                    tokio::time::Instant::now(),
+                    self.policy.deadline(),
+                )
+            })
+            .await;
         self.resolve_txn(step).await
     }
 
@@ -556,7 +625,7 @@ impl RecoverySupervisor {
         originating_gen: Arc<SessionGeneration>,
         txn: Arc<ReplacementTxn>,
     ) {
-        let core_lock = Arc::clone(&self.core);
+        let core_cell = Arc::clone(&self.core);
         let replacement_lock = Arc::clone(&self.replacement_lock);
         let generation_tx = self.generation_tx.clone();
         let policy = self.policy.clone();
@@ -589,7 +658,7 @@ impl RecoverySupervisor {
                         recovery_impl: None,
                     };
                     let _ =
-                        Self::apply_attempt_result(&core_lock, &generation_tx, &txn, ctx, Err(err))
+                        Self::apply_attempt_result(&core_cell, &generation_tx, &txn, ctx, Err(err))
                             .await;
                     return;
                 }
@@ -613,7 +682,7 @@ impl RecoverySupervisor {
                     expected_revision: None,
                     recovery_impl: Some(recovery_impl),
                 };
-                let _ = Self::apply_attempt_result(&core_lock, &generation_tx, &txn, ctx, Err(err))
+                let _ = Self::apply_attempt_result(&core_cell, &generation_tx, &txn, ctx, Err(err))
                     .await;
                 return;
             }
@@ -654,7 +723,7 @@ impl RecoverySupervisor {
                         recovery_impl: Some(recovery_impl),
                     };
                     let _ = Self::apply_attempt_result(
-                        &core_lock,
+                        &core_cell,
                         &generation_tx,
                         &txn,
                         ctx,
@@ -686,7 +755,7 @@ impl RecoverySupervisor {
                         recovery_impl: Some(recovery_impl),
                     };
                     let _ =
-                        Self::apply_attempt_result(&core_lock, &generation_tx, &txn, ctx, Err(err))
+                        Self::apply_attempt_result(&core_cell, &generation_tx, &txn, ctx, Err(err))
                             .await;
                     return;
                 }
@@ -743,7 +812,7 @@ impl RecoverySupervisor {
                         recovery_impl: Some(recovery_impl),
                     };
                     let _ = Self::apply_attempt_result(
-                        &core_lock,
+                        &core_cell,
                         &generation_tx,
                         &txn,
                         ctx,
@@ -753,7 +822,7 @@ impl RecoverySupervisor {
                     return;
                 }
 
-                let snapshot = core_lock.read().await.config.clone();
+                let snapshot = core_cell.read().await.config.clone();
                 let context = RecoveryContext::new(
                     attempt_nz,
                     phase.cause(),
@@ -782,8 +851,8 @@ impl RecoverySupervisor {
                             expected_revision: None,
                             recovery_impl: Some(recovery_impl),
                         };
-                        let _ = Self::apply_attempt_result(
-                            &core_lock,
+                    let _ = Self::apply_attempt_result(
+                            &core_cell,
                             &generation_tx,
                             &txn,
                             ctx,
@@ -819,8 +888,8 @@ impl RecoverySupervisor {
                             expected_revision: None,
                             recovery_impl: Some(recovery_impl),
                         };
-                        let _ = Self::apply_attempt_result(
-                            &core_lock,
+                    let _ = Self::apply_attempt_result(
+                            &core_cell,
                             &generation_tx,
                             &txn,
                             ctx,
@@ -840,7 +909,7 @@ impl RecoverySupervisor {
                     recovery_impl: Some(recovery_impl),
                 };
                 let transition =
-                    Self::apply_attempt_result(&core_lock, &generation_tx, &txn, ctx, attempt_res)
+                    Self::apply_attempt_result(&core_cell, &generation_tx, &txn, ctx, attempt_res)
                         .await;
 
                 match transition {
@@ -874,7 +943,7 @@ impl RecoverySupervisor {
                                     recovery_impl: Some(recovery_impl),
                                 };
                                 let _ = Self::apply_attempt_result(
-                                    &core_lock,
+                                    &core_cell,
                                     &generation_tx,
                                     &txn,
                                     ctx,
@@ -897,7 +966,7 @@ impl RecoverySupervisor {
                                             recovery_impl: Some(recovery_impl),
                                         };
                                         let _ = Self::apply_attempt_result(
-                                            &core_lock,
+                                            &core_cell,
                                             &generation_tx,
                                             &txn,
                                             ctx,
@@ -916,7 +985,7 @@ impl RecoverySupervisor {
                                             recovery_impl: Some(recovery_impl),
                                         };
                                         let _ = Self::apply_attempt_result(
-                                            &core_lock,
+                                            &core_cell,
                                             &generation_tx,
                                             &txn,
                                             ctx,
@@ -933,7 +1002,7 @@ impl RecoverySupervisor {
             }
 
             let effects =
-                core_lock.write().await.defensive_terminalize_worker(originating_gen.id, &txn);
+                core_cell.write(|c| c.defensive_terminalize_worker(originating_gen.id, &txn)).await;
             Self::execute_worker_effects(&generation_tx, effects, None).await;
         });
     }
@@ -941,7 +1010,7 @@ impl RecoverySupervisor {
     /// Centralized candidate publication/finalization helper executing
     /// [`SupervisorCore::step_attempt_result`] and running returned effects outside locks.
     pub(super) async fn apply_attempt_result(
-        core_lock: &Arc<tokio::sync::RwLock<SupervisorCore>>,
+        core_cell: &Arc<CoreCell>,
         generation_tx: &tokio::sync::watch::Sender<u64>,
         txn: &Arc<ReplacementTxn>,
         ctx: AttemptContext<'_>,
@@ -953,7 +1022,7 @@ impl RecoverySupervisor {
         };
 
         let AttemptDecision { transition, guard_directive, effects } =
-            Self::run_step_on(core_lock, |core| core.step_attempt_result(txn, &ctx, &result)).await;
+            Self::run_step_on(core_cell, |core| core.step_attempt_result(txn, &ctx, &result)).await;
 
         match guard_directive {
             CandidateGuardDirective::None => {}
@@ -975,7 +1044,7 @@ impl RecoverySupervisor {
 
     /// Close the session gracefully and mark supervisor as closed.
     pub(crate) async fn close(&self) -> Result<()> {
-        let effects = self.core.write().await.close_all();
+        let effects = self.core.write(|c| c.close_all()).await;
         self.execute_effects(effects).await;
         Ok(())
     }
@@ -999,64 +1068,87 @@ impl RecoverySupervisor {
     {
         struct PendingGracefulEndGuard {
             generation: Option<Arc<SessionGeneration>>,
+            core: Arc<CoreCell>,
+        }
+        impl PendingGracefulEndGuard {
+            async fn clear_now(mut self) {
+                if let Some(generation) = self.generation.as_ref() {
+                    self.core.write(|_| generation.clear_graceful_end_pending()).await;
+                    self.generation = None;
+                }
+            }
+
+            fn disarm(mut self) {
+                self.generation = None;
+            }
         }
         impl Drop for PendingGracefulEndGuard {
             fn drop(&mut self) {
-                if let Some(generation) = self.generation.take() {
-                    generation.clear_graceful_end_pending();
+                if let Some(generation) = self.generation.take()
+                    && self.core.try_write(|_| generation.clear_graceful_end_pending()).is_none()
+                {
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        let core = Arc::clone(&self.core);
+                        handle.spawn(async move {
+                            core.write(|_| generation.clear_graceful_end_pending()).await;
+                        });
+                    } else {
+                        generation.clear_graceful_end_pending();
+                    }
                 }
             }
         }
 
         let active_arc = {
-            let mut core = self.core.write().await;
-            match &mut core.state {
-                ManagedState::Uninitialized
-                | ManagedState::Live(LiveEpoch { mode: LiveMode::Recovering { .. }, .. }) => {
-                    return Err(RealtimeError::write_failed(
-                        Arc::new(RealtimeError::NotConnected),
-                        DeliveryCertainty::NotAttempted,
-                    ));
-                }
-                ManagedState::Terminal { reason, .. } => {
-                    let cause = terminal_error_projection(reason);
-                    return Err(wrap_non_expired_write_error(
-                        cause,
-                        DeliveryCertainty::NotAttempted,
-                    ));
-                }
-                ManagedState::Live(LiveEpoch {
-                    generation: active,
-                    mode: LiveMode::Serving { .. },
-                    ..
-                }) => {
-                    if !active.is_writable() || !active.begin_graceful_end_pending() {
-                        return Err(RealtimeError::write_failed(
+            self.core
+                .write(|core| match &mut core.state {
+                    ManagedState::Uninitialized
+                    | ManagedState::Live(LiveEpoch { mode: LiveMode::Recovering { .. }, .. }) => {
+                        Err(RealtimeError::write_failed(
                             Arc::new(RealtimeError::NotConnected),
                             DeliveryCertainty::NotAttempted,
-                        ));
+                        ))
                     }
-                    Arc::clone(active)
-                }
-            }
+                    ManagedState::Terminal { reason, .. } => {
+                        let cause = terminal_error_projection(reason);
+                        Err(wrap_non_expired_write_error(cause, DeliveryCertainty::NotAttempted))
+                    }
+                    ManagedState::Live(LiveEpoch {
+                        generation: active,
+                        mode: LiveMode::Serving { .. },
+                        ..
+                    }) => {
+                        if !active.is_writable() || !active.begin_graceful_end_pending() {
+                            return Err(RealtimeError::write_failed(
+                                Arc::new(RealtimeError::NotConnected),
+                                DeliveryCertainty::NotAttempted,
+                            ));
+                        }
+                        Ok(Arc::clone(active))
+                    }
+                })
+                .await?
         };
 
-        let mut rollback_guard =
-            PendingGracefulEndGuard { generation: Some(Arc::clone(&active_arc)) };
+        let rollback_guard = PendingGracefulEndGuard {
+            generation: Some(Arc::clone(&active_arc)),
+            core: Arc::clone(&self.core),
+        };
         match op(Arc::clone(&active_arc.session)).await {
             Ok(true) => {
                 active_arc.commit_graceful_end();
-                rollback_guard.generation = None;
-                let effects = self.core.write().await.cancel_planned_for_generation(active_arc.id);
+                rollback_guard.disarm();
+                let effects =
+                    self.core.write(|c| c.cancel_planned_for_generation(active_arc.id)).await;
                 self.execute_effects(effects).await;
                 Ok(true)
             }
             Ok(false) => {
-                drop(rollback_guard);
+                rollback_guard.clear_now().await;
                 Ok(false)
             }
             Err(err) => {
-                drop(rollback_guard);
+                rollback_guard.clear_now().await;
                 Err(wrap_non_expired_write_error(err, DeliveryCertainty::Indeterminate))
             }
         }
@@ -1066,7 +1158,7 @@ impl RecoverySupervisor {
     /// has been drained to EOF. Returns `true` when this call transitioned
     /// `gen_id` into `Terminal`.
     pub(crate) async fn finalize_graceful_end(&self, gen_id: u64) -> bool {
-        let (finalized, effects) = self.core.write().await.finalize_graceful_end(gen_id);
+        let (finalized, effects) = self.core.write(|c| c.finalize_graceful_end(gen_id)).await;
         self.execute_effects(effects).await;
         finalized
     }
