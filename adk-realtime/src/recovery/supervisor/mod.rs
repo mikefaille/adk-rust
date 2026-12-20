@@ -217,7 +217,9 @@ impl RecoverySupervisor {
 
     /// Static effect interpreter used inside spawned replacement workers.
     async fn execute_worker_effects(
+        core_lock: &Arc<tokio::sync::RwLock<SupervisorCore>>,
         generation_tx: &tokio::sync::watch::Sender<u64>,
+        liveness_tx: &tokio::sync::watch::Sender<crate::recovery::TransportLiveness>,
         effects: Vec<SupervisorEffect>,
         mut candidate_guard: Option<CandidateCleanupGuard>,
     ) {
@@ -251,6 +253,8 @@ impl RecoverySupervisor {
                 }
             }
         }
+        let core = core_lock.read().await;
+        Self::sync_liveness(&core, liveness_tx);
     }
 
     /// Install the initial session (generation 0).
@@ -423,11 +427,16 @@ impl RecoverySupervisor {
         let mut candidate_guard = CandidateCleanupGuard::new(new_session_arc.clone());
 
         let (generation, effects) = loop {
-            let step = self.core.write().await.try_commit_resumption(
-                current_active_id,
-                &queued_snapshot,
-                &new_session_arc,
-            );
+            let step = {
+                let mut core = self.core.write().await;
+                let out = core.try_commit_resumption(
+                    current_active_id,
+                    &queued_snapshot,
+                    &new_session_arc,
+                );
+                Self::sync_liveness(&core, &self.liveness_tx);
+                out
+            };
             match step {
                 ResumptionStep::WaitGracefulEnd(pending_active) => {
                     pending_active.wait_graceful_end_pending().await;
@@ -449,12 +458,17 @@ impl RecoverySupervisor {
         cause: RecoveryCause,
     ) -> Result<RecoveryOutcome> {
         let (txn, mut outcome_rx, effects) = loop {
-            let step = self.core.write().await.begin_planned_replacement(
-                report_generation,
-                cause.clone(),
-                tokio::time::Instant::now(),
-                self.policy.deadline(),
-            );
+            let step = {
+                let mut core = self.core.write().await;
+                let out = core.begin_planned_replacement(
+                    report_generation,
+                    cause.clone(),
+                    tokio::time::Instant::now(),
+                    self.policy.deadline(),
+                );
+                Self::sync_liveness(&core, &self.liveness_tx);
+                out
+            };
             match step {
                 PlannedStep::WaitGracefulEnd(wait_gen) => {
                     wait_gen.wait_graceful_end_pending().await;
@@ -472,11 +486,16 @@ impl RecoverySupervisor {
 
     /// Report a failure in the active session.
     pub(crate) async fn report_failure(&self, report: FailureReport) -> Result<RecoveryOutcome> {
-        let step = self.core.write().await.begin_reactive_recovery(
-            report,
-            tokio::time::Instant::now(),
-            self.policy.deadline(),
-        );
+        let step = {
+            let mut core = self.core.write().await;
+            let out = core.begin_reactive_recovery(
+                report,
+                tokio::time::Instant::now(),
+                self.policy.deadline(),
+            );
+            Self::sync_liveness(&core, &self.liveness_tx);
+            out
+        };
         let (txn, mut outcome_rx, effects) = match step {
             ReactiveStep::Immediate(res) => return res,
             ReactiveStep::AwaitTxn { txn, outcome_rx, effects } => (txn, outcome_rx, effects),
@@ -526,6 +545,7 @@ impl RecoverySupervisor {
         let core_lock = Arc::clone(&self.core);
         let replacement_lock = Arc::clone(&self.replacement_lock);
         let generation_tx = self.generation_tx.clone();
+        let liveness_tx = self.liveness_tx.clone();
         let policy = self.policy.clone();
         #[cfg(any(test, feature = "recovery-test-utils"))]
         let test_recovery_barrier = Arc::clone(&self.test_recovery_barrier);
@@ -555,9 +575,15 @@ impl RecoverySupervisor {
                         expected_revision: None,
                         recovery_impl: None,
                     };
-                    let _ =
-                        Self::apply_attempt_result(&core_lock, &generation_tx, &txn, ctx, Err(err))
-                            .await;
+                    let _ = Self::apply_attempt_result(
+                        &core_lock,
+                        &generation_tx,
+                        &liveness_tx,
+                        &txn,
+                        ctx,
+                        Err(err),
+                    )
+                    .await;
                     return;
                 }
             };
@@ -580,8 +606,15 @@ impl RecoverySupervisor {
                     expected_revision: None,
                     recovery_impl: Some(recovery_impl),
                 };
-                let _ = Self::apply_attempt_result(&core_lock, &generation_tx, &txn, ctx, Err(err))
-                    .await;
+                let _ = Self::apply_attempt_result(
+                    &core_lock,
+                    &generation_tx,
+                    &liveness_tx,
+                    &txn,
+                    ctx,
+                    Err(err),
+                )
+                .await;
                 return;
             }
 
@@ -623,6 +656,7 @@ impl RecoverySupervisor {
                     let _ = Self::apply_attempt_result(
                         &core_lock,
                         &generation_tx,
+                        &liveness_tx,
                         &txn,
                         ctx,
                         Err(RealtimeError::SessionClosed),
@@ -652,9 +686,15 @@ impl RecoverySupervisor {
                         expected_revision: None,
                         recovery_impl: Some(recovery_impl),
                     };
-                    let _ =
-                        Self::apply_attempt_result(&core_lock, &generation_tx, &txn, ctx, Err(err))
-                            .await;
+                    let _ = Self::apply_attempt_result(
+                        &core_lock,
+                        &generation_tx,
+                        &liveness_tx,
+                        &txn,
+                        ctx,
+                        Err(err),
+                    )
+                    .await;
                     return;
                 }
 
@@ -712,6 +752,7 @@ impl RecoverySupervisor {
                     let _ = Self::apply_attempt_result(
                         &core_lock,
                         &generation_tx,
+                        &liveness_tx,
                         &txn,
                         ctx,
                         Err(RealtimeError::Timeout(msg)),
@@ -752,6 +793,7 @@ impl RecoverySupervisor {
                         let _ = Self::apply_attempt_result(
                             &core_lock,
                             &generation_tx,
+                            &liveness_tx,
                             &txn,
                             ctx,
                             Err(RealtimeError::SessionClosed),
@@ -789,6 +831,7 @@ impl RecoverySupervisor {
                         let _ = Self::apply_attempt_result(
                             &core_lock,
                             &generation_tx,
+                            &liveness_tx,
                             &txn,
                             ctx,
                             Err(RealtimeError::Timeout(msg)),
@@ -806,9 +849,15 @@ impl RecoverySupervisor {
                     expected_revision: Some(snapshot.revision),
                     recovery_impl: Some(recovery_impl),
                 };
-                let transition =
-                    Self::apply_attempt_result(&core_lock, &generation_tx, &txn, ctx, attempt_res)
-                        .await;
+                let transition = Self::apply_attempt_result(
+                    &core_lock,
+                    &generation_tx,
+                    &liveness_tx,
+                    &txn,
+                    ctx,
+                    attempt_res,
+                )
+                .await;
 
                 match transition {
                     AttemptTransition::Published
@@ -843,6 +892,7 @@ impl RecoverySupervisor {
                                 let _ = Self::apply_attempt_result(
                                     &core_lock,
                                     &generation_tx,
+                                    &liveness_tx,
                                     &txn,
                                     ctx,
                                     Err(RealtimeError::Timeout(msg)),
@@ -866,6 +916,7 @@ impl RecoverySupervisor {
                                         let _ = Self::apply_attempt_result(
                                             &core_lock,
                                             &generation_tx,
+                                            &liveness_tx,
                                             &txn,
                                             ctx,
                                             Err(RealtimeError::SessionClosed),
@@ -885,6 +936,7 @@ impl RecoverySupervisor {
                                         let _ = Self::apply_attempt_result(
                                             &core_lock,
                                             &generation_tx,
+                                            &liveness_tx,
                                             &txn,
                                             ctx,
                                             Err(RealtimeError::Timeout(msg)),
@@ -899,9 +951,14 @@ impl RecoverySupervisor {
                 }
             }
 
-            let effects =
-                core_lock.write().await.defensive_terminalize_worker(originating_gen.id, &txn);
-            Self::execute_worker_effects(&generation_tx, effects, None).await;
+            let effects = {
+                let mut core = core_lock.write().await;
+                let effects = core.defensive_terminalize_worker(originating_gen.id, &txn);
+                Self::sync_liveness(&core, &liveness_tx);
+                effects
+            };
+            Self::execute_worker_effects(&core_lock, &generation_tx, &liveness_tx, effects, None)
+                .await;
         });
     }
 
@@ -910,6 +967,7 @@ impl RecoverySupervisor {
     pub(super) async fn apply_attempt_result(
         core_lock: &Arc<tokio::sync::RwLock<SupervisorCore>>,
         generation_tx: &tokio::sync::watch::Sender<u64>,
+        liveness_tx: &tokio::sync::watch::Sender<crate::recovery::TransportLiveness>,
         txn: &Arc<ReplacementTxn>,
         ctx: AttemptContext<'_>,
         result: Result<RecoveredSession>,
@@ -920,7 +978,12 @@ impl RecoverySupervisor {
         };
 
         let (transition, guard_directive, effects) = loop {
-            let step = core_lock.write().await.step_attempt_result(txn, &ctx, &result);
+            let step = {
+                let mut core = core_lock.write().await;
+                let step = core.step_attempt_result(txn, &ctx, &result);
+                Self::sync_liveness(&core, liveness_tx);
+                step
+            };
             match step {
                 AttemptStep::WaitGracefulEnd(pending_active) => {
                     pending_active.wait_graceful_end_pending().await;
@@ -945,7 +1008,14 @@ impl RecoverySupervisor {
             }
         }
 
-        Self::execute_worker_effects(generation_tx, effects, candidate_guard).await;
+        Self::execute_worker_effects(
+            core_lock,
+            generation_tx,
+            liveness_tx,
+            effects,
+            candidate_guard,
+        )
+        .await;
         transition
     }
 
@@ -986,16 +1056,19 @@ impl RecoverySupervisor {
         impl Drop for PendingGracefulEndGuard {
             fn drop(&mut self) {
                 if let Some(generation) = self.generation.take() {
-                    generation.clear_graceful_end_pending();
-                    if let Ok(core_guard) = self.core.try_read() {
+                    if let Ok(core_guard) = self.core.try_write() {
+                        generation.clear_graceful_end_pending();
                         RecoverySupervisor::sync_liveness(&core_guard, &self.liveness_tx);
                     } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
                         let core = Arc::clone(&self.core);
                         let liveness_tx = self.liveness_tx.clone();
                         handle.spawn(async move {
-                            let core_guard = core.read().await;
+                            let core_guard = core.write().await;
+                            generation.clear_graceful_end_pending();
                             RecoverySupervisor::sync_liveness(&core_guard, &liveness_tx);
                         });
+                    } else {
+                        generation.clear_graceful_end_pending();
                     }
                 }
             }

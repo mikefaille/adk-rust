@@ -1850,6 +1850,8 @@ async fn apply_attempt_result_waits_for_graceful_end_pending_and_refuses_prematu
         reconnected_epoch: Arc::new(AtomicU64::new(0)),
     }));
     let (generation_tx, generation_rx) = tokio::sync::watch::channel(1u64);
+    let (liveness_tx, _liveness_rx) =
+        tokio::sync::watch::channel(crate::recovery::TransportLiveness::Uninitialized);
 
     let core_task = Arc::clone(&core_lock);
     let txn_task = Arc::clone(&txn);
@@ -1866,6 +1868,7 @@ async fn apply_attempt_result_waits_for_graceful_end_pending_and_refuses_prematu
         RecoverySupervisor::apply_attempt_result(
             &core_task,
             &generation_tx,
+            &liveness_tx,
             &txn_task,
             ctx,
             Ok(RecoveredSession::new(cand_dyn, RecoveryContinuity::Resumed)),
@@ -2203,7 +2206,14 @@ proptest! {
 
 #[tokio::test]
 async fn liveness_watch_tracks_serving_recovering_graceful_closing_and_rollback() {
-    let initial_session = Arc::new(StubSession::new("gen-0"));
+    let entered_notify = Arc::new(tokio::sync::Notify::new());
+    let unblock_notify = Arc::new(tokio::sync::Notify::new());
+    let mock_rec = Arc::new(BarrierRecovery {
+        entered_notify: Arc::clone(&entered_notify),
+        unblock_notify: Arc::clone(&unblock_notify),
+    });
+
+    let initial_session = Arc::new(StubSession::new("gen-0").with_recovery(mock_rec));
     let policy = RecoveryPolicy::default()
         .with_max_attempts(NonZeroU32::new(3).unwrap())
         .with_deadline(Duration::from_secs(5));
@@ -2214,10 +2224,49 @@ async fn liveness_watch_tracks_serving_recovering_graceful_closing_and_rollback(
     let mut rx = supervisor.subscribe_liveness();
     assert_eq!(*rx.borrow(), crate::recovery::TransportLiveness::Healthy { generation: 0 });
 
-    // Graceful closing then rollback on failure.
-    // Force complete_silently() to fail by using a session that returns Err.
-    // We can't easily inject failure here with StubSession; just verify close() reaches Closed.
+    // Healthy(0) -> Recovering(0) -> Healthy(1)
+    let sup_clone = Arc::clone(&supervisor);
+    let handle = tokio::spawn(async move {
+        let report = FailureReport { generation: 0, cause: RecoveryCause::UnexpectedEof };
+        sup_clone.report_failure(report).await
+    });
+    entered_notify.notified().await;
+    // wait until we observe Recovering
+    for _ in 0..20 {
+        if matches!(*rx.borrow(), crate::recovery::TransportLiveness::Recovering { generation: 0 })
+        {
+            break;
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(200), rx.changed()).await;
+    }
+    assert_eq!(*rx.borrow(), crate::recovery::TransportLiveness::Recovering { generation: 0 });
+    unblock_notify.notify_one();
+    let res = handle.await.unwrap();
+    assert!(res.is_ok(), "report_failure should recover: {:?}", res);
+    for _ in 0..20 {
+        if matches!(*rx.borrow(), crate::recovery::TransportLiveness::Healthy { generation: 1 }) {
+            break;
+        }
+        let _ = tokio::time::timeout(Duration::from_millis(200), rx.changed()).await;
+    }
+    assert_eq!(*rx.borrow(), crate::recovery::TransportLiveness::Healthy { generation: 1 });
+
+    // GracefulClosing rollback on Ok(false)
+    let ok = supervisor.complete_silently().await.unwrap();
+    assert!(!ok);
+    assert_eq!(
+        supervisor.status().await,
+        crate::recovery::supervisor::core::TransportStatus::Healthy
+    );
+    assert_eq!(*rx.borrow(), crate::recovery::TransportLiveness::Healthy { generation: 1 });
+
+    // Closed terminal
     supervisor.close().await.unwrap();
-    rx.changed().await.unwrap();
+    for _ in 0..10 {
+        if *rx.borrow() == crate::recovery::TransportLiveness::Closed {
+            break;
+        }
+        let _ = rx.changed().await;
+    }
     assert_eq!(*rx.borrow(), crate::recovery::TransportLiveness::Closed);
 }
