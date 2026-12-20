@@ -256,8 +256,10 @@ impl AvatarProvider for HeyGenProvider {
                 Cow::Borrowed(aligned_slice)
             } else {
                 let fallback: Vec<i16> = audio
-                    .chunks_exact(2)
-                    .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&chunk| i16::from_le_bytes(chunk))
                     .collect();
                 Cow::Owned(fallback)
             }
@@ -265,8 +267,10 @@ impl AvatarProvider for HeyGenProvider {
             #[cfg(not(target_endian = "little"))]
             {
                 let samples: Vec<i16> = audio
-                    .chunks_exact(2)
-                    .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&chunk| i16::from_le_bytes(chunk))
                     .collect();
                 Cow::Owned(samples)
             }
@@ -368,7 +372,9 @@ impl AvatarProvider for HeyGenProvider {
             Err(e) => {
                 tracing::warn!(
                     session_id = %session_id,
-                    error = %e,
+                    is_timeout = e.is_timeout(),
+                    is_connect = e.is_connect(),
+                    status = ?e.status().map(|s| s.as_u16()),
                     "heygen: stop session API request failed"
                 );
             }
