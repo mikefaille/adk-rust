@@ -2190,6 +2190,49 @@ async fn promoted_planned_rotation_with_expired_cause_preserves_interaction_expi
     let _ = planned_task.await;
 }
 
+#[tokio::test]
+async fn pre_transport_refusals_do_not_poison_healthy_supervisor() {
+    struct FatalWriteRecovery;
+    #[async_trait]
+    impl RealtimeRecovery for FatalWriteRecovery {
+        fn classify(&self, _cause: &RecoveryCause) -> RecoveryDisposition {
+            RecoveryDisposition::Fatal
+        }
+        async fn recover(&self, _ctx: RecoveryContext<'_>) -> Result<RecoveredSession> {
+            panic!("pre-transport refusal must never trigger recovery");
+        }
+    }
+
+    let policy = RecoveryPolicy::default();
+    let config = Arc::new(tokio::sync::RwLock::new(crate::config::RealtimeConfig::default()));
+    let session = Arc::new(StubSession::new("gen-0").with_recovery(Arc::new(FatalWriteRecovery)));
+    let supervisor = RecoverySupervisor::with_initial_session(policy, config, session);
+    let liveness = supervisor.subscribe_liveness();
+    assert_eq!(*liveness.borrow(), crate::recovery::TransportLiveness::Healthy { generation: 0 });
+
+    for refusal in [
+        RealtimeError::config("duplex mid-session text unsupported"),
+        RealtimeError::audio("odd pcm16 byte length"),
+    ] {
+        let err = supervisor
+            .invoke_write_scoped(None, move |_| async move { Err::<(), _>(refusal) })
+            .await
+            .unwrap_err();
+        assert_eq!(err.delivery_certainty(), Some(DeliveryCertainty::NotAttempted));
+        assert!(err.is_pre_transport_refusal(), "got {err:?}");
+        assert_eq!(supervisor.status().await, TransportStatus::Healthy);
+        assert_eq!(
+            *liveness.borrow(),
+            crate::recovery::TransportLiveness::Healthy { generation: 0 }
+        );
+    }
+
+    // Subsequent valid writes succeed on the same generation.
+    let res = supervisor.invoke_write_scoped(None, |_| async { Ok(42usize) }).await.unwrap();
+    assert_eq!(res, Some(42));
+    assert_eq!(supervisor.get_active_generation().await.unwrap().id, 0);
+}
+
 // --- Proptest algebraic state-machine law suites ---
 
 fn arb_gen_event() -> impl Strategy<Value = GenerationEvent> {

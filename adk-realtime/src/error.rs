@@ -300,6 +300,37 @@ impl RealtimeError {
         }
     }
 
+    /// Returns true if this error is a local pre-transport validation refusal
+    /// (`ConfigError` or `AudioFormatError`) rejected before touching the wire.
+    ///
+    /// Because zero bytes reached the provider transport, the managed supervisor
+    /// returns [`DeliveryCertainty::NotAttempted`] without triggering failure
+    /// recovery or poisoning a healthy session.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use adk_realtime::{DeliveryCertainty, RealtimeError};
+    /// use std::sync::Arc;
+    ///
+    /// assert!(RealtimeError::config("unsupported").is_pre_transport_refusal());
+    /// assert!(RealtimeError::audio("odd pcm16 length").is_pre_transport_refusal());
+    /// assert!(!RealtimeError::connection("reset").is_pre_transport_refusal());
+    /// assert!(RealtimeError::write_failed(
+    ///     Arc::new(RealtimeError::config("unsupported")),
+    ///     DeliveryCertainty::NotAttempted,
+    /// ).is_pre_transport_refusal());
+    /// ```
+    pub fn is_pre_transport_refusal(&self) -> bool {
+        match self {
+            Self::ConfigError(_) | Self::AudioFormatError(_) => true,
+            Self::WriteFailed { error, certainty: DeliveryCertainty::NotAttempted } => {
+                error.is_pre_transport_refusal()
+            }
+            _ => false,
+        }
+    }
+
     /// Returns true if this error represents a low-level, conservative transport reset fact
     /// (such as a TCP connection reset, broken pipe, or connection aborted).
     ///
@@ -512,5 +543,30 @@ mod tests {
             assert_eq!(native.kind(), "livekit_native");
             assert!(!native.kind().contains(secret));
         }
+    }
+
+    #[test]
+    fn pre_transport_refusal_classification() {
+        assert!(RealtimeError::config("bad").is_pre_transport_refusal());
+        assert!(RealtimeError::audio("odd").is_pre_transport_refusal());
+        assert!(
+            RealtimeError::write_failed(
+                Arc::new(RealtimeError::config("bad")),
+                DeliveryCertainty::NotAttempted,
+            )
+            .is_pre_transport_refusal()
+        );
+        assert!(
+            !RealtimeError::write_failed(
+                Arc::new(RealtimeError::config("bad")),
+                DeliveryCertainty::Indeterminate,
+            )
+            .is_pre_transport_refusal()
+        );
+        assert!(!RealtimeError::connection("reset").is_pre_transport_refusal());
+        assert!(!RealtimeError::NotQuiescent.is_pre_transport_refusal());
+        assert!(!RealtimeError::InteractionExpired.is_pre_transport_refusal());
+        assert!(!RealtimeError::protocol("bad json").is_pre_transport_refusal());
+        assert!(!RealtimeError::AuthError("401".into()).is_pre_transport_refusal());
     }
 }

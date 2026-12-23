@@ -22,6 +22,145 @@ use crate::recovery::supervisor::parse_duration_string;
 
 use super::super::normalize_model_id;
 
+/// Closed model capability profile for Gemini Live Interactions.
+///
+/// Encloses model-specific validation, thinking-default, mid-session input,
+/// mutation, and keepalive rules in one algebraic sum type parsed once at
+/// model/session construction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InteractionsModelProfile {
+    /// `models/gemini-live-1` (turn-based GA Live Interactions).
+    Live1,
+    /// `models/gemini-live-duplex-1` (full-duplex continuous-audio Live Interactions).
+    LiveDuplex1,
+    /// Forward-compatible fallback for unrecognized or future Live Interactions models.
+    Other,
+}
+
+impl InteractionsModelProfile {
+    /// Classify a bare (`"gemini-live-duplex-1"`) or resource-prefixed
+    /// (`"models/gemini-live-duplex-1"`) model identifier once at construction.
+    pub fn from_model_id(model_id: &str) -> Self {
+        let bare = model_id
+            .strip_prefix("models/")
+            .or_else(|| model_id.rsplit_once("/models/").map(|(_, name)| name))
+            .unwrap_or(model_id);
+        match bare {
+            "gemini-live-1" => Self::Live1,
+            "gemini-live-duplex-1" => Self::LiveDuplex1,
+            _ => Self::Other,
+        }
+    }
+
+    /// Parse and validate `config.extra.thinking_level` for this model profile.
+    ///
+    /// Returns `(wire_thinking_level, thinking_active)`:
+    /// - On [`Self::LiveDuplex1`], `"minimal"` is rejected with [`RealtimeError::ConfigError`]
+    ///   and omitting `thinking_level` defaults server-side to `"medium"` (`thinking_active == true`).
+    /// - On [`Self::Live1`] and [`Self::Other`], omitting `thinking_level` defaults to
+    ///   `"minimal"` (`thinking_active == false`).
+    pub fn resolve_thinking(&self, config: &RealtimeConfig) -> Result<(Option<String>, bool)> {
+        let Some(raw) = config.extra.as_ref().and_then(|extra| extra.get("thinking_level")) else {
+            return Ok((None, matches!(self, Self::LiveDuplex1)));
+        };
+        let Some(text) = raw.as_str() else {
+            return Err(RealtimeError::config("extra.thinking_level must be a string"));
+        };
+        let lower = text.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "minimal" => {
+                if matches!(self, Self::LiveDuplex1) {
+                    return Err(RealtimeError::config(
+                        "gemini-live-duplex-1 does not support thinking_level 'minimal'; omit thinking_level (defaults to 'medium') or use low, medium, or high",
+                    ));
+                }
+                Ok((Some(lower), false))
+            }
+            "low" | "medium" | "high" => Ok((Some(lower), true)),
+            other => Err(RealtimeError::config(format!(
+                "unsupported thinking_level '{other}'; expected minimal, low, medium, or high"
+            ))),
+        }
+    }
+
+    /// Validate a [`RealtimeConfig`] against this model profile's Live Interactions rules.
+    pub fn validate_config(&self, config: &RealtimeConfig) -> Result<()> {
+        if config.affective_dialog == Some(true) {
+            return Err(RealtimeError::config(
+                "Live Interactions does not support affective_dialog; omit affective_dialog or set it to false",
+            ));
+        }
+        if let Some(store_val) = config.extra.as_ref().and_then(|extra| extra.get("store")) {
+            match store_val.as_bool() {
+                Some(false) => {}
+                Some(true) => {
+                    return Err(RealtimeError::config(
+                        "Live Interactions does not support store: true; omit store or set it to false",
+                    ));
+                }
+                None => {
+                    return Err(RealtimeError::config("extra.store must be a boolean"));
+                }
+            }
+        }
+        let _ = self.resolve_thinking(config)?;
+        if let Some(vad) = &config.turn_detection
+            && vad.mode == VadMode::None
+        {
+            if matches!(self, Self::LiveDuplex1) {
+                return Err(RealtimeError::config(
+                    "gemini-live-duplex-1 does not support manual VAD (VadMode::None); use automatic server VAD",
+                ));
+            }
+            if vad.start_of_speech_sensitivity.is_some()
+                || vad.end_of_speech_sensitivity.is_some()
+                || vad.prefix_padding_ms.is_some()
+                || vad.silence_duration_ms.is_some()
+            {
+                return Err(RealtimeError::config(
+                    "manual VAD (VadMode::None) cannot be combined with automatic VAD tuning fields",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether this model permits mid-session discrete `input` WebSocket turns
+    /// (`send_text` / `ClientEvent::Message`).
+    ///
+    /// [`Self::LiveDuplex1`] rejects mid-session discrete `input` turns (create-time
+    /// `extra.input` + `input_mode: "silent"` remains supported).
+    pub const fn supports_mid_session_input(self) -> bool {
+        !matches!(self, Self::LiveDuplex1)
+    }
+
+    /// Default direct-WebSocket zero-PCM silence keepalive interval for this model.
+    pub const fn default_silence_keepalive(self) -> Option<Duration> {
+        match self {
+            Self::LiveDuplex1 => Some(Duration::from_millis(200)),
+            Self::Live1 | Self::Other => None,
+        }
+    }
+
+    /// Whether an API-key session can apply the requested instruction/tool edit
+    /// in place via `interaction.update` rather than requiring session resumption.
+    pub const fn can_mutate_in_place(
+        self,
+        instruction_changed: bool,
+        tools_changed: bool,
+        thinking_active: bool,
+        started_with_tools: bool,
+    ) -> bool {
+        if matches!(self, Self::LiveDuplex1) && instruction_changed {
+            return false;
+        }
+        if thinking_active && !started_with_tools && tools_changed {
+            return false;
+        }
+        true
+    }
+}
+
 /// Zero-payload outbound session-lifecycle control frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ControlFrame {
@@ -412,6 +551,11 @@ struct WireUsage {
     input_tokens_by_modality: Option<Vec<WireModalityTokens>>,
     output_tokens_by_modality: Option<Vec<WireModalityTokens>>,
     cached_tokens_by_modality: Option<Vec<WireModalityTokens>>,
+
+    total_audio_seconds: Option<u32>,
+    audio_seconds: Option<u32>,
+    total_audio_video_seconds: Option<u32>,
+    audio_video_seconds: Option<u32>,
 }
 
 impl WireUsage {
@@ -435,10 +579,14 @@ impl WireUsage {
             self.total_thought_tokens.or(self.thought_tokens).or(self.thoughts_token_count);
         let tool_use_prompt_token_count =
             self.total_tool_use_tokens.or(self.tool_use_prompt_token_count);
+        let audio_seconds = self.total_audio_seconds.or(self.audio_seconds);
+        let audio_video_seconds = self.total_audio_video_seconds.or(self.audio_video_seconds);
 
         if prompt_token_count.is_none()
             && response_token_count.is_none()
             && total_token_count.is_none()
+            && audio_seconds.is_none()
+            && audio_video_seconds.is_none()
         {
             return None;
         }
@@ -454,6 +602,8 @@ impl WireUsage {
             response_tokens_details: Self::convert_modalities(self.output_tokens_by_modality),
             cache_tokens_details: Self::convert_modalities(self.cached_tokens_by_modality),
             tool_use_prompt_tokens_details: None,
+            audio_seconds,
+            audio_video_seconds,
             cumulative,
         })
     }
@@ -462,6 +612,27 @@ impl WireUsage {
 #[derive(Debug, Default, Deserialize)]
 pub(super) struct WireCreateResponse {
     pub id: Option<String>,
+}
+
+/// Request body for `POST /v1beta/interactions/{id}/auth_tokens`.
+#[derive(Debug, Serialize)]
+pub(super) struct CreateAuthTokenRequest<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expire_time: Option<&'a str>,
+}
+
+/// Response body for `POST /v1beta/interactions/{id}/auth_tokens`.
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct WireAuthTokenResponse {
+    pub name: Option<String>,
+    pub token: Option<String>,
+    pub auth_token: Option<String>,
+}
+
+impl WireAuthTokenResponse {
+    pub(super) fn into_token(self) -> Option<String> {
+        self.name.or(self.token).or(self.auth_token).filter(|value| !value.trim().is_empty())
+    }
 }
 
 impl ServerFrame {
@@ -628,53 +799,6 @@ pub(super) fn decode_audio_base64(data_b64: &str) -> Result<Vec<u8>> {
         .map_err(|e| RealtimeError::protocol(format!("invalid audio base64: {e}")))
 }
 
-pub(super) fn validate_config(config: &RealtimeConfig) -> Result<()> {
-    if config.affective_dialog == Some(true) {
-        return Err(RealtimeError::config(
-            "Live Interactions does not support affective_dialog; omit affective_dialog or set it to false",
-        ));
-    }
-    let _ = extract_thinking_level(config)?;
-    if let Some(vad) = &config.turn_detection
-        && vad.mode == VadMode::None
-        && (vad.start_of_speech_sensitivity.is_some()
-            || vad.end_of_speech_sensitivity.is_some()
-            || vad.prefix_padding_ms.is_some()
-            || vad.silence_duration_ms.is_some())
-    {
-        return Err(RealtimeError::config(
-            "manual VAD (VadMode::None) cannot be combined with automatic VAD tuning fields",
-        ));
-    }
-    Ok(())
-}
-
-pub(super) fn extract_thinking_level(config: &RealtimeConfig) -> Result<Option<String>> {
-    let Some(extra) = &config.extra else {
-        return Ok(None);
-    };
-    let Some(raw) = extra.get("thinking_level") else {
-        return Ok(None);
-    };
-    let Some(text) = raw.as_str() else {
-        return Err(RealtimeError::config("extra.thinking_level must be a string"));
-    };
-    let lower = text.trim().to_ascii_lowercase();
-    match lower.as_str() {
-        "minimal" | "low" | "medium" | "high" => Ok(Some(lower)),
-        other => Err(RealtimeError::config(format!(
-            "unsupported thinking_level '{other}'; expected minimal, low, medium, or high"
-        ))),
-    }
-}
-
-pub(super) fn is_thinking_active(config: &RealtimeConfig) -> bool {
-    matches!(
-        extract_thinking_level(config).ok().flatten().as_deref(),
-        Some("low" | "medium" | "high")
-    )
-}
-
 pub(super) fn compile_interactions_tools(
     tools: Option<&[ToolDefinition]>,
 ) -> Result<Vec<InteractionTool>> {
@@ -715,14 +839,10 @@ pub(super) fn build_create_request_dto(
     model: &str,
     config: &RealtimeConfig,
 ) -> Result<CreateInteractionRequest> {
-    validate_config(config)?;
+    let profile = InteractionsModelProfile::from_model_id(model);
+    profile.validate_config(config)?;
 
-    let store = config
-        .extra
-        .as_ref()
-        .and_then(|e| e.get("store"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let store = false;
 
     let (input, input_mode) = if let Some(extra) = &config.extra
         && let Some(seeded) = extra.get("input")
@@ -734,7 +854,7 @@ pub(super) fn build_create_request_dto(
     };
 
     let tools = compile_interactions_tools(config.tools.as_deref())?;
-    let thinking_level = extract_thinking_level(config)?;
+    let (thinking_level, _) = profile.resolve_thinking(config)?;
 
     let language = config.language.as_ref().map(|l| l.as_str().to_string()).or_else(|| {
         config
@@ -1077,5 +1197,106 @@ mod tests {
             ServerFrame::parse(r#"{"event_type":"interaction.canceled"}"#).unwrap(),
             ServerFrame::Terminal { kind: ServerTerminalKind::Cancelled, .. }
         ));
+    }
+
+    #[test]
+    fn model_profile_encloses_duplex_and_live_1_rules() {
+        assert_eq!(
+            InteractionsModelProfile::from_model_id("gemini-live-1"),
+            InteractionsModelProfile::Live1
+        );
+        assert_eq!(
+            InteractionsModelProfile::from_model_id("models/gemini-live-1"),
+            InteractionsModelProfile::Live1
+        );
+        assert_eq!(
+            InteractionsModelProfile::from_model_id("gemini-live-duplex-1"),
+            InteractionsModelProfile::LiveDuplex1
+        );
+        assert_eq!(
+            InteractionsModelProfile::from_model_id("models/gemini-live-duplex-1"),
+            InteractionsModelProfile::LiveDuplex1
+        );
+        assert_eq!(
+            InteractionsModelProfile::from_model_id("models/gemini-future-live"),
+            InteractionsModelProfile::Other
+        );
+
+        let default_cfg = RealtimeConfig::default();
+        assert_eq!(
+            InteractionsModelProfile::Live1.resolve_thinking(&default_cfg).unwrap(),
+            (None, false)
+        );
+        assert_eq!(
+            InteractionsModelProfile::LiveDuplex1.resolve_thinking(&default_cfg).unwrap(),
+            (None, true)
+        );
+        assert_eq!(
+            InteractionsModelProfile::LiveDuplex1.default_silence_keepalive(),
+            Some(Duration::from_millis(200))
+        );
+        assert_eq!(InteractionsModelProfile::Live1.default_silence_keepalive(), None);
+        assert!(InteractionsModelProfile::Live1.supports_mid_session_input());
+        assert!(!InteractionsModelProfile::LiveDuplex1.supports_mid_session_input());
+
+        // Duplex 1 rejects minimal thinking, manual VAD, and store: true.
+        let minimal_cfg = RealtimeConfig {
+            extra: Some(json!({ "thinking_level": "minimal" })),
+            ..Default::default()
+        };
+        assert!(matches!(
+            build_create_request("gemini-live-duplex-1", &minimal_cfg),
+            Err(RealtimeError::ConfigError(_))
+        ));
+
+        let manual_vad_cfg = RealtimeConfig::default()
+            .with_vad(VadConfig { mode: VadMode::None, ..Default::default() });
+        assert!(matches!(
+            build_create_request("gemini-live-duplex-1", &manual_vad_cfg),
+            Err(RealtimeError::ConfigError(_))
+        ));
+        assert!(build_create_request("gemini-live-1", &manual_vad_cfg).is_ok());
+
+        let store_true_cfg =
+            RealtimeConfig { extra: Some(json!({ "store": true })), ..Default::default() };
+        assert!(matches!(
+            build_create_request("gemini-live-1", &store_true_cfg),
+            Err(RealtimeError::ConfigError(_))
+        ));
+        assert!(matches!(
+            build_create_request("gemini-live-duplex-1", &store_true_cfg),
+            Err(RealtimeError::ConfigError(_))
+        ));
+
+        // Create-time seeded extra.input + silent input_mode remains valid on Duplex 1.
+        let seeded_cfg = RealtimeConfig {
+            extra: Some(json!({
+                "input": [{ "type": "user_input", "content": [{ "type": "text", "text": "seeded" }] }]
+            })),
+            ..Default::default()
+        };
+        let duplex_body = build_create_request("gemini-live-duplex-1", &seeded_cfg).unwrap();
+        assert_eq!(duplex_body["model"], json!("models/gemini-live-duplex-1"));
+        assert_eq!(duplex_body["input_mode"], json!("silent"));
+        assert!(duplex_body["input"].is_array());
+    }
+
+    #[test]
+    fn parse_interactions_usage_preserves_duration_only_zero_token_reports() {
+        let raw = json!({
+            "total_audio_seconds": 15,
+            "total_audio_video_seconds": 5
+        });
+        let parsed = parse_interactions_usage(&raw, true).expect("duration-only usage must parse");
+        assert!(parsed.cumulative);
+        assert_eq!(parsed.prompt_token_count, None);
+        assert_eq!(parsed.total_token_count, None);
+        assert_eq!(parsed.audio_seconds, Some(15));
+        assert_eq!(parsed.audio_video_seconds, Some(5));
+
+        let metered = crate::metering::RealtimeUsage::from_event_usage(&parsed).unwrap();
+        assert_eq!(metered.audio_seconds, Some(15));
+        assert_eq!(metered.audio_video_seconds, Some(5));
+        assert_eq!(metered.total_tokens, 0);
     }
 }

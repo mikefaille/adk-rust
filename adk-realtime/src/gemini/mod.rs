@@ -59,6 +59,7 @@ pub use session::{
 pub use interactions::{
     GEMINI_INTERACTIONS_DEFAULT_MODEL, GEMINI_INTERACTIONS_HTTP_BASE, GEMINI_INTERACTIONS_WS_URL,
     GeminiInteractionsBackend, GeminiInteractionsModel, GeminiInteractionsSession,
+    InteractionsCredential, InteractionsModelProfile,
 };
 
 #[cfg(feature = "vertex-live")]

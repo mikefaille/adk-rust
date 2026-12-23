@@ -1464,7 +1464,17 @@ impl Agent for RealtimeAgent {
                                             {
                                                 let delta = current
                                                     .cumulative_delta(last_cumulative_usage);
-                                                last_cumulative_usage = Some(current);
+                                                if delta.is_some() {
+                                                    last_cumulative_usage =
+                                                        Some(match last_cumulative_usage {
+                                                            Some(prev) => {
+                                                                RealtimeUsage::watermark_join(
+                                                                    prev, current,
+                                                                )
+                                                            }
+                                                            None => current,
+                                                        });
+                                                }
                                                 delta
                                             }
                                             other => other,
@@ -1507,7 +1517,17 @@ impl Agent for RealtimeAgent {
                                             let delta = if usage.cumulative {
                                                 let delta =
                                                     current.cumulative_delta(last_cumulative_usage);
-                                                last_cumulative_usage = Some(current);
+                                                if delta.is_some() {
+                                                    last_cumulative_usage =
+                                                        Some(match last_cumulative_usage {
+                                                            Some(prev) => {
+                                                                RealtimeUsage::watermark_join(
+                                                                    prev, current,
+                                                                )
+                                                            }
+                                                            None => current,
+                                                        });
+                                                }
                                                 delta
                                             } else {
                                                 (!current.is_zero()).then_some(current)

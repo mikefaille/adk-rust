@@ -207,6 +207,22 @@ impl GeminiPricing {
         cache_storage_per_hour: 0.0,
     };
 
+    /// Gemini Live Duplex 1 (full-duplex realtime model).
+    ///
+    /// Connected session time: $0.09/min audio-only ($0.0015/s), $0.105/min audio+video
+    /// ($0.00175/s) — metered per second in `adk-realtime` via
+    /// `RealtimePricing::GEMINI_LIVE_DUPLEX_1`.
+    /// Background thinking tokens: input $1.50/MTok, output $7.50/MTok, cached input $0.075/MTok.
+    pub const GEMINI_LIVE_DUPLEX_1: Self = Self {
+        input: 1.50,
+        input_long: 1.50,
+        output: 7.50,
+        output_long: 7.50,
+        cache_input: 0.075,
+        cache_input_long: 0.075,
+        cache_storage_per_hour: 0.0,
+    };
+
     /// Gemini 2.5 Flash Native Audio (Live API).
     ///
     /// Text input $0.50/MTok, audio/video input $3.00/MTok.
@@ -454,6 +470,7 @@ impl GeminiPricing {
             "gemini-3.1-flash-tts-preview" => Self::GEMINI_31_FLASH_TTS,
             "gemini-3.1-flash-live-preview" => Self::GEMINI_31_FLASH_LIVE,
             "gemini-live-1" => Self::GEMINI_LIVE_1,
+            "gemini-live-duplex-1" => Self::GEMINI_LIVE_DUPLEX_1,
             "gemini-3-flash-preview" => Self::GEMINI_3_FLASH_PREVIEW,
             "gemini-3-pro-image" => Self::GEMINI_3_PRO_IMAGE,
             "gemini-2.5-pro" => Self::GEMINI_25_PRO,
@@ -616,6 +633,13 @@ mod tests {
         assert_eq!(bare.input, prefixed.input);
         assert_eq!(bare.input, 0.75);
         assert!(GeminiPricing::for_model_id("gemini-nonexistent").is_none());
+
+        let duplex = GeminiPricing::for_model_id("gemini-live-duplex-1").unwrap();
+        let duplex_prefixed = GeminiPricing::for_model_id("models/gemini-live-duplex-1").unwrap();
+        assert_eq!(duplex.input, duplex_prefixed.input);
+        assert!((duplex.input - 1.50).abs() < 1e-9);
+        assert!((duplex.output - 7.50).abs() < 1e-9);
+        assert!((duplex.cache_input - 0.075).abs() < 1e-9);
     }
 
     /// Anchor values from <https://ai.google.dev/gemini-api/docs/pricing>

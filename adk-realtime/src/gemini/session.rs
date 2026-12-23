@@ -618,6 +618,8 @@ impl From<GeminiUsageMetadata> for crate::events::Usage {
             response_tokens_details: details(value.response_tokens_details),
             cache_tokens_details: details(value.cache_tokens_details),
             tool_use_prompt_tokens_details: details(value.tool_use_prompt_tokens_details),
+            audio_seconds: None,
+            audio_video_seconds: None,
             cumulative: true,
         }
     }

@@ -419,6 +419,9 @@ impl RecoverySupervisor {
 
         match op(Arc::clone(&gen_item.session)).await {
             Ok(res) => Ok(Some(res)),
+            Err(err) if err.is_pre_transport_refusal() => {
+                Err(wrap_non_expired_write_error(err, DeliveryCertainty::NotAttempted))
+            }
             Err(err) => {
                 let err_arc = Arc::new(err);
                 gen_item.wait_graceful_end_pending().await;

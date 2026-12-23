@@ -864,6 +864,24 @@ impl ProtocolCore {
         !self.transport_open || matches!(self.phase, SessionLifecycle::Ended(_))
     }
 
+    pub(super) fn is_active_writable(&self) -> bool {
+        matches!(self.phase, SessionLifecycle::Active) && self.transport_open
+    }
+
+    /// True once lifecycle or transport has irreversibly left `Active` (so a
+    /// pre-enqueue `Ending(Claimed(_))` guard rollback cannot restore `Active`).
+    pub(super) fn is_permanently_inactive(&self) -> bool {
+        !self.transport_open
+            || matches!(
+                self.phase,
+                SessionLifecycle::Handoff
+                    | SessionLifecycle::Ended(_)
+                    | SessionLifecycle::Ending(
+                        EndingPhase::Flushing(_) | EndingPhase::DrainingComplete
+                    )
+            )
+    }
+
     pub(super) fn ensure_writable(&self) -> Result<()> {
         if !matches!(self.phase, SessionLifecycle::Active) {
             return Err(RealtimeError::SessionClosed);
@@ -1100,7 +1118,9 @@ impl ProtocolCore {
             }
 
             ServerFrame::AudioStart { stream_id } => {
-                self.speech_active = false;
+                if !self.has_open_user_transcript() {
+                    self.speech_active = false;
+                }
                 if self.turn.on_audio_start(stream_id.clone()) {
                     Ok(FrameOutcome::events(vec![ServerEvent::ResponseCreated {
                         event_id: new_event_id(),
@@ -1115,7 +1135,9 @@ impl ProtocolCore {
                 let Some(delta) = payload.into_bytes()? else {
                     return Ok(FrameOutcome::default());
                 };
-                self.speech_active = false;
+                if !self.has_open_user_transcript() {
+                    self.speech_active = false;
+                }
                 let (item_id, opened) = self.turn.on_audio_append(stream_id);
                 let mut events = Vec::with_capacity(2);
                 // On warm mid-response reconnects Live Interactions omits `output.audio.start`
@@ -1788,5 +1810,64 @@ mod tests {
         );
         assert!(core.is_gracefully_ended());
         assert!(matches!(core.pop_event(), Some(ServerEvent::Usage { .. })));
+    }
+
+    #[test]
+    fn full_duplex_model_audio_preserves_speech_active_while_user_transcript_is_open() {
+        let mut core = ProtocolCore::new(true);
+
+        // User starts speaking (transcript open).
+        core.ingest_frame(
+            Ok(ServerFrame::TranscriptStart {
+                transcript_id: Some("t-user-1".into()),
+                source: Some("user".into()),
+            }),
+            0,
+        )
+        .0
+        .unwrap();
+        assert!(!core.is_turn_idle(), "open user transcript must hold session non-idle");
+
+        // Interleaved full-duplex model backchannel audio arrives while user is still speaking.
+        core.ingest_frame(Ok(ServerFrame::AudioStart { stream_id: "s-backchannel".into() }), 0)
+            .0
+            .unwrap();
+        core.ingest_frame(
+            Ok(ServerFrame::AudioAppend {
+                stream_id: Some("s-backchannel".into()),
+                payload: super::super::wire::AudioPayload::Decoded(Ok(vec![0, 1, 2, 3])),
+            }),
+            0,
+        )
+        .0
+        .unwrap();
+        core.ingest_frame(
+            Ok(ServerFrame::AudioStop { stream_id: Some("s-backchannel".into()) }),
+            0,
+        )
+        .0
+        .unwrap();
+        core.ingest_frame(
+            Ok(ServerFrame::StatusUpdate { status: Some("idle".into()), usage: None }),
+            0,
+        )
+        .0
+        .unwrap();
+
+        assert!(
+            core.speech_active,
+            "overlapping AudioStart/AudioAppend must not clear speech_active while user transcript is open"
+        );
+        assert!(!core.is_turn_idle(), "session must stay non-idle until user TranscriptStop");
+
+        // Closing the user transcript releases speech_active and restores turn idleness.
+        core.ingest_frame(
+            Ok(ServerFrame::TranscriptStop { transcript_id: Some("t-user-1".into()) }),
+            0,
+        )
+        .0
+        .unwrap();
+        assert!(!core.speech_active);
+        assert!(core.is_turn_idle());
     }
 }
