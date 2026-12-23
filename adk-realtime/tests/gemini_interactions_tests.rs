@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
-use tokio_tungstenite::accept_async;
+use tokio_tungstenite::accept_hdr_async;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
 
@@ -39,11 +39,27 @@ type WsHandler = Arc<
         + Sync,
 >;
 
+#[derive(Clone)]
+struct RecordedHttpCall {
+    method: String,
+    path: String,
+    api_key: Option<String>,
+    body: Value,
+}
+
+#[derive(Clone)]
+struct RecordedWsRequest {
+    uri: String,
+    api_key: Option<String>,
+}
+
 struct MockInteractionsServer {
     http_base_url: String,
     ws_url: String,
     create_requests: Arc<Mutex<Vec<Value>>>,
     create_api_keys: Arc<Mutex<Vec<Option<String>>>>,
+    http_calls: Arc<Mutex<Vec<RecordedHttpCall>>>,
+    ws_requests: Arc<Mutex<Vec<RecordedWsRequest>>>,
     ws_connections: Arc<AtomicUsize>,
     _http_task: tokio::task::JoinHandle<()>,
     _ws_task: tokio::task::JoinHandle<()>,
@@ -58,8 +74,10 @@ impl MockInteractionsServer {
 
         let create_requests = Arc::new(Mutex::new(Vec::new()));
         let create_api_keys = Arc::new(Mutex::new(Vec::new()));
+        let http_calls = Arc::new(Mutex::new(Vec::new()));
         let create_requests_clone = Arc::clone(&create_requests);
         let create_api_keys_clone = Arc::clone(&create_api_keys);
+        let http_calls_clone = Arc::clone(&http_calls);
 
         let http_task = tokio::spawn(async move {
             loop {
@@ -68,6 +86,7 @@ impl MockInteractionsServer {
                 };
                 let reqs = Arc::clone(&create_requests_clone);
                 let keys = Arc::clone(&create_api_keys_clone);
+                let calls = Arc::clone(&http_calls_clone);
                 tokio::spawn(async move {
                     let mut buf = Vec::new();
                     let mut chunk = [0u8; 4096];
@@ -84,9 +103,14 @@ impl MockInteractionsServer {
                         }
                     };
                     let headers_str = String::from_utf8_lossy(&buf[..header_end]);
+                    let mut lines = headers_str.lines();
+                    let req_line = lines.next().unwrap_or_default();
+                    let mut req_parts = req_line.split_whitespace();
+                    let method = req_parts.next().unwrap_or_default().to_string();
+                    let path = req_parts.next().unwrap_or_default().to_string();
                     let mut content_length = 0usize;
                     let mut api_key = None;
-                    for line in headers_str.lines() {
+                    for line in lines {
                         let lower = line.to_ascii_lowercase();
                         if let Some(rest) = lower.strip_prefix("content-length:") {
                             content_length = rest.trim().parse().unwrap_or(0);
@@ -104,12 +128,30 @@ impl MockInteractionsServer {
                         buf.extend_from_slice(&chunk[..n]);
                     }
                     let body_bytes = &buf[header_end..header_end + content_length];
-                    if let Ok(parsed) = serde_json::from_slice::<Value>(body_bytes) {
-                        reqs.lock().push(parsed);
+                    let parsed_body = if content_length > 0 {
+                        serde_json::from_slice::<Value>(body_bytes).unwrap_or(Value::Null)
+                    } else {
+                        Value::Null
+                    };
+                    if parsed_body != Value::Null {
+                        reqs.lock().push(parsed_body.clone());
                     }
-                    keys.lock().push(api_key);
+                    keys.lock().push(api_key.clone());
+                    calls.lock().push(RecordedHttpCall {
+                        method: method.clone(),
+                        path: path.clone(),
+                        api_key,
+                        body: parsed_body,
+                    });
 
-                    let resp_body = json!({ "id": interaction_id }).to_string();
+                    let resp_body = if method == "POST" && path.ends_with("/auth_tokens") {
+                        json!({ "name": "auth_tokens/0123456789abcdef0123456789abcdef" })
+                            .to_string()
+                    } else if method == "DELETE" {
+                        json!({}).to_string()
+                    } else {
+                        json!({ "id": interaction_id }).to_string()
+                    };
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         resp_body.len(),
@@ -122,7 +164,9 @@ impl MockInteractionsServer {
         });
 
         let ws_connections = Arc::new(AtomicUsize::new(0));
+        let ws_requests = Arc::new(Mutex::new(Vec::new()));
         let ws_connections_clone = Arc::clone(&ws_connections);
+        let ws_requests_clone = Arc::clone(&ws_requests);
         let ws_task = tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = ws_listener.accept().await else {
@@ -130,8 +174,24 @@ impl MockInteractionsServer {
                 };
                 let conn_idx = ws_connections_clone.fetch_add(1, Ordering::SeqCst);
                 let handler = Arc::clone(&ws_handler);
+                let reqs = Arc::clone(&ws_requests_clone);
                 tokio::spawn(async move {
-                    if let Ok(ws) = accept_async(stream).await {
+                    let mut captured_uri = String::new();
+                    let mut captured_key = None;
+                    #[allow(clippy::result_large_err)]
+                    let callback =
+                        |req: &tokio_tungstenite::tungstenite::handshake::server::Request, resp| {
+                            captured_uri = req.uri().to_string();
+                            captured_key = req
+                                .headers()
+                                .get("x-goog-api-key")
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_owned);
+                            Ok(resp)
+                        };
+                    if let Ok(ws) = accept_hdr_async(stream, callback).await {
+                        reqs.lock()
+                            .push(RecordedWsRequest { uri: captured_uri, api_key: captured_key });
                         handler(ws, conn_idx).await;
                     }
                 });
@@ -143,6 +203,8 @@ impl MockInteractionsServer {
             ws_url: format!("ws://{ws_addr}/v1beta/interactions/live"),
             create_requests,
             create_api_keys,
+            http_calls,
+            ws_requests,
             ws_connections,
             _http_task: http_task,
             _ws_task: ws_task,
@@ -150,11 +212,11 @@ impl MockInteractionsServer {
     }
 
     fn backend(&self) -> GeminiInteractionsBackend {
-        GeminiInteractionsBackend::studio_with_endpoints(
-            "test-live-api-key",
-            &self.http_base_url,
-            &self.ws_url,
-        )
+        self.backend_with_key("test-live-api-key")
+    }
+
+    fn backend_with_key(&self, key: &str) -> GeminiInteractionsBackend {
+        GeminiInteractionsBackend::studio_with_endpoints(key, &self.http_base_url, &self.ws_url)
     }
 }
 
@@ -2431,6 +2493,14 @@ async fn send_audio_splits_large_16khz_burst_into_640_byte_frames_and_rejects_od
     session.close().await.unwrap();
 }
 
+fn is_zero_pcm_frame(frame: &Value) -> bool {
+    frame["event_type"] == "input.audio.append"
+        && frame["data"]
+            .as_str()
+            .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
+            .is_some_and(|decoded| decoded.len() == 640 && decoded.iter().all(|&b| b == 0))
+}
+
 #[tokio::test]
 async fn duplex_pre_transport_refusals_keep_runner_healthy_and_writable() {
     let saw_valid_audio = Arc::new(Notify::new());
@@ -2444,13 +2514,13 @@ async fn duplex_pre_transport_refusals_keep_runner_healthy_and_writable() {
                 let _ = read_client_json(&mut ws).await;
                 send_server_json(&mut ws, json!({ "event_type": "interaction.connected" })).await;
                 while let Some(frame) = read_client_json(&mut ws).await {
-                    if frame["event_type"] == "input.audio.append" {
-                        let decoded = base64::engine::general_purpose::STANDARD
+                    if frame["event_type"] == "input.audio.append"
+                        && base64::engine::general_purpose::STANDARD
                             .decode(frame["data"].as_str().unwrap())
-                            .unwrap();
-                        if decoded.contains(&0x5A) {
-                            saw_audio.notify_one();
-                        }
+                            .unwrap()
+                            .contains(&0x5A)
+                    {
+                        saw_audio.notify_one();
                     } else if frame["event_type"] == "interaction.cancel" {
                         send_server_json(&mut ws, json!({ "event_type": "interaction.cancelled" }))
                             .await;
@@ -2471,58 +2541,44 @@ async fn duplex_pre_transport_refusals_keep_runner_healthy_and_writable() {
     assert!(matches!(runner.next_event().await, Some(Ok(ServerEvent::SessionCreated { .. }))));
 
     let liveness = runner.subscribe_liveness();
-    assert!(runner.is_connected().await);
-    assert_eq!(
-        *liveness.borrow(),
-        adk_realtime::recovery::TransportLiveness::Healthy { generation: 0 }
+    let assert_refusal_keeps_healthy = |err: RealtimeError, expected_kind: &str| {
+        assert_eq!(err.delivery_certainty(), Some(DeliveryCertainty::NotAttempted));
+        assert!(err.is_pre_transport_refusal(), "got {err:?}");
+        assert!(matches!(
+            &err,
+            RealtimeError::WriteFailed { error, certainty: DeliveryCertainty::NotAttempted }
+                if error.kind() == expected_kind
+        ));
+        assert_eq!(
+            *liveness.borrow(),
+            adk_realtime::recovery::TransportLiveness::Healthy { generation: 0 }
+        );
+    };
+
+    assert_refusal_keeps_healthy(
+        runner.send_text("disallowed on duplex").await.unwrap_err(),
+        "config",
     );
-
-    // 1. Mid-session send_text on Duplex 1 returns NotAttempted ConfigError without poisoning runner.
-    let text_err = runner.send_text("disallowed on duplex").await.unwrap_err();
-    assert_eq!(text_err.delivery_certainty(), Some(DeliveryCertainty::NotAttempted));
-    assert!(text_err.is_pre_transport_refusal(), "got {text_err:?}");
-    assert!(matches!(
-        &text_err,
-        RealtimeError::WriteFailed { error, certainty: DeliveryCertainty::NotAttempted }
-            if matches!(error.as_ref(), RealtimeError::ConfigError(_))
-    ));
-    assert!(runner.is_connected().await);
-    assert_eq!(
-        *liveness.borrow(),
-        adk_realtime::recovery::TransportLiveness::Healthy { generation: 0 }
+    assert_refusal_keeps_healthy(
+        runner
+            .send_client_event(ClientEvent::Message {
+                role: "user".into(),
+                parts: vec![adk_core::types::Part::Text { text: "disallowed".into() }],
+            })
+            .await
+            .unwrap_err(),
+        "config",
     );
-
-    // 2. Mid-session ClientEvent::Message on Duplex 1 also returns NotAttempted ConfigError.
-    let msg_err = runner
-        .send_client_event(ClientEvent::Message {
-            role: "user".into(),
-            parts: vec![adk_core::types::Part::Text { text: "disallowed".into() }],
-        })
-        .await
-        .unwrap_err();
-    assert_eq!(msg_err.delivery_certainty(), Some(DeliveryCertainty::NotAttempted));
-    assert!(msg_err.is_pre_transport_refusal(), "got {msg_err:?}");
-    assert!(runner.is_connected().await);
-
-    // 3. Odd PCM16 byte length returns NotAttempted AudioFormatError without poisoning runner.
-    let odd_err = runner
-        .send_audio_chunk(&AudioChunk::new(vec![1, 2, 3], AudioFormat::pcm16_16khz()))
-        .await
-        .unwrap_err();
-    assert_eq!(odd_err.delivery_certainty(), Some(DeliveryCertainty::NotAttempted));
-    assert!(odd_err.is_pre_transport_refusal(), "got {odd_err:?}");
-    assert!(matches!(
-        &odd_err,
-        RealtimeError::WriteFailed { error, certainty: DeliveryCertainty::NotAttempted }
-            if matches!(error.as_ref(), RealtimeError::AudioFormatError(_))
-    ));
-    assert!(runner.is_connected().await);
-    assert_eq!(
-        *liveness.borrow(),
-        adk_realtime::recovery::TransportLiveness::Healthy { generation: 0 }
+    assert_refusal_keeps_healthy(
+        runner
+            .send_audio_chunk(&AudioChunk::new(vec![1, 2, 3], AudioFormat::pcm16_16khz()))
+            .await
+            .unwrap_err(),
+        "audio_format",
     );
+    assert!(runner.is_connected().await);
 
-    // 4. Subsequent valid audio write succeeds on the exact same WS connection.
+    // Subsequent valid audio write succeeds on the exact same WS connection.
     runner
         .send_audio_chunk(&AudioChunk::new(vec![0x5A; 640], AudioFormat::pcm16_16khz()))
         .await
@@ -2531,7 +2587,6 @@ async fn duplex_pre_transport_refusals_keep_runner_healthy_and_writable() {
         .await
         .expect("valid audio must still flow after pre-transport refusals");
     assert_eq!(server.ws_connections.load(Ordering::SeqCst), 1);
-
     assert!(runner.complete_silently().await.unwrap());
 }
 
@@ -2653,125 +2708,13 @@ async fn duplex_thinking_default_complete_vs_complete_silently_and_mutate_contex
 async fn ephemeral_token_lifecycle_auth_query_and_capability_guards() {
     use secrecy::ExposeSecret;
 
-    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let http_addr = http_listener.local_addr().unwrap();
-    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let ws_addr = ws_listener.local_addr().unwrap();
-
-    #[derive(Clone)]
-    struct RecordedHttpCall {
-        method: String,
-        path: String,
-        api_key: Option<String>,
-        body: Value,
-    }
-    #[derive(Clone)]
-    struct RecordedWsRequest {
-        uri: String,
-        api_key: Option<String>,
-    }
-
-    let http_calls: Arc<Mutex<Vec<RecordedHttpCall>>> = Arc::new(Mutex::new(Vec::new()));
-    let http_calls_srv = Arc::clone(&http_calls);
-    let _http_task = tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = http_listener.accept().await else {
-                break;
-            };
-            let calls = Arc::clone(&http_calls_srv);
-            tokio::spawn(async move {
-                let mut buf = Vec::new();
-                let mut chunk = [0u8; 4096];
-                let header_end = loop {
-                    let Ok(n) = socket.read(&mut chunk).await else { return };
-                    if n == 0 {
-                        return;
-                    }
-                    buf.extend_from_slice(&chunk[..n]);
-                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                        break pos + 4;
-                    }
-                };
-                let headers_str = String::from_utf8_lossy(&buf[..header_end]);
-                let mut lines = headers_str.lines();
-                let req_line = lines.next().unwrap_or_default();
-                let mut parts = req_line.split_whitespace();
-                let method = parts.next().unwrap_or_default().to_string();
-                let path = parts.next().unwrap_or_default().to_string();
-                let mut content_length = 0usize;
-                let mut api_key = None;
-                for line in lines {
-                    let lower = line.to_ascii_lowercase();
-                    if let Some(rest) = lower.strip_prefix("content-length:") {
-                        content_length = rest.trim().parse().unwrap_or(0);
-                    } else if lower.starts_with("x-goog-api-key:") {
-                        api_key = line.split_once(':').map(|(_, v)| v.trim().to_string());
-                    }
-                }
-                while buf.len() < header_end + content_length {
-                    let Ok(n) = socket.read(&mut chunk).await else { return };
-                    if n == 0 {
-                        break;
-                    }
-                    buf.extend_from_slice(&chunk[..n]);
-                }
-                let body = if content_length > 0 {
-                    serde_json::from_slice(&buf[header_end..header_end + content_length])
-                        .unwrap_or(Value::Null)
-                } else {
-                    Value::Null
-                };
-                calls.lock().push(RecordedHttpCall {
-                    method: method.clone(),
-                    path: path.clone(),
-                    api_key,
-                    body,
-                });
-
-                let resp_body = if method == "POST" && path.ends_with("/auth_tokens") {
-                    json!({ "name": "auth_tokens/0123456789abcdef0123456789abcdef" }).to_string()
-                } else {
-                    json!({}).to_string()
-                };
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    resp_body.len(),
-                    resp_body
-                );
-                let _ = socket.write_all(resp.as_bytes()).await;
-                let _ = socket.shutdown().await;
-            });
-        }
-    });
-
-    let ws_requests: Arc<Mutex<Vec<RecordedWsRequest>>> = Arc::new(Mutex::new(Vec::new()));
-    let ws_requests_srv = Arc::clone(&ws_requests);
     let saw_update = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let saw_update_srv = Arc::clone(&saw_update);
-    let _ws_task = tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = ws_listener.accept().await else {
-                break;
-            };
-            let reqs = Arc::clone(&ws_requests_srv);
+    let server = MockInteractionsServer::start(
+        "int-eph-1",
+        Arc::new(move |mut ws, _| {
             let saw_upd = Arc::clone(&saw_update_srv);
-            tokio::spawn(async move {
-                let mut captured_uri = String::new();
-                let mut captured_key = None;
-                #[allow(clippy::result_large_err)]
-                let callback =
-                    |req: &tokio_tungstenite::tungstenite::handshake::server::Request, resp| {
-                        captured_uri = req.uri().to_string();
-                        captured_key = req
-                            .headers()
-                            .get("x-goog-api-key")
-                            .and_then(|v| v.to_str().ok())
-                            .map(str::to_owned);
-                        Ok(resp)
-                    };
-                let ws = tokio_tungstenite::accept_hdr_async(stream, callback).await;
-                let Ok(mut ws) = ws else { return };
-                reqs.lock().push(RecordedWsRequest { uri: captured_uri, api_key: captured_key });
+            Box::pin(async move {
                 let _ = read_client_json(&mut ws).await;
                 send_server_json(&mut ws, json!({ "event_type": "interaction.connected" })).await;
                 while let Some(frame) = read_client_json(&mut ws).await {
@@ -2785,27 +2728,20 @@ async fn ephemeral_token_lifecycle_auth_query_and_capability_guards() {
                         break;
                     }
                 }
-            });
-        }
-    });
-
-    let http_base = format!("http://{http_addr}/v1beta");
-    let ws_url = format!("ws://{ws_addr}/v1beta/interactions/live");
+            })
+        }),
+    )
+    .await;
 
     // 1. API-key backend mints and revokes scoped auth_tokens.
-    let api_backend =
-        GeminiInteractionsBackend::studio_with_endpoints("real-api-key", &http_base, &ws_url);
+    let api_backend = server.backend_with_key("real-api-key");
     let token =
         api_backend.create_auth_token("int-eph-1", Some("2026-12-23T23:59:59Z")).await.unwrap();
     assert_eq!(token.expose_secret(), "auth_tokens/0123456789abcdef0123456789abcdef");
 
     // 2. Ephemeral backend (auto-classified from `auth_tokens/...`) redacts Debug,
     //    rejects connect() and REST token ops without HTTP traffic, and attaches via `?auth_token=...`.
-    let eph_backend = GeminiInteractionsBackend::studio_with_endpoints(
-        token.expose_secret(),
-        &http_base,
-        &ws_url,
-    );
+    let eph_backend = server.backend_with_key(token.expose_secret());
     assert!(!format!("{eph_backend:?}").contains("0123456789abcdef"));
     assert!(matches!(
         eph_backend.create_auth_token("int-eph-1", None).await,
@@ -2822,14 +2758,14 @@ async fn ephemeral_token_lifecycle_auth_query_and_capability_guards() {
         Err(RealtimeError::ConfigError(_))
     ));
     // Only the initial POST /auth_tokens hit HTTP; connect() failed locally.
-    assert_eq!(http_calls.lock().len(), 1);
+    assert_eq!(server.http_calls.lock().len(), 1);
 
     let cfg = RealtimeConfig::default().with_instruction("Initial");
     let session = eph_model.attach("int-eph-1", cfg.clone()).await.unwrap();
     assert!(matches!(session.next_event().await, Some(Ok(ServerEvent::SessionCreated { .. }))));
 
     // Verify WS handshake carried `?auth_token=...` and NO `x-goog-api-key` header.
-    let ws_reqs = ws_requests.lock().clone();
+    let ws_reqs = server.ws_requests.lock().clone();
     assert_eq!(ws_reqs.len(), 1);
     assert!(ws_reqs[0].api_key.is_none(), "ephemeral attach must not send x-goog-api-key");
     let parsed_ws = url::Url::parse(&format!("ws://localhost{}", ws_reqs[0].uri)).unwrap();
@@ -2851,7 +2787,7 @@ async fn ephemeral_token_lifecycle_auth_query_and_capability_guards() {
 
     // 3. API-key backend revokes the ephemeral token with stripped `auth_tokens/` prefix.
     api_backend.revoke_auth_token("int-eph-1", token.expose_secret()).await.unwrap();
-    let calls = http_calls.lock().clone();
+    let calls = server.http_calls.lock().clone();
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[0].method, "POST");
     assert_eq!(calls[0].path, "/v1beta/interactions/int-eph-1/auth_tokens");
@@ -2872,20 +2808,13 @@ async fn duplex_duration_and_token_metering_bills_exact_telescoping_total() {
         Arc::new(move |mut ws, _| {
             Box::pin(async move {
                 let _ = read_client_json(&mut ws).await;
-                send_server_json(&mut ws, json!({ "event_type": "interaction.connected" })).await;
-                // 1. Duration-only 15s heartbeat (zero tokens).
-                send_server_json(
-                    &mut ws,
+                for ev in [
+                    json!({ "event_type": "interaction.connected" }),
                     json!({
                         "event_type": "interaction.status_update",
                         "status": "in_progress",
                         "usage": { "total_audio_seconds": 15 }
                     }),
-                )
-                .await;
-                // 2. Token-only thinking report (omits total_audio_seconds).
-                send_server_json(
-                    &mut ws,
                     json!({
                         "event_type": "interaction.status_update",
                         "status": "in_progress",
@@ -2895,21 +2824,11 @@ async fn duplex_duration_and_token_metering_bills_exact_telescoping_total() {
                             "total_tokens": 1_000_000
                         }
                     }),
-                )
-                .await;
-                // 3. Duration-only 30s heartbeat (zero tokens).
-                send_server_json(
-                    &mut ws,
                     json!({
                         "event_type": "interaction.status_update",
                         "status": "idle",
                         "usage": { "total_audio_seconds": 30 }
                     }),
-                )
-                .await;
-                // 4. Terminal completed with 600s audio + 1M input + 200k output.
-                send_server_json(
-                    &mut ws,
                     json!({
                         "event_type": "interaction.completed",
                         "usage": {
@@ -2919,8 +2838,9 @@ async fn duplex_duration_and_token_metering_bills_exact_telescoping_total() {
                             "total_tokens": 1_200_000
                         }
                     }),
-                )
-                .await;
+                ] {
+                    send_server_json(&mut ws, ev).await;
+                }
             })
         }),
     )
@@ -3024,17 +2944,6 @@ async fn duplex_audio_scoped_silence_keepalive_ticks_across_non_audio_pauses_on_
         bad_model.connect(RealtimeConfig::default()).await,
         Err(RealtimeError::ConfigError(_))
     ));
-
-    let is_zero_pcm_frame = |frame: &Value| -> bool {
-        if frame["event_type"] != "input.audio.append" {
-            return false;
-        }
-        let Some(b64) = frame["data"].as_str() else { return false };
-        let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64) else {
-            return false;
-        };
-        decoded.len() == 640 && decoded.iter().all(|&b| b == 0)
-    };
 
     let model = GeminiInteractionsModel::new(server.backend(), "gemini-live-duplex-1")
         .with_silence_keepalive(Some(Duration::from_millis(60)));
@@ -3165,40 +3074,24 @@ async fn duplex_recover_preserves_keepalive_and_full_duplex_user_transcript_guar
                 send_server_json(&mut ws, json!({ "event_type": "interaction.connected" })).await;
                 if conn_idx == 0 {
                     // Emit overlapping user transcript + model backchannel audio.
-                    send_server_json(
-                        &mut ws,
+                    for ev in [
                         json!({
                             "event_type": "output.transcript.start",
                             "transcript_id": "tu-1",
                             "source": "user"
                         }),
-                    )
-                    .await;
-                    send_server_json(
-                        &mut ws,
                         json!({ "event_type": "output.audio.start", "stream_id": "s-1" }),
-                    )
-                    .await;
-                    send_server_json(
-                        &mut ws,
                         json!({
                             "event_type": "output.audio.append",
                             "stream_id": "s-1",
                             "data": base64::engine::general_purpose::STANDARD.encode([0u8; 4])
                         }),
-                    )
-                    .await;
-                    send_server_json(
-                        &mut ws,
                         json!({ "event_type": "output.audio.stop", "stream_id": "s-1" }),
-                    )
-                    .await;
-                    send_server_json(
-                        &mut ws,
                         json!({ "event_type": "interaction.status_update", "status": "idle" }),
-                    )
-                    .await;
-                    // Hold until client sends audio marker, then close user transcript.
+                    ] {
+                        send_server_json(&mut ws, ev).await;
+                    }
+                    // Hold until client sends video marker, then close user transcript.
                     while let Some(frame) = read_client_json(&mut ws).await {
                         if frame["event_type"] == "input.video.append" {
                             send_server_json(
@@ -3215,14 +3108,9 @@ async fn duplex_recover_preserves_keepalive_and_full_duplex_user_transcript_guar
                     }
                 } else {
                     while let Some(frame) = read_client_json(&mut ws).await {
-                        if frame["event_type"] == "input.audio.append" {
-                            let decoded = base64::engine::general_purpose::STANDARD
-                                .decode(frame["data"].as_str().unwrap())
-                                .unwrap();
-                            if decoded.len() == 640 && decoded.iter().all(|&b| b == 0) {
-                                silences.fetch_add(1, Ordering::SeqCst);
-                                notify.notify_one();
-                            }
+                        if is_zero_pcm_frame(&frame) {
+                            silences.fetch_add(1, Ordering::SeqCst);
+                            notify.notify_one();
                         } else if matches!(
                             frame["event_type"].as_str(),
                             Some("interaction.cancel" | "interaction.complete")

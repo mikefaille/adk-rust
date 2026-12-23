@@ -237,6 +237,38 @@ impl RealtimeUsage {
         token_regressed || audio_regressed || audio_video_regressed
     }
 
+    fn combine(
+        self,
+        other: Self,
+        req: impl Fn(u32, u32) -> u32,
+        opt: impl Fn(Option<u32>, Option<u32>) -> Option<u32>,
+    ) -> Self {
+        Self {
+            input_tokens: req(self.input_tokens, other.input_tokens),
+            output_tokens: req(self.output_tokens, other.output_tokens),
+            total_tokens: req(self.total_tokens, other.total_tokens),
+            input_text_tokens: opt(self.input_text_tokens, other.input_text_tokens),
+            input_audio_tokens: opt(self.input_audio_tokens, other.input_audio_tokens),
+            cached_input_tokens: opt(self.cached_input_tokens, other.cached_input_tokens),
+            cached_text_input_tokens: opt(
+                self.cached_text_input_tokens,
+                other.cached_text_input_tokens,
+            ),
+            cached_audio_input_tokens: opt(
+                self.cached_audio_input_tokens,
+                other.cached_audio_input_tokens,
+            ),
+            cached_image_input_tokens: opt(
+                self.cached_image_input_tokens,
+                other.cached_image_input_tokens,
+            ),
+            output_text_tokens: opt(self.output_text_tokens, other.output_text_tokens),
+            output_audio_tokens: opt(self.output_audio_tokens, other.output_audio_tokens),
+            audio_seconds: opt(self.audio_seconds, other.audio_seconds),
+            audio_video_seconds: opt(self.audio_video_seconds, other.audio_video_seconds),
+        }
+    }
+
     /// Componentwise product-poset join of two cumulative usage watermarks.
     ///
     /// On a detected session reset (`current.regressed_from(&prev)`), replaces `prev`
@@ -247,36 +279,21 @@ impl RealtimeUsage {
         if current.regressed_from(&prev) {
             return current;
         }
-        let join_opt = |cur: Option<u32>, old: Option<u32>| match (cur, old) {
+        current.combine(prev, u32::max, |cur, old| match (cur, old) {
             (Some(c), Some(o)) => Some(c.max(o)),
-            (Some(c), None) => Some(c),
-            (None, Some(o)) => Some(o),
-            (None, None) => None,
-        };
-        Self {
-            input_tokens: current.input_tokens.max(prev.input_tokens),
-            output_tokens: current.output_tokens.max(prev.output_tokens),
-            total_tokens: current.total_tokens.max(prev.total_tokens),
-            input_text_tokens: join_opt(current.input_text_tokens, prev.input_text_tokens),
-            input_audio_tokens: join_opt(current.input_audio_tokens, prev.input_audio_tokens),
-            cached_input_tokens: join_opt(current.cached_input_tokens, prev.cached_input_tokens),
-            cached_text_input_tokens: join_opt(
-                current.cached_text_input_tokens,
-                prev.cached_text_input_tokens,
-            ),
-            cached_audio_input_tokens: join_opt(
-                current.cached_audio_input_tokens,
-                prev.cached_audio_input_tokens,
-            ),
-            cached_image_input_tokens: join_opt(
-                current.cached_image_input_tokens,
-                prev.cached_image_input_tokens,
-            ),
-            output_text_tokens: join_opt(current.output_text_tokens, prev.output_text_tokens),
-            output_audio_tokens: join_opt(current.output_audio_tokens, prev.output_audio_tokens),
-            audio_seconds: join_opt(current.audio_seconds, prev.audio_seconds),
-            audio_video_seconds: join_opt(current.audio_video_seconds, prev.audio_video_seconds),
-        }
+            (cur, old) => cur.or(old),
+        })
+    }
+
+    /// Compute the billable delta against `watermark` and advance `watermark`
+    /// via [`Self::watermark_join`] when a non-zero delta was produced.
+    pub(crate) fn apply_cumulative(watermark: &mut Option<Self>, current: Self) -> Option<Self> {
+        let delta = current.cumulative_delta(*watermark)?;
+        *watermark = Some(match *watermark {
+            Some(prev) => Self::watermark_join(prev, current),
+            None => current,
+        });
+        Some(delta)
     }
 
     /// The part of a session-cumulative report not already covered by
@@ -289,85 +306,17 @@ impl RealtimeUsage {
         if self.regressed_from(&previous) {
             return (!self.is_zero()).then_some(self);
         }
-        let optional_delta = |current: Option<u32>, previous: Option<u32>| match (current, previous)
-        {
-            (Some(current), Some(previous)) => Some(current.saturating_sub(previous)),
-            (Some(current), None) => Some(current),
-            _ => None,
-        };
-        let delta = Self {
-            input_tokens: self.input_tokens.saturating_sub(previous.input_tokens),
-            output_tokens: self.output_tokens.saturating_sub(previous.output_tokens),
-            total_tokens: self.total_tokens.saturating_sub(previous.total_tokens),
-            input_text_tokens: optional_delta(self.input_text_tokens, previous.input_text_tokens),
-            input_audio_tokens: optional_delta(
-                self.input_audio_tokens,
-                previous.input_audio_tokens,
-            ),
-            cached_input_tokens: optional_delta(
-                self.cached_input_tokens,
-                previous.cached_input_tokens,
-            ),
-            cached_text_input_tokens: optional_delta(
-                self.cached_text_input_tokens,
-                previous.cached_text_input_tokens,
-            ),
-            cached_audio_input_tokens: optional_delta(
-                self.cached_audio_input_tokens,
-                previous.cached_audio_input_tokens,
-            ),
-            cached_image_input_tokens: optional_delta(
-                self.cached_image_input_tokens,
-                previous.cached_image_input_tokens,
-            ),
-            output_text_tokens: optional_delta(
-                self.output_text_tokens,
-                previous.output_text_tokens,
-            ),
-            output_audio_tokens: optional_delta(
-                self.output_audio_tokens,
-                previous.output_audio_tokens,
-            ),
-            audio_seconds: optional_delta(self.audio_seconds, previous.audio_seconds),
-            audio_video_seconds: optional_delta(
-                self.audio_video_seconds,
-                previous.audio_video_seconds,
-            ),
-        };
+        let delta = self.combine(previous, u32::saturating_sub, |cur, prev| {
+            cur.map(|c| c.saturating_sub(prev.unwrap_or(0)))
+        });
         (!delta.is_zero()).then_some(delta)
     }
 
     pub(crate) fn saturating_add(self, other: Self) -> Self {
-        let add_opt = |a: Option<u32>, b: Option<u32>| match (a, b) {
+        self.combine(other, u32::saturating_add, |a, b| match (a, b) {
             (Some(a), Some(b)) => Some(a.saturating_add(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
-        Self {
-            input_tokens: self.input_tokens.saturating_add(other.input_tokens),
-            output_tokens: self.output_tokens.saturating_add(other.output_tokens),
-            total_tokens: self.total_tokens.saturating_add(other.total_tokens),
-            input_text_tokens: add_opt(self.input_text_tokens, other.input_text_tokens),
-            input_audio_tokens: add_opt(self.input_audio_tokens, other.input_audio_tokens),
-            cached_input_tokens: add_opt(self.cached_input_tokens, other.cached_input_tokens),
-            cached_text_input_tokens: add_opt(
-                self.cached_text_input_tokens,
-                other.cached_text_input_tokens,
-            ),
-            cached_audio_input_tokens: add_opt(
-                self.cached_audio_input_tokens,
-                other.cached_audio_input_tokens,
-            ),
-            cached_image_input_tokens: add_opt(
-                self.cached_image_input_tokens,
-                other.cached_image_input_tokens,
-            ),
-            output_text_tokens: add_opt(self.output_text_tokens, other.output_text_tokens),
-            output_audio_tokens: add_opt(self.output_audio_tokens, other.output_audio_tokens),
-            audio_seconds: add_opt(self.audio_seconds, other.audio_seconds),
-            audio_video_seconds: add_opt(self.audio_video_seconds, other.audio_video_seconds),
-        }
+            (a, b) => a.or(b),
+        })
     }
 
     pub(crate) fn is_zero(&self) -> bool {
@@ -1516,16 +1465,12 @@ mod tests {
                         );
                     }
 
-                    if let Some(delta) = report.cumulative_delta(watermark) {
+                    if let Some(delta) = RealtimeUsage::apply_cumulative(&mut watermark, report) {
                         sum_in += delta.input_tokens;
                         sum_out += delta.output_tokens;
                         sum_total += delta.total_tokens;
                         sum_audio += delta.audio_seconds.unwrap_or(0);
                         sum_av += delta.audio_video_seconds.unwrap_or(0);
-                        watermark = Some(match watermark {
-                            Some(prev) => RealtimeUsage::watermark_join(prev, report),
-                            None => report,
-                        });
                     }
                 }
 
@@ -1579,13 +1524,9 @@ mod tests {
                 let mut sum_total = 0u32;
                 let mut sum_audio = 0u32;
                 for r in [r1, r2, r3, r4] {
-                    if let Some(delta) = r.cumulative_delta(watermark) {
+                    if let Some(delta) = RealtimeUsage::apply_cumulative(&mut watermark, r) {
                         sum_total += delta.total_tokens;
                         sum_audio += delta.audio_seconds.unwrap_or(0);
-                        watermark = Some(match watermark {
-                            Some(prev) => RealtimeUsage::watermark_join(prev, r),
-                            None => r,
-                        });
                     }
                 }
 

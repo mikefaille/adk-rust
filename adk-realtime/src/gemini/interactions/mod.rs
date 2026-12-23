@@ -403,6 +403,34 @@ impl InteractionsCredential {
     }
 }
 
+enum StudioRestOp<'a> {
+    Create,
+    CreateAuthToken,
+    RevokeAuthToken { redact: [&'a str; 2] },
+}
+
+impl<'a> StudioRestOp<'a> {
+    fn spec(&self) -> (reqwest::Method, &'static str, &'static str, bool, &[&'a str]) {
+        match self {
+            Self::Create => (reqwest::Method::POST, "create", "POST /interactions", true, &[]),
+            Self::CreateAuthToken => (
+                reqwest::Method::POST,
+                "create auth_token",
+                "POST /interactions/{id}/auth_tokens",
+                true,
+                &[],
+            ),
+            Self::RevokeAuthToken { redact } => (
+                reqwest::Method::DELETE,
+                "revoke auth_token",
+                "DELETE /interactions/{id}/auth_tokens/{token}",
+                false,
+                redact.as_slice(),
+            ),
+        }
+    }
+}
+
 /// Authentication and endpoint configuration for Gemini Live Interactions.
 #[derive(Debug, Clone)]
 pub enum GeminiInteractionsBackend {
@@ -418,6 +446,14 @@ pub enum GeminiInteractionsBackend {
 }
 
 impl GeminiInteractionsBackend {
+    fn from_credential(
+        credential: InteractionsCredential,
+        http_base_url: Option<String>,
+        ws_url: Option<String>,
+    ) -> Self {
+        Self::Studio { credential, http_base_url, ws_url }
+    }
+
     /// Create a backend targeting AI Studio's default Live Interactions endpoints.
     ///
     /// Automatically classifies `"auth_tokens/..."` values as
@@ -433,21 +469,17 @@ impl GeminiInteractionsBackend {
     /// assert!(format!("{backend:?}").contains("<redacted>"));
     /// ```
     pub fn studio(api_key: impl Into<String>) -> Self {
-        Self::Studio {
-            credential: InteractionsCredential::parse(api_key),
-            http_base_url: None,
-            ws_url: None,
-        }
+        Self::from_credential(InteractionsCredential::parse(api_key), None, None)
     }
 
     /// Create an AI Studio backend explicitly authenticated with an
     /// interaction-scoped ephemeral token (`?auth_token=...` on WebSocket attach).
     pub fn studio_ephemeral(token: impl Into<String>) -> Self {
-        Self::Studio {
-            credential: InteractionsCredential::EphemeralToken(SecretString::from(token.into())),
-            http_base_url: None,
-            ws_url: None,
-        }
+        Self::from_credential(
+            InteractionsCredential::EphemeralToken(SecretString::from(token.into())),
+            None,
+            None,
+        )
     }
 
     /// Create an AI Studio backend with explicit HTTP and WebSocket base URLs
@@ -457,11 +489,11 @@ impl GeminiInteractionsBackend {
         http_base_url: impl Into<String>,
         ws_url: impl Into<String>,
     ) -> Self {
-        Self::Studio {
-            credential: InteractionsCredential::parse(api_key),
-            http_base_url: Some(http_base_url.into()),
-            ws_url: Some(ws_url.into()),
-        }
+        Self::from_credential(
+            InteractionsCredential::parse(api_key),
+            Some(http_base_url.into()),
+            Some(ws_url.into()),
+        )
     }
 
     /// Create an AI Studio ephemeral-token backend with explicit HTTP and
@@ -471,11 +503,11 @@ impl GeminiInteractionsBackend {
         http_base_url: impl Into<String>,
         ws_url: impl Into<String>,
     ) -> Self {
-        Self::Studio {
-            credential: InteractionsCredential::EphemeralToken(SecretString::from(token.into())),
-            http_base_url: Some(http_base_url.into()),
-            ws_url: Some(ws_url.into()),
-        }
+        Self::from_credential(
+            InteractionsCredential::EphemeralToken(SecretString::from(token.into())),
+            Some(http_base_url.into()),
+            Some(ws_url.into()),
+        )
     }
 
     /// Return the parsed credential capability wrapper for this backend.
@@ -494,14 +526,45 @@ impl GeminiInteractionsBackend {
         }
     }
 
-    fn interactions_create_url(&self) -> String {
-        format!("{}/interactions", self.http_base_url())
-    }
-
     fn websocket_url(&self) -> &str {
         match self {
             Self::Studio { ws_url, .. } => ws_url.as_deref().unwrap_or(GEMINI_INTERACTIONS_WS_URL),
         }
+    }
+
+    async fn send_studio_rest<B: serde::Serialize + ?Sized>(
+        &self,
+        op: StudioRestOp<'_>,
+        segments: &[&str],
+        body: Option<&B>,
+    ) -> Result<String> {
+        let (method, op_label, transport_label, map_404_as_expired, redact_secrets) = op.spec();
+        let api_key = self.credential().api_key_for_http()?;
+        let url = build_interaction_url(self.http_base_url(), segments)?;
+        let client = interactions_http_client(is_loopback_url(url.as_str()))?;
+        let mut req = client.request(method, url);
+        if let Some(payload) = body {
+            req = req.json(payload);
+        }
+        if !api_key.is_empty() {
+            req = req.header("x-goog-api-key", api_key);
+        }
+        let response = req.send().await.map_err(|e| {
+            // Strip URL so revoked auth_token path segments never enter logs or errors.
+            RealtimeError::connection(format!("{transport_label} failed: {}", e.without_url()))
+        })?;
+        let status = response.status();
+        let response_text = response.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(classify_http_error(
+                status,
+                &response_text,
+                op_label,
+                map_404_as_expired,
+                redact_secrets,
+            ));
+        }
+        Ok(response_text)
     }
 
     /// Mint an interaction-scoped ephemeral token via
@@ -514,35 +577,14 @@ impl GeminiInteractionsBackend {
         interaction_id: &str,
         expire_time: Option<&str>,
     ) -> Result<SecretString> {
-        let api_key = self.credential().api_key_for_http()?;
         let interaction_id = validate_path_segment("interaction_id", interaction_id)?;
-        let url = build_interaction_url(
-            self.http_base_url(),
-            &["interactions", interaction_id, "auth_tokens"],
-        )?;
-        let client = interactions_http_client(is_loopback_url(url.as_str()))?;
-
-        let mut req = client.post(url).json(&CreateAuthTokenRequest { expire_time });
-        if !api_key.is_empty() {
-            req = req.header("x-goog-api-key", api_key);
-        }
-        let response = req.send().await.map_err(|e| {
-            RealtimeError::connection(format!(
-                "POST /interactions/{{id}}/auth_tokens failed: {}",
-                e.without_url()
-            ))
-        })?;
-        let status = response.status();
-        let response_text = response.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(classify_http_error(
-                status,
-                &response_text,
-                "create auth_token",
-                true,
-                &[],
-            ));
-        }
+        let response_text = self
+            .send_studio_rest(
+                StudioRestOp::CreateAuthToken,
+                &["interactions", interaction_id, "auth_tokens"],
+                Some(&CreateAuthTokenRequest { expire_time }),
+            )
+            .await?;
         let parsed: WireAuthTokenResponse = serde_json::from_str(&response_text)
             .map_err(|e| RealtimeError::protocol(format!("invalid create auth_token JSON: {e}")))?;
         let token = parsed.into_token().ok_or_else(|| {
@@ -559,38 +601,15 @@ impl GeminiInteractionsBackend {
     /// Accepts either `"auth_tokens/<id>"` or a bare `"<id>"`. Requires an
     /// [`InteractionsCredential::ApiKey`] backend.
     pub async fn revoke_auth_token(&self, interaction_id: &str, token: &str) -> Result<()> {
-        let api_key = self.credential().api_key_for_http()?;
         let interaction_id = validate_path_segment("interaction_id", interaction_id)?;
         let bare_token = token.strip_prefix("auth_tokens/").unwrap_or(token);
         let bare_token = validate_path_segment("auth_token", bare_token)?;
-        let url = build_interaction_url(
-            self.http_base_url(),
+        self.send_studio_rest::<()>(
+            StudioRestOp::RevokeAuthToken { redact: [token, bare_token] },
             &["interactions", interaction_id, "auth_tokens", bare_token],
-        )?;
-        let client = interactions_http_client(is_loopback_url(url.as_str()))?;
-
-        let mut req = client.delete(url);
-        if !api_key.is_empty() {
-            req = req.header("x-goog-api-key", api_key);
-        }
-        let response = req.send().await.map_err(|e| {
-            // Strip URL so the revoked auth_token path segment never enters logs/errors.
-            RealtimeError::connection(format!(
-                "DELETE /interactions/{{id}}/auth_tokens/{{token}} failed: {}",
-                e.without_url()
-            ))
-        })?;
-        let status = response.status();
-        let response_text = response.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(classify_http_error(
-                status,
-                &response_text,
-                "revoke auth_token",
-                false,
-                &[token, bare_token],
-            ));
-        }
+            None,
+        )
+        .await?;
         Ok(())
     }
 }
@@ -1266,129 +1285,6 @@ impl GeminiInteractionsSession {
         res
     }
 
-    async fn end_with_drain(&self, control: ControlFrame) -> Result<bool> {
-        match self.protocol.apply(LifecycleEvent::BeginEnd(PendingEnd::Complete)) {
-            LifecycleEffect::Proceed => {}
-            LifecycleEffect::AlreadyDone => return Ok(true),
-            _ => return Ok(false),
-        }
-
-        let mut guard = LifecycleSendGuard::new(self);
-        match self.send_confirmed_control_frame(&guard, control).await {
-            Ok(()) => {
-                let _ = self.protocol.apply(LifecycleEvent::WriterFlushed);
-            }
-            Err(err) => {
-                let _ = self.protocol.apply(LifecycleEvent::WriterFailed);
-                guard.disarm();
-                self.shutdown_writer().await;
-                return Err(err);
-            }
-        }
-
-        // Once the writer has flushed the terminal control frame, wait until
-        // `ProtocolCore` reaches `Ended(_)` or `transport_open == false`
-        // (either via the active `receive_raw()` reader or by draining directly
-        // if no reader holds `self.receiver`).
-        let deadline = tokio::time::Instant::now() + self.complete_drain_timeout;
-
-        loop {
-            let notified = self.protocol.changed.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if self.protocol.core.lock().is_drain_done() {
-                break;
-            }
-            if tokio::time::Instant::now() >= deadline {
-                tracing::debug!(
-                    "timed out awaiting terminal usage ack during interaction end drain; closing transport"
-                );
-                break;
-            }
-
-            let lock_step = tokio::time::timeout_at(deadline, async {
-                tokio::select! {
-                    biased;
-                    () = &mut notified => None,
-                    rx_guard = self.receiver.lock() => Some(rx_guard),
-                }
-            })
-            .await;
-
-            match lock_step {
-                Ok(None) => continue,
-                Err(_) => {
-                    tracing::debug!(
-                        "timed out waiting for active reader during interaction end drain; closing transport"
-                    );
-                    break;
-                }
-                Ok(Some(mut rx_guard)) => {
-                    let Some(rx) = rx_guard.as_mut() else {
-                        break;
-                    };
-                    while !self.protocol.core.lock().is_drain_done() {
-                        let next_msg = tokio::time::timeout_at(deadline, async {
-                            tokio::select! {
-                                biased;
-                                () = self.reader_cancel.cancelled() => None,
-                                msg = rx.next() => Some(msg),
-                            }
-                        })
-                        .await;
-                        match next_msg {
-                            Ok(None) => {
-                                *rx_guard = None;
-                                break;
-                            }
-                            Ok(Some(Some(Ok(Message::Text(text))))) => {
-                                if self.handle_complete_drain_frame(&text).is_err() {
-                                    break;
-                                }
-                            }
-                            Ok(Some(Some(Ok(Message::Binary(bytes))))) => {
-                                if let Ok(text) = String::from_utf8(bytes.to_vec())
-                                    && self.handle_complete_drain_frame(&text).is_err()
-                                {
-                                    break;
-                                }
-                            }
-                            Ok(Some(Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))))) => {}
-                            Ok(Some(Some(Ok(Message::Close(close_frame))))) => {
-                                let code = close_frame.as_ref().map(|f| u16::from(f.code));
-                                let reason = close_frame
-                                    .as_ref()
-                                    .map(|f| f.reason.to_string())
-                                    .unwrap_or_default();
-                                let expired = is_expired_message(&reason);
-                                self.protocol.record_server_close(
-                                    DisconnectReason { code, reason },
-                                    expired,
-                                );
-                                *rx_guard = None;
-                                break;
-                            }
-                            Ok(Some(Some(Err(_)) | None)) => {
-                                *rx_guard = None;
-                                self.protocol.mark_transport_closed();
-                                break;
-                            }
-                            Err(_) => break,
-                            Ok(Some(Some(Ok(_)))) => {}
-                        }
-                    }
-                    break;
-                }
-            }
-        }
-
-        let _ = self.protocol.apply(LifecycleEvent::DrainTimedOut);
-        let outcome = self.protocol.core.lock().complete_outcome();
-        guard.disarm();
-        self.shutdown_writer().await;
-        outcome
-    }
-
     async fn receive_raw(&self) -> Option<Result<ServerEvent>> {
         match self.protocol.core.lock().poll_lifecycle() {
             PollLifecycle::Event(event) => return Some(Ok(event)),
@@ -1928,12 +1824,151 @@ impl RealtimeSession for GeminiInteractionsSession {
     }
 }
 
+impl GeminiInteractionsSession {
+    async fn end_with_drain(&self, control: ControlFrame) -> Result<bool> {
+        match self.protocol.apply(LifecycleEvent::BeginEnd(PendingEnd::Complete)) {
+            LifecycleEffect::Proceed => {}
+            LifecycleEffect::AlreadyDone => return Ok(true),
+            _ => return Ok(false),
+        }
+
+        let mut guard = LifecycleSendGuard::new(self);
+        match self.send_confirmed_control_frame(&guard, control).await {
+            Ok(()) => {
+                let _ = self.protocol.apply(LifecycleEvent::WriterFlushed);
+            }
+            Err(err) => {
+                let _ = self.protocol.apply(LifecycleEvent::WriterFailed);
+                guard.disarm();
+                self.shutdown_writer().await;
+                return Err(err);
+            }
+        }
+
+        // Once the writer has flushed the terminal control frame, wait until
+        // `ProtocolCore` reaches `Ended(_)` or `transport_open == false`
+        // (either via the active `receive_raw()` reader or by draining directly
+        // if no reader holds `self.receiver`).
+        let deadline = tokio::time::Instant::now() + self.complete_drain_timeout;
+
+        loop {
+            let notified = self.protocol.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.protocol.core.lock().is_drain_done() {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                tracing::debug!(
+                    "timed out awaiting terminal usage ack during interaction end drain; closing transport"
+                );
+                break;
+            }
+
+            let lock_step = tokio::time::timeout_at(deadline, async {
+                tokio::select! {
+                    biased;
+                    () = &mut notified => None,
+                    rx_guard = self.receiver.lock() => Some(rx_guard),
+                }
+            })
+            .await;
+
+            match lock_step {
+                Ok(None) => continue,
+                Err(_) => {
+                    tracing::debug!(
+                        "timed out waiting for active reader during interaction end drain; closing transport"
+                    );
+                    break;
+                }
+                Ok(Some(mut rx_guard)) => {
+                    let Some(rx) = rx_guard.as_mut() else {
+                        break;
+                    };
+                    while !self.protocol.core.lock().is_drain_done() {
+                        let next_msg = tokio::time::timeout_at(deadline, async {
+                            tokio::select! {
+                                biased;
+                                () = self.reader_cancel.cancelled() => None,
+                                msg = rx.next() => Some(msg),
+                            }
+                        })
+                        .await;
+                        match next_msg {
+                            Ok(None) => {
+                                *rx_guard = None;
+                                break;
+                            }
+                            Ok(Some(Some(Ok(Message::Text(text))))) => {
+                                if self.handle_complete_drain_frame(&text).is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(Some(Some(Ok(Message::Binary(bytes))))) => {
+                                if let Ok(text) = String::from_utf8(bytes.to_vec())
+                                    && self.handle_complete_drain_frame(&text).is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Ok(Some(Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))))) => {}
+                            Ok(Some(Some(Ok(Message::Close(close_frame))))) => {
+                                let code = close_frame.as_ref().map(|f| u16::from(f.code));
+                                let reason = close_frame
+                                    .as_ref()
+                                    .map(|f| f.reason.to_string())
+                                    .unwrap_or_default();
+                                let expired = is_expired_message(&reason);
+                                self.protocol.record_server_close(
+                                    DisconnectReason { code, reason },
+                                    expired,
+                                );
+                                *rx_guard = None;
+                                break;
+                            }
+                            Ok(Some(Some(Err(_)) | None)) => {
+                                *rx_guard = None;
+                                self.protocol.mark_transport_closed();
+                                break;
+                            }
+                            Err(_) => break,
+                            Ok(Some(Some(Ok(_)))) => {}
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
+        let _ = self.protocol.apply(LifecycleEvent::DrainTimedOut);
+        let outcome = self.protocol.core.lock().complete_outcome();
+        guard.disarm();
+        self.shutdown_writer().await;
+        outcome
+    }
+}
+
 fn drain_pending_acks(outbound_rx: &mut mpsc::Receiver<OutboundCommand>, reason: &str) {
     while let Ok(pending) = outbound_rx.try_recv() {
         if let Some(ack) = pending.ack {
             let _ = ack.send(Err(RealtimeError::connection(reason)));
         }
     }
+}
+
+fn fail_writer_send(
+    protocol: &ProtocolCell,
+    outbound_rx: &mut mpsc::Receiver<OutboundCommand>,
+    ack: Option<oneshot::Sender<Result<()>>>,
+    log_msg: &'static str,
+) {
+    protocol.mark_transport_closed();
+    tracing::warn!(error_kind = "ws_send_failed", "{log_msg}");
+    if let Some(ack) = ack {
+        let _ = ack.send(Err(RealtimeError::connection("WebSocket writer send failed")));
+    }
+    drain_pending_acks(outbound_rx, "WebSocket writer terminated before send");
 }
 
 fn spawn_writer_task(
@@ -1962,47 +1997,34 @@ fn spawn_writer_task(
                     break;
                 }
                 cmd = outbound_rx.recv() => {
-                    match cmd {
-                        Some(cmd) => {
-                            let should_close = matches!(cmd.message, Message::Close(_));
-                            let is_audio = cmd.is_audio;
-                            match sink.send(cmd.message).await {
-                                Ok(()) => {
-                                    if is_audio
-                                        && let Some(interval) = silence_keepalive
-                                    {
-                                        silence_sleep
-                                            .as_mut()
-                                            .reset(tokio::time::Instant::now() + interval);
-                                        silence_armed = true;
-                                    }
-                                    if let Some(ack) = cmd.ack {
-                                        let _ = ack.send(Ok(()));
-                                    }
-                                    if should_close {
-                                        break;
-                                    }
-                                }
-                                Err(_error) => {
-                                    protocol.mark_transport_closed();
-                                    tracing::warn!(
-                                        error_kind = "ws_send_failed",
-                                        "Gemini Live Interactions WebSocket writer send failed"
-                                    );
-                                    if let Some(ack) = cmd.ack {
-                                        let _ = ack.send(Err(RealtimeError::connection(
-                                            "WebSocket writer send failed",
-                                        )));
-                                    }
-                                    drain_pending_acks(
-                                        &mut outbound_rx,
-                                        "WebSocket writer terminated before send",
-                                    );
-                                    break;
-                                }
+                    let Some(cmd) = cmd else { break };
+                    let should_close = matches!(cmd.message, Message::Close(_));
+                    match sink.send(cmd.message).await {
+                        Ok(()) => {
+                            if cmd.is_audio
+                                && let Some(interval) = silence_keepalive
+                            {
+                                silence_sleep
+                                    .as_mut()
+                                    .reset(tokio::time::Instant::now() + interval);
+                                silence_armed = true;
+                            }
+                            if let Some(ack) = cmd.ack {
+                                let _ = ack.send(Ok(()));
+                            }
+                            if should_close {
+                                break;
                             }
                         }
-                        None => break,
+                        Err(_error) => {
+                            fail_writer_send(
+                                &protocol,
+                                &mut outbound_rx,
+                                cmd.ack,
+                                "Gemini Live Interactions WebSocket writer send failed",
+                            );
+                            break;
+                        }
                     }
                 }
                 () = &mut silence_sleep, if silence_armed => {
@@ -2031,14 +2053,11 @@ fn spawn_writer_task(
                                 .reset(tokio::time::Instant::now() + interval);
                         }
                         Err(_error) => {
-                            protocol.mark_transport_closed();
-                            tracing::warn!(
-                                error_kind = "ws_send_failed",
-                                "Gemini Live Interactions WebSocket keepalive send failed"
-                            );
-                            drain_pending_acks(
+                            fail_writer_send(
+                                &protocol,
                                 &mut outbound_rx,
-                                "WebSocket writer terminated before send",
+                                None,
+                                "Gemini Live Interactions WebSocket keepalive send failed",
                             );
                             break;
                         }
@@ -2163,31 +2182,13 @@ async fn create_interaction(
     backend: &GeminiInteractionsBackend,
     body: &CreateInteractionRequest,
 ) -> Result<String> {
-    let api_key = backend.credential().api_key_for_http()?;
-    let url = backend.interactions_create_url();
-    let client = interactions_http_client(is_loopback_url(&url))?;
-
-    let mut req = client.post(&url).json(body);
-    if !api_key.is_empty() {
-        req = req.header("x-goog-api-key", api_key);
-    }
-
-    let response = req.send().await.map_err(|e| {
-        RealtimeError::connection(format!("POST /interactions failed: {}", e.without_url()))
-    })?;
-    let status = response.status();
-    let response_text = response.text().await.unwrap_or_default();
-
-    if !status.is_success() {
-        return Err(classify_http_error(status, &response_text, "create", true, &[]));
-    }
-
+    let response_text =
+        backend.send_studio_rest(StudioRestOp::Create, &["interactions"], Some(body)).await?;
     let parsed: WireCreateResponse = serde_json::from_str(&response_text)
         .map_err(|e| RealtimeError::protocol(format!("invalid create interaction JSON: {e}")))?;
-    let id = parsed.id.filter(|id| !id.trim().is_empty()).ok_or_else(|| {
+    parsed.id.filter(|id| !id.trim().is_empty()).ok_or_else(|| {
         RealtimeError::protocol("POST /interactions response missing non-empty 'id'")
-    })?;
-    Ok(id)
+    })
 }
 
 #[cfg(test)]
