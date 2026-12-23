@@ -82,7 +82,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use tokio_util::sync::CancellationToken;
 
 use crate::audio::{AudioChunk, AudioEncoding, AudioFormat};
-use crate::config::{RealtimeConfig, ToolDefinition, VadMode};
+use crate::config::{RealtimeConfig, ToolDefinition};
 use crate::error::{RealtimeError, Result};
 use crate::events::{ClientEvent, ServerEvent, ToolResponse};
 use crate::model::RealtimeModel;
@@ -861,10 +861,7 @@ impl GeminiInteractionsSession {
         silence_keepalive: Option<Duration>,
     ) -> Result<Self> {
         adk_core::ensure_crypto_provider();
-        validate_silence_keepalive(silence_keepalive)?;
         let normalized_model = normalize_model_id(model);
-        let profile = InteractionsModelProfile::from_model_id(&normalized_model);
-        profile.validate_config(&config)?;
         Self::attach_with_deadline(
             backend,
             &normalized_model,
@@ -891,7 +888,9 @@ impl GeminiInteractionsSession {
         }
         validate_silence_keepalive(silence_keepalive)?;
         let profile = InteractionsModelProfile::from_model_id(normalized_model);
-        let (_, thinking_active) = profile.resolve_thinking(&config)?;
+        let parsed_cfg = profile.parse_config(&config)?;
+        let thinking_active = parsed_cfg.thinking_active;
+        let vad_manual = parsed_cfg.audio_config.is_manual();
 
         let ws_url = backend.websocket_url();
         let request = backend.credential().apply_ws_auth(ws_url)?;
@@ -1001,8 +1000,6 @@ impl GeminiInteractionsSession {
             silence_keepalive,
         );
 
-        let vad_manual =
-            config.turn_detection.as_ref().is_some_and(|vad| vad.mode == VadMode::None);
         let started_with_tools = config.tools.as_ref().is_some_and(|tools| !tools.is_empty());
         let (replacement_deadline_tx, replacement_deadline_rx) = watch::channel(None);
 

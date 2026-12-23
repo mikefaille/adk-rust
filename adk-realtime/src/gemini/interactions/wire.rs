@@ -83,46 +83,70 @@ impl InteractionsModelProfile {
         }
     }
 
-    /// Validate a [`RealtimeConfig`] against this model profile's Live Interactions rules.
-    pub fn validate_config(&self, config: &RealtimeConfig) -> Result<()> {
+    /// Parse and validate all profile-governed configuration invariants once
+    /// ("Parse, Don't Validate"), returning typed proof witnesses consumed
+    /// directly by [`build_create_request_dto`].
+    pub(super) fn parse_config(&self, config: &RealtimeConfig) -> Result<ParsedProfileConfig> {
         if config.affective_dialog == Some(true) {
             return Err(RealtimeError::config(
                 "Live Interactions does not support affective_dialog; omit affective_dialog or set it to false",
             ));
         }
-        if let Some(store_val) = config.extra.as_ref().and_then(|extra| extra.get("store")) {
-            match store_val.as_bool() {
-                Some(false) => {}
-                Some(true) => {
+        let store = StoreDisabled::parse(config.extra.as_ref())?;
+        let (thinking_level, thinking_active) = self.resolve_thinking(config)?;
+        let audio_config = self.parse_audio_config(config)?;
+        Ok(ParsedProfileConfig { store, thinking_level, thinking_active, audio_config })
+    }
+
+    fn parse_audio_config(&self, config: &RealtimeConfig) -> Result<AudioConfig> {
+        let Some(vad) = &config.turn_detection else {
+            return Ok(AudioConfig::auto_default());
+        };
+        match vad.mode {
+            VadMode::None => {
+                if matches!(self, Self::LiveDuplex1) {
                     return Err(RealtimeError::config(
-                        "Live Interactions does not support store: true; omit store or set it to false",
+                        "gemini-live-duplex-1 does not support manual VAD (VadMode::None); use automatic server VAD",
                     ));
                 }
-                None => {
-                    return Err(RealtimeError::config("extra.store must be a boolean"));
+                if vad.start_of_speech_sensitivity.is_some()
+                    || vad.end_of_speech_sensitivity.is_some()
+                    || vad.prefix_padding_ms.is_some()
+                    || vad.silence_duration_ms.is_some()
+                {
+                    return Err(RealtimeError::config(
+                        "manual VAD (VadMode::None) cannot be combined with automatic VAD tuning fields",
+                    ));
                 }
+                Ok(AudioConfig {
+                    input_stream: "audio/pcm;rate=16000",
+                    vad_mode: "manual",
+                    start_of_speech_sensitivity: None,
+                    end_of_speech_sensitivity: None,
+                    prefix_padding_ms: None,
+                    silence_duration_ms: None,
+                })
             }
+            VadMode::ServerVad | VadMode::SemanticVad => Ok(AudioConfig {
+                input_stream: "audio/pcm;rate=16000",
+                vad_mode: "auto",
+                start_of_speech_sensitivity: vad.start_of_speech_sensitivity.map(|s| match s {
+                    StartOfSpeechSensitivity::High => "high",
+                    StartOfSpeechSensitivity::Low => "low",
+                }),
+                end_of_speech_sensitivity: vad.end_of_speech_sensitivity.map(|s| match s {
+                    EndOfSpeechSensitivity::High => "high",
+                    EndOfSpeechSensitivity::Low => "low",
+                }),
+                prefix_padding_ms: vad.prefix_padding_ms,
+                silence_duration_ms: vad.silence_duration_ms,
+            }),
         }
-        let _ = self.resolve_thinking(config)?;
-        if let Some(vad) = &config.turn_detection
-            && vad.mode == VadMode::None
-        {
-            if matches!(self, Self::LiveDuplex1) {
-                return Err(RealtimeError::config(
-                    "gemini-live-duplex-1 does not support manual VAD (VadMode::None); use automatic server VAD",
-                ));
-            }
-            if vad.start_of_speech_sensitivity.is_some()
-                || vad.end_of_speech_sensitivity.is_some()
-                || vad.prefix_padding_ms.is_some()
-                || vad.silence_duration_ms.is_some()
-            {
-                return Err(RealtimeError::config(
-                    "manual VAD (VadMode::None) cannot be combined with automatic VAD tuning fields",
-                ));
-            }
-        }
-        Ok(())
+    }
+
+    /// Validate a [`RealtimeConfig`] against this model profile's Live Interactions rules.
+    pub fn validate_config(&self, config: &RealtimeConfig) -> Result<()> {
+        self.parse_config(config).map(|_| ())
     }
 
     /// Whether this model permits mid-session discrete `input` WebSocket turns
@@ -187,17 +211,67 @@ impl ControlFrame {
     }
 }
 
+/// Proof witness that Live Interactions persistence is disabled (`store: false`).
+///
+/// Cardinality 1: makes `store: true` unrepresentable on [`CreateInteractionRequest`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct StoreDisabled;
+
+impl Serialize for StoreDisabled {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.serialize_bool(false)
+    }
+}
+
+impl StoreDisabled {
+    pub(super) fn parse(extra: Option<&Value>) -> Result<Self> {
+        match extra.and_then(|e| e.get("store")) {
+            None | Some(Value::Bool(false)) => Ok(Self),
+            Some(Value::Bool(true)) => Err(RealtimeError::config(
+                "Live Interactions does not support store: true; omit store or set it to false",
+            )),
+            Some(_) => Err(RealtimeError::config("extra.store must be a boolean")),
+        }
+    }
+}
+
+/// Create-time seeded input paired with its delivery mode (default `"silent"`).
+///
+/// Eliminates the illegal `(input: None, input_mode: Some(_))` product state.
+#[derive(Debug, Serialize)]
+pub(super) struct SeededInput {
+    pub input: Value,
+    pub input_mode: String,
+}
+
+impl SeededInput {
+    pub(super) fn parse(extra: Option<&Value>) -> Option<Self> {
+        let extra = extra?;
+        let seeded = extra.get("input")?;
+        let mode = extra.get("input_mode").and_then(Value::as_str).unwrap_or("silent");
+        Some(Self { input: seeded.clone(), input_mode: mode.to_string() })
+    }
+}
+
+/// Validated profile-governed configuration witnesses produced once by
+/// [`InteractionsModelProfile::parse_config`].
+#[derive(Debug)]
+pub(super) struct ParsedProfileConfig {
+    pub store: StoreDisabled,
+    pub thinking_level: Option<String>,
+    pub thinking_active: bool,
+    pub audio_config: AudioConfig,
+}
+
 /// Outbound `POST /v1beta/interactions` request body.
 #[derive(Debug, Serialize)]
 pub(super) struct CreateInteractionRequest {
     pub model: String,
-    pub store: bool,
+    pub store: StoreDisabled,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub system_instruction: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input_mode: Option<String>,
+    #[serde(flatten)]
+    pub seeded_input: Option<SeededInput>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<InteractionTool>,
     pub generation_config: GenerationConfig,
@@ -239,6 +313,23 @@ pub(super) struct AudioConfig {
     pub prefix_padding_ms: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub silence_duration_ms: Option<u32>,
+}
+
+impl AudioConfig {
+    const fn auto_default() -> Self {
+        Self {
+            input_stream: "audio/pcm;rate=16000",
+            vad_mode: "auto",
+            start_of_speech_sensitivity: None,
+            end_of_speech_sensitivity: None,
+            prefix_padding_ms: None,
+            silence_duration_ms: None,
+        }
+    }
+
+    pub(super) fn is_manual(&self) -> bool {
+        self.vad_mode == "manual"
+    }
 }
 
 /// Bilingual input transcription language pinning and custom vocabulary (`#4209` Q2).
@@ -840,21 +931,10 @@ pub(super) fn build_create_request_dto(
     config: &RealtimeConfig,
 ) -> Result<CreateInteractionRequest> {
     let profile = InteractionsModelProfile::from_model_id(model);
-    profile.validate_config(config)?;
-
-    let store = false;
-
-    let (input, input_mode) = if let Some(extra) = &config.extra
-        && let Some(seeded) = extra.get("input")
-    {
-        let mode = extra.get("input_mode").and_then(Value::as_str).unwrap_or("silent").to_string();
-        (Some(seeded.clone()), Some(mode))
-    } else {
-        (None, None)
-    };
-
+    let ParsedProfileConfig { store, thinking_level, audio_config, .. } =
+        profile.parse_config(config)?;
+    let seeded_input = SeededInput::parse(config.extra.as_ref());
     let tools = compile_interactions_tools(config.tools.as_deref())?;
-    let (thinking_level, _) = profile.resolve_thinking(config)?;
 
     let language = config.language.as_ref().map(|l| l.as_str().to_string()).or_else(|| {
         config
@@ -868,41 +948,6 @@ pub(super) fn build_create_request_dto(
         Some([SpeechConfigEntry { voice: config.voice.clone(), language }])
     } else {
         None
-    };
-
-    let audio_config = match &config.turn_detection {
-        Some(vad) => match vad.mode {
-            VadMode::None => AudioConfig {
-                input_stream: "audio/pcm;rate=16000",
-                vad_mode: "manual",
-                start_of_speech_sensitivity: None,
-                end_of_speech_sensitivity: None,
-                prefix_padding_ms: None,
-                silence_duration_ms: None,
-            },
-            VadMode::ServerVad | VadMode::SemanticVad => AudioConfig {
-                input_stream: "audio/pcm;rate=16000",
-                vad_mode: "auto",
-                start_of_speech_sensitivity: vad.start_of_speech_sensitivity.map(|s| match s {
-                    StartOfSpeechSensitivity::High => "high",
-                    StartOfSpeechSensitivity::Low => "low",
-                }),
-                end_of_speech_sensitivity: vad.end_of_speech_sensitivity.map(|s| match s {
-                    EndOfSpeechSensitivity::High => "high",
-                    EndOfSpeechSensitivity::Low => "low",
-                }),
-                prefix_padding_ms: vad.prefix_padding_ms,
-                silence_duration_ms: vad.silence_duration_ms,
-            },
-        },
-        None => AudioConfig {
-            input_stream: "audio/pcm;rate=16000",
-            vad_mode: "auto",
-            start_of_speech_sensitivity: None,
-            end_of_speech_sensitivity: None,
-            prefix_padding_ms: None,
-            silence_duration_ms: None,
-        },
     };
 
     let transcription_config =
@@ -919,8 +964,7 @@ pub(super) fn build_create_request_dto(
         model: normalize_model_id(model),
         store,
         system_instruction: config.instruction.clone(),
-        input,
-        input_mode,
+        seeded_input,
         tools,
         generation_config: GenerationConfig {
             temperature: config.temperature,
@@ -1298,5 +1342,28 @@ mod tests {
         assert_eq!(metered.audio_seconds, Some(15));
         assert_eq!(metered.audio_video_seconds, Some(5));
         assert_eq!(metered.total_tokens, 0);
+    }
+
+    #[test]
+    fn store_disabled_witness_and_seeded_input_make_illegal_wire_states_unrepresentable() {
+        assert_eq!(StoreDisabled::parse(None).unwrap(), StoreDisabled);
+        assert_eq!(StoreDisabled::parse(Some(&json!({ "store": false }))).unwrap(), StoreDisabled);
+        assert_eq!(serde_json::to_value(StoreDisabled).unwrap(), json!(false));
+        assert!(matches!(
+            StoreDisabled::parse(Some(&json!({ "store": true }))),
+            Err(RealtimeError::ConfigError(_))
+        ));
+        assert!(matches!(
+            StoreDisabled::parse(Some(&json!({ "store": "false" }))),
+            Err(RealtimeError::ConfigError(_))
+        ));
+
+        // Setting `input_mode` without `input` emits neither field on the wire.
+        let orphan_mode =
+            RealtimeConfig { extra: Some(json!({ "input_mode": "silent" })), ..Default::default() };
+        let body = build_create_request("gemini-live-1", &orphan_mode).unwrap();
+        assert_eq!(body["store"], json!(false));
+        assert!(body.get("input").is_none());
+        assert!(body.get("input_mode").is_none());
     }
 }
