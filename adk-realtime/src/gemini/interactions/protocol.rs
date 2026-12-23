@@ -225,6 +225,16 @@ pub(super) enum ToolResponsePlan {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum KeepaliveEligibility {
+    /// Transport is open and session is `Active`; emit a silence keepalive frame now.
+    Emit,
+    /// Transport is open and teardown is only `Claimed` (rollback still possible); defer and re-arm.
+    Defer,
+    /// Transport is closed or lifecycle has irreversibly left `Active`; disarm keepalive permanently.
+    Disarm,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CallPhase {
     Pending,
     Sending,
@@ -864,22 +874,19 @@ impl ProtocolCore {
         !self.transport_open || matches!(self.phase, SessionLifecycle::Ended(_))
     }
 
-    pub(super) fn is_active_writable(&self) -> bool {
-        matches!(self.phase, SessionLifecycle::Active) && self.transport_open
-    }
-
-    /// True once lifecycle or transport has irreversibly left `Active` (so a
-    /// pre-enqueue `Ending(Claimed(_))` guard rollback cannot restore `Active`).
-    pub(super) fn is_permanently_inactive(&self) -> bool {
-        !self.transport_open
-            || matches!(
-                self.phase,
-                SessionLifecycle::Handoff
-                    | SessionLifecycle::Ended(_)
-                    | SessionLifecycle::Ending(
-                        EndingPhase::Flushing(_) | EndingPhase::DrainingComplete
-                    )
-            )
+    pub(super) fn keepalive_eligibility(&self) -> KeepaliveEligibility {
+        if !self.transport_open {
+            return KeepaliveEligibility::Disarm;
+        }
+        match self.phase {
+            SessionLifecycle::Active => KeepaliveEligibility::Emit,
+            SessionLifecycle::Ending(EndingPhase::Claimed(_)) => KeepaliveEligibility::Defer,
+            SessionLifecycle::Handoff
+            | SessionLifecycle::Ended(_)
+            | SessionLifecycle::Ending(EndingPhase::Flushing(_) | EndingPhase::DrainingComplete) => {
+                KeepaliveEligibility::Disarm
+            }
+        }
     }
 
     pub(super) fn ensure_writable(&self) -> Result<()> {
