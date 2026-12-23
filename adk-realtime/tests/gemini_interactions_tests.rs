@@ -2956,12 +2956,14 @@ async fn duplex_audio_scoped_silence_keepalive_ticks_across_non_audio_pauses_on_
     let frames_srv = Arc::clone(&frames);
     let saw_video = Arc::new(Notify::new());
     let saw_video_srv = Arc::clone(&saw_video);
+    let (server_done_tx, mut server_done_rx) = tokio::sync::watch::channel(false);
 
     let server = MockInteractionsServer::start(
         "int-duplex-keepalive",
         Arc::new(move |mut ws, _| {
             let frames = Arc::clone(&frames_srv);
             let saw_video = Arc::clone(&saw_video_srv);
+            let server_done_tx = server_done_tx.clone();
             Box::pin(async move {
                 let _ = read_client_json(&mut ws).await;
                 send_server_json(&mut ws, json!({ "event_type": "interaction.connected" })).await;
@@ -2986,8 +2988,16 @@ async fn duplex_audio_scoped_silence_keepalive_ticks_across_non_audio_pauses_on_
                         ev_type.as_str(),
                         "interaction.cancel" | "interaction.complete" | "interaction.disconnect"
                     ) {
-                        // Hold socket open briefly so any leaked post-end keepalive would be captured.
-                        tokio::time::sleep(Duration::from_millis(120)).await;
+                        // Actively read during >2 keepalive intervals (160ms vs 60ms tick)
+                        // while the client awaits terminal ack so any leaked post-end keepalive
+                        // frame is captured instead of left unread in the socket buffer.
+                        let observe_until =
+                            tokio::time::Instant::now() + Duration::from_millis(160);
+                        while let Ok(Some(extra)) =
+                            tokio::time::timeout_at(observe_until, read_client_json(&mut ws)).await
+                        {
+                            frames.lock().push(extra);
+                        }
                         if ev_type == "interaction.cancel" {
                             send_server_json(
                                 &mut ws,
@@ -2995,6 +3005,10 @@ async fn duplex_audio_scoped_silence_keepalive_ticks_across_non_audio_pauses_on_
                             )
                             .await;
                         }
+                        while let Some(trailing) = read_client_json(&mut ws).await {
+                            frames.lock().push(trailing);
+                        }
+                        let _ = server_done_tx.send(true);
                         break;
                     }
                 }
@@ -3075,6 +3089,10 @@ async fn duplex_audio_scoped_silence_keepalive_ticks_across_non_audio_pauses_on_
 
     // Phase 4: once complete_silently() begins, ZERO silence keepalive frames arrive after cancel.
     assert!(session.complete_silently().await.unwrap());
+    tokio::time::timeout(Duration::from_secs(2), server_done_rx.wait_for(|&done| done))
+        .await
+        .expect("mock server must finish draining post-cancel observation window")
+        .unwrap();
     let recorded = frames.lock().clone();
     let cancel_idx = recorded
         .iter()
@@ -3089,21 +3107,20 @@ async fn duplex_audio_scoped_silence_keepalive_ticks_across_non_audio_pauses_on_
 async fn duplex_suspend_detached_emits_zero_keepalive_frames_after_disconnect() {
     let frames: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let frames_srv = Arc::clone(&frames);
+    let (server_done_tx, mut server_done_rx) = tokio::sync::watch::channel(false);
 
     let server = MockInteractionsServer::start(
         "int-duplex-detach-ka",
         Arc::new(move |mut ws, _| {
             let frames = Arc::clone(&frames_srv);
+            let server_done_tx = server_done_tx.clone();
             Box::pin(async move {
                 let _ = read_client_json(&mut ws).await;
                 send_server_json(&mut ws, json!({ "event_type": "interaction.connected" })).await;
                 while let Some(frame) = read_client_json(&mut ws).await {
-                    let is_disc = frame["event_type"] == "interaction.disconnect";
                     frames.lock().push(frame);
-                    if is_disc {
-                        tokio::time::sleep(Duration::from_millis(120)).await;
-                    }
                 }
+                let _ = server_done_tx.send(true);
             })
         }),
     )
@@ -3114,6 +3131,10 @@ async fn duplex_suspend_detached_emits_zero_keepalive_frames_after_disconnect() 
     let session = model.connect(RealtimeConfig::default()).await.unwrap();
     let _ = session.next_event().await;
     assert!(session.suspend_detached().await.unwrap());
+    tokio::time::timeout(Duration::from_secs(2), server_done_rx.wait_for(|&done| done))
+        .await
+        .expect("mock server must drain WebSocket to EOF after suspend_detached")
+        .unwrap();
 
     let recorded = frames.lock().clone();
     let disc_idx = recorded
