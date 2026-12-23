@@ -18,7 +18,7 @@ use adk_realtime::gemini::{GeminiInteractionsBackend, GeminiInteractionsModel};
 use adk_realtime::metering::RealtimePricing;
 use adk_realtime::model::BoxedModel;
 use adk_realtime::recovery::{DeliveryCertainty, RecoveryContinuity, RecoveryPolicy};
-use adk_realtime::{RealtimeError, RealtimeModel, RealtimeRunner};
+use adk_realtime::{RealtimeError, RealtimeModel, RealtimeRunner, RealtimeSession};
 use base64::Engine;
 use futures::{SinkExt, StreamExt};
 use parking_lot::Mutex;
@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
-use tokio_tungstenite::accept_async;
+use tokio_tungstenite::accept_hdr_async;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
 
@@ -39,11 +39,27 @@ type WsHandler = Arc<
         + Sync,
 >;
 
+#[derive(Clone)]
+struct RecordedHttpCall {
+    method: String,
+    path: String,
+    api_key: Option<String>,
+    body: Value,
+}
+
+#[derive(Clone)]
+struct RecordedWsRequest {
+    uri: String,
+    api_key: Option<String>,
+}
+
 struct MockInteractionsServer {
     http_base_url: String,
     ws_url: String,
     create_requests: Arc<Mutex<Vec<Value>>>,
     create_api_keys: Arc<Mutex<Vec<Option<String>>>>,
+    http_calls: Arc<Mutex<Vec<RecordedHttpCall>>>,
+    ws_requests: Arc<Mutex<Vec<RecordedWsRequest>>>,
     ws_connections: Arc<AtomicUsize>,
     _http_task: tokio::task::JoinHandle<()>,
     _ws_task: tokio::task::JoinHandle<()>,
@@ -58,8 +74,10 @@ impl MockInteractionsServer {
 
         let create_requests = Arc::new(Mutex::new(Vec::new()));
         let create_api_keys = Arc::new(Mutex::new(Vec::new()));
+        let http_calls = Arc::new(Mutex::new(Vec::new()));
         let create_requests_clone = Arc::clone(&create_requests);
         let create_api_keys_clone = Arc::clone(&create_api_keys);
+        let http_calls_clone = Arc::clone(&http_calls);
 
         let http_task = tokio::spawn(async move {
             loop {
@@ -68,6 +86,7 @@ impl MockInteractionsServer {
                 };
                 let reqs = Arc::clone(&create_requests_clone);
                 let keys = Arc::clone(&create_api_keys_clone);
+                let calls = Arc::clone(&http_calls_clone);
                 tokio::spawn(async move {
                     let mut buf = Vec::new();
                     let mut chunk = [0u8; 4096];
@@ -84,9 +103,14 @@ impl MockInteractionsServer {
                         }
                     };
                     let headers_str = String::from_utf8_lossy(&buf[..header_end]);
+                    let mut lines = headers_str.lines();
+                    let req_line = lines.next().unwrap_or_default();
+                    let mut req_parts = req_line.split_whitespace();
+                    let method = req_parts.next().unwrap_or_default().to_string();
+                    let path = req_parts.next().unwrap_or_default().to_string();
                     let mut content_length = 0usize;
                     let mut api_key = None;
-                    for line in headers_str.lines() {
+                    for line in lines {
                         let lower = line.to_ascii_lowercase();
                         if let Some(rest) = lower.strip_prefix("content-length:") {
                             content_length = rest.trim().parse().unwrap_or(0);
@@ -104,12 +128,30 @@ impl MockInteractionsServer {
                         buf.extend_from_slice(&chunk[..n]);
                     }
                     let body_bytes = &buf[header_end..header_end + content_length];
-                    if let Ok(parsed) = serde_json::from_slice::<Value>(body_bytes) {
-                        reqs.lock().push(parsed);
+                    let parsed_body = if content_length > 0 {
+                        serde_json::from_slice::<Value>(body_bytes).unwrap_or(Value::Null)
+                    } else {
+                        Value::Null
+                    };
+                    if parsed_body != Value::Null {
+                        reqs.lock().push(parsed_body.clone());
                     }
-                    keys.lock().push(api_key);
+                    keys.lock().push(api_key.clone());
+                    calls.lock().push(RecordedHttpCall {
+                        method: method.clone(),
+                        path: path.clone(),
+                        api_key,
+                        body: parsed_body,
+                    });
 
-                    let resp_body = json!({ "id": interaction_id }).to_string();
+                    let resp_body = if method == "POST" && path.ends_with("/auth_tokens") {
+                        json!({ "name": "auth_tokens/0123456789abcdef0123456789abcdef" })
+                            .to_string()
+                    } else if method == "DELETE" {
+                        json!({}).to_string()
+                    } else {
+                        json!({ "id": interaction_id }).to_string()
+                    };
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                         resp_body.len(),
@@ -122,7 +164,9 @@ impl MockInteractionsServer {
         });
 
         let ws_connections = Arc::new(AtomicUsize::new(0));
+        let ws_requests = Arc::new(Mutex::new(Vec::new()));
         let ws_connections_clone = Arc::clone(&ws_connections);
+        let ws_requests_clone = Arc::clone(&ws_requests);
         let ws_task = tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = ws_listener.accept().await else {
@@ -130,8 +174,24 @@ impl MockInteractionsServer {
                 };
                 let conn_idx = ws_connections_clone.fetch_add(1, Ordering::SeqCst);
                 let handler = Arc::clone(&ws_handler);
+                let reqs = Arc::clone(&ws_requests_clone);
                 tokio::spawn(async move {
-                    if let Ok(ws) = accept_async(stream).await {
+                    let mut captured_uri = String::new();
+                    let mut captured_key = None;
+                    #[allow(clippy::result_large_err)]
+                    let callback =
+                        |req: &tokio_tungstenite::tungstenite::handshake::server::Request, resp| {
+                            captured_uri = req.uri().to_string();
+                            captured_key = req
+                                .headers()
+                                .get("x-goog-api-key")
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_owned);
+                            Ok(resp)
+                        };
+                    if let Ok(ws) = accept_hdr_async(stream, callback).await {
+                        reqs.lock()
+                            .push(RecordedWsRequest { uri: captured_uri, api_key: captured_key });
                         handler(ws, conn_idx).await;
                     }
                 });
@@ -143,6 +203,8 @@ impl MockInteractionsServer {
             ws_url: format!("ws://{ws_addr}/v1beta/interactions/live"),
             create_requests,
             create_api_keys,
+            http_calls,
+            ws_requests,
             ws_connections,
             _http_task: http_task,
             _ws_task: ws_task,
@@ -150,11 +212,11 @@ impl MockInteractionsServer {
     }
 
     fn backend(&self) -> GeminiInteractionsBackend {
-        GeminiInteractionsBackend::studio_with_endpoints(
-            "test-live-api-key",
-            &self.http_base_url,
-            &self.ws_url,
-        )
+        self.backend_with_key("test-live-api-key")
+    }
+
+    fn backend_with_key(&self, key: &str) -> GeminiInteractionsBackend {
+        GeminiInteractionsBackend::studio_with_endpoints(key, &self.http_base_url, &self.ws_url)
     }
 }
 
@@ -2429,4 +2491,686 @@ async fn send_audio_splits_large_16khz_burst_into_640_byte_frames_and_rejects_od
     assert_eq!(*chunks_received.lock(), vec![640, 640, 640]);
 
     session.close().await.unwrap();
+}
+
+fn is_zero_pcm_frame(frame: &Value) -> bool {
+    frame["event_type"] == "input.audio.append"
+        && frame["data"]
+            .as_str()
+            .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
+            .is_some_and(|decoded| decoded.len() == 640 && decoded.iter().all(|&b| b == 0))
+}
+
+#[tokio::test]
+async fn duplex_pre_transport_refusals_keep_runner_healthy_and_writable() {
+    let saw_valid_audio = Arc::new(Notify::new());
+    let saw_valid_audio_srv = Arc::clone(&saw_valid_audio);
+
+    let server = MockInteractionsServer::start(
+        "int-duplex-refusals",
+        Arc::new(move |mut ws, _| {
+            let saw_audio = Arc::clone(&saw_valid_audio_srv);
+            Box::pin(async move {
+                let _ = read_client_json(&mut ws).await;
+                send_server_json(&mut ws, json!({ "event_type": "interaction.connected" })).await;
+                while let Some(frame) = read_client_json(&mut ws).await {
+                    if frame["event_type"] == "input.audio.append"
+                        && base64::engine::general_purpose::STANDARD
+                            .decode(frame["data"].as_str().unwrap())
+                            .unwrap()
+                            .contains(&0x5A)
+                    {
+                        saw_audio.notify_one();
+                    } else if frame["event_type"] == "interaction.cancel" {
+                        send_server_json(&mut ws, json!({ "event_type": "interaction.cancelled" }))
+                            .await;
+                        break;
+                    }
+                }
+            })
+        }),
+    )
+    .await;
+
+    let model = Arc::new(
+        GeminiInteractionsModel::new(server.backend(), "gemini-live-duplex-1")
+            .with_silence_keepalive(None),
+    ) as BoxedModel;
+    let runner = RealtimeRunner::builder().model(model).build().unwrap();
+    runner.connect().await.unwrap();
+    assert!(matches!(runner.next_event().await, Some(Ok(ServerEvent::SessionCreated { .. }))));
+
+    let liveness = runner.subscribe_liveness();
+    let assert_refusal_keeps_healthy = |err: RealtimeError, expected_kind: &str| {
+        assert_eq!(err.delivery_certainty(), Some(DeliveryCertainty::NotAttempted));
+        assert!(err.is_pre_transport_refusal(), "got {err:?}");
+        assert!(matches!(
+            &err,
+            RealtimeError::WriteFailed { error, certainty: DeliveryCertainty::NotAttempted }
+                if error.kind() == expected_kind
+        ));
+        assert_eq!(
+            *liveness.borrow(),
+            adk_realtime::recovery::TransportLiveness::Healthy { generation: 0 }
+        );
+    };
+
+    assert_refusal_keeps_healthy(
+        runner.send_text("disallowed on duplex").await.unwrap_err(),
+        "config",
+    );
+    assert_refusal_keeps_healthy(
+        runner
+            .send_client_event(ClientEvent::Message {
+                role: "user".into(),
+                parts: vec![adk_core::types::Part::Text { text: "disallowed".into() }],
+            })
+            .await
+            .unwrap_err(),
+        "config",
+    );
+    assert_refusal_keeps_healthy(
+        runner
+            .send_audio_chunk(&AudioChunk::new(vec![1, 2, 3], AudioFormat::pcm16_16khz()))
+            .await
+            .unwrap_err(),
+        "audio_format",
+    );
+    assert!(runner.is_connected().await);
+
+    // Subsequent valid audio write succeeds on the exact same WS connection.
+    runner
+        .send_audio_chunk(&AudioChunk::new(vec![0x5A; 640], AudioFormat::pcm16_16khz()))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), saw_valid_audio.notified())
+        .await
+        .expect("valid audio must still flow after pre-transport refusals");
+    assert_eq!(server.ws_connections.load(Ordering::SeqCst), 1);
+    assert!(runner.complete_silently().await.unwrap());
+}
+
+#[tokio::test]
+async fn duplex_thinking_default_complete_vs_complete_silently_and_mutate_context_rules() {
+    let seen_frames: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_frames_srv = Arc::clone(&seen_frames);
+
+    let server = MockInteractionsServer::start(
+        "int-duplex-lifecycle",
+        Arc::new(move |mut ws, _| {
+            let frames = Arc::clone(&seen_frames_srv);
+            Box::pin(async move {
+                let _ = read_client_json(&mut ws).await;
+                send_server_json(&mut ws, json!({ "event_type": "interaction.connected" })).await;
+                while let Some(frame) = read_client_json(&mut ws).await {
+                    frames.lock().push(frame.clone());
+                    match frame["event_type"].as_str() {
+                        Some("interaction.cancel") => {
+                            send_server_json(
+                                &mut ws,
+                                json!({
+                                    "event_type": "interaction.cancelled",
+                                    "usage": { "total_audio_seconds": 15 }
+                                }),
+                            )
+                            .await;
+                            break;
+                        }
+                        Some("interaction.complete") => {
+                            send_server_json(
+                                &mut ws,
+                                json!({
+                                    "event_type": "interaction.completed",
+                                    "usage": { "total_audio_seconds": 30 }
+                                }),
+                            )
+                            .await;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            })
+        }),
+    )
+    .await;
+
+    let tool_a = ToolDefinition::new("tool_a").with_description("First tool");
+    let tool_b = ToolDefinition::new("tool_b").with_description("Second tool");
+
+    // 1. Duplex 1 started WITH tools and omitted thinking_level (defaults active):
+    //    - instruction edit -> RequiresResumption (no interaction.update sent)
+    //    - tools-only edit -> Applied in place via interaction.update (system_instruction omitted)
+    //    - complete_silently() -> sends interaction.cancel and drains usage
+    let duplex_model = GeminiInteractionsModel::new(server.backend(), "gemini-live-duplex-1")
+        .with_silence_keepalive(None);
+    let base_cfg = RealtimeConfig::default().with_instruction("Base").with_tool(tool_a.clone());
+    let s1 = duplex_model.connect(base_cfg.clone()).await.unwrap();
+    assert!(matches!(s1.next_event().await, Some(Ok(ServerEvent::SessionCreated { .. }))));
+
+    let res = s1.mutate_context(base_cfg.clone().with_instruction("Changed")).await.unwrap();
+    assert!(matches!(res, adk_realtime::session::ContextMutationOutcome::RequiresResumption(_)));
+
+    let mut tools_only = base_cfg.clone();
+    tools_only.tools = Some(vec![tool_a.clone(), tool_b.clone()]);
+    let res = s1.mutate_context(tools_only).await.unwrap();
+    assert!(matches!(res, adk_realtime::session::ContextMutationOutcome::Applied));
+
+    assert!(s1.complete_silently().await.unwrap());
+    match s1.next_event().await {
+        Some(Ok(ServerEvent::Usage { usage, .. })) => assert_eq!(usage.audio_seconds, Some(15)),
+        other => panic!("expected final duration Usage after complete_silently, got {other:?}"),
+    }
+
+    // 2. Explicit GeminiInteractionsSession::complete() always sends interaction.complete
+    //    even on Duplex 1 with omitted (active) thinking.
+    let s2 = adk_realtime::gemini::GeminiInteractionsSession::connect(
+        server.backend(),
+        "gemini-live-duplex-1",
+        RealtimeConfig::default(),
+    )
+    .await
+    .unwrap();
+    // Tool-less session under active thinking cannot add tools in place -> RequiresResumption.
+    let res = s2.mutate_context(RealtimeConfig::default().with_tool(tool_a.clone())).await.unwrap();
+    assert!(matches!(res, adk_realtime::session::ContextMutationOutcome::RequiresResumption(_)));
+
+    assert!(s2.complete().await.unwrap());
+    // Consume SessionCreated then final Usage drained by complete().
+    let _ = s2.next_event().await;
+    match s2.next_event().await {
+        Some(Ok(ServerEvent::Usage { usage, .. })) => assert_eq!(usage.audio_seconds, Some(30)),
+        other => panic!("expected final duration Usage after complete(), got {other:?}"),
+    }
+
+    // 3. gemini-live-1 with active thinking ("medium") and zero initial tools also returns
+    //    RequiresResumption when adding tools, without emitting interaction.update.
+    let live1_model = GeminiInteractionsModel::with_default_model(server.backend());
+    let thinking_cfg =
+        RealtimeConfig { extra: Some(json!({ "thinking_level": "medium" })), ..Default::default() };
+    let s3 = live1_model.connect(thinking_cfg.clone()).await.unwrap();
+    let res = s3.mutate_context(thinking_cfg.with_tool(tool_a)).await.unwrap();
+    assert!(matches!(res, adk_realtime::session::ContextMutationOutcome::RequiresResumption(_)));
+    assert!(s3.complete_silently().await.unwrap());
+
+    let recorded = seen_frames.lock().clone();
+    let updates: Vec<&Value> =
+        recorded.iter().filter(|f| f["event_type"] == "interaction.update").collect();
+    assert_eq!(updates.len(), 1, "only Duplex tools-only update should hit wire: {updates:?}");
+    assert!(updates[0].get("system_instruction").is_none());
+    assert_eq!(updates[0]["tools"].as_array().unwrap().len(), 2);
+
+    assert!(recorded.iter().any(|f| f["event_type"] == "interaction.cancel"));
+    assert!(recorded.iter().any(|f| f["event_type"] == "interaction.complete"));
+}
+
+#[tokio::test]
+async fn ephemeral_token_lifecycle_auth_query_and_capability_guards() {
+    use secrecy::ExposeSecret;
+
+    let saw_update = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_update_srv = Arc::clone(&saw_update);
+    let server = MockInteractionsServer::start(
+        "int-eph-1",
+        Arc::new(move |mut ws, _| {
+            let saw_upd = Arc::clone(&saw_update_srv);
+            Box::pin(async move {
+                let _ = read_client_json(&mut ws).await;
+                send_server_json(&mut ws, json!({ "event_type": "interaction.connected" })).await;
+                while let Some(frame) = read_client_json(&mut ws).await {
+                    if frame["event_type"] == "interaction.update" {
+                        saw_upd.store(true, Ordering::SeqCst);
+                    }
+                    if matches!(
+                        frame["event_type"].as_str(),
+                        Some("interaction.cancel" | "interaction.complete")
+                    ) {
+                        break;
+                    }
+                }
+            })
+        }),
+    )
+    .await;
+
+    // 1. API-key backend mints and revokes scoped auth_tokens.
+    let api_backend = server.backend_with_key("real-api-key");
+    let token =
+        api_backend.create_auth_token("int-eph-1", Some("2026-12-23T23:59:59Z")).await.unwrap();
+    assert_eq!(token.expose_secret(), "auth_tokens/0123456789abcdef0123456789abcdef");
+
+    // 2. Ephemeral backend (auto-classified from `auth_tokens/...`) redacts Debug,
+    //    rejects connect() and REST token ops without HTTP traffic, and attaches via `?auth_token=...`.
+    let eph_backend = server.backend_with_key(token.expose_secret());
+    assert!(!format!("{eph_backend:?}").contains("0123456789abcdef"));
+    assert!(matches!(
+        eph_backend.create_auth_token("int-eph-1", None).await,
+        Err(RealtimeError::ConfigError(_))
+    ));
+    assert!(matches!(
+        eph_backend.revoke_auth_token("int-eph-1", token.expose_secret()).await,
+        Err(RealtimeError::ConfigError(_))
+    ));
+
+    let eph_model = GeminiInteractionsModel::with_default_model(eph_backend);
+    assert!(matches!(
+        eph_model.connect(RealtimeConfig::default()).await,
+        Err(RealtimeError::ConfigError(_))
+    ));
+    // Only the initial POST /auth_tokens hit HTTP; connect() failed locally.
+    assert_eq!(server.http_calls.lock().len(), 1);
+
+    let cfg = RealtimeConfig::default().with_instruction("Initial");
+    let session = eph_model.attach("int-eph-1", cfg.clone()).await.unwrap();
+    assert!(matches!(session.next_event().await, Some(Ok(ServerEvent::SessionCreated { .. }))));
+
+    // Verify WS handshake carried `?auth_token=...` and NO `x-goog-api-key` header.
+    let ws_reqs = server.ws_requests.lock().clone();
+    assert_eq!(ws_reqs.len(), 1);
+    assert!(ws_reqs[0].api_key.is_none(), "ephemeral attach must not send x-goog-api-key");
+    let parsed_ws = url::Url::parse(&format!("ws://localhost{}", ws_reqs[0].uri)).unwrap();
+    let auth_param =
+        parsed_ws.query_pairs().find(|(k, _)| k == "auth_token").map(|(_, v)| v.into_owned());
+    assert_eq!(auth_param.as_deref(), Some("auth_tokens/0123456789abcdef0123456789abcdef"));
+
+    // No-op mutate_context is Applied; real changes fail fast with ConfigError and 0 wire frames.
+    assert!(matches!(
+        session.mutate_context(cfg.clone()).await.unwrap(),
+        adk_realtime::session::ContextMutationOutcome::Applied
+    ));
+    assert!(matches!(
+        session.mutate_context(cfg.with_instruction("Forbidden edit")).await,
+        Err(RealtimeError::ConfigError(_))
+    ));
+    assert!(!saw_update.load(Ordering::SeqCst));
+    session.close().await.unwrap();
+
+    // 3. API-key backend revokes the ephemeral token with stripped `auth_tokens/` prefix.
+    api_backend.revoke_auth_token("int-eph-1", token.expose_secret()).await.unwrap();
+    let calls = server.http_calls.lock().clone();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].method, "POST");
+    assert_eq!(calls[0].path, "/v1beta/interactions/int-eph-1/auth_tokens");
+    assert_eq!(calls[0].api_key.as_deref(), Some("real-api-key"));
+    assert_eq!(calls[0].body, json!({ "expire_time": "2026-12-23T23:59:59Z" }));
+    assert_eq!(calls[1].method, "DELETE");
+    assert_eq!(
+        calls[1].path,
+        "/v1beta/interactions/int-eph-1/auth_tokens/0123456789abcdef0123456789abcdef"
+    );
+    assert_eq!(calls[1].api_key.as_deref(), Some("real-api-key"));
+}
+
+#[tokio::test]
+async fn duplex_duration_and_token_metering_bills_exact_telescoping_total() {
+    let server = MockInteractionsServer::start(
+        "int-duplex-meter",
+        Arc::new(move |mut ws, _| {
+            Box::pin(async move {
+                let _ = read_client_json(&mut ws).await;
+                for ev in [
+                    json!({ "event_type": "interaction.connected" }),
+                    json!({
+                        "event_type": "interaction.status_update",
+                        "status": "in_progress",
+                        "usage": { "total_audio_seconds": 15 }
+                    }),
+                    json!({
+                        "event_type": "interaction.status_update",
+                        "status": "in_progress",
+                        "usage": {
+                            "total_input_tokens": 1_000_000,
+                            "total_output_tokens": 0,
+                            "total_tokens": 1_000_000
+                        }
+                    }),
+                    json!({
+                        "event_type": "interaction.status_update",
+                        "status": "idle",
+                        "usage": { "total_audio_seconds": 30 }
+                    }),
+                    json!({
+                        "event_type": "interaction.completed",
+                        "usage": {
+                            "total_audio_seconds": 600,
+                            "total_input_tokens": 1_000_000,
+                            "total_output_tokens": 200_000,
+                            "total_tokens": 1_200_000
+                        }
+                    }),
+                ] {
+                    send_server_json(&mut ws, ev).await;
+                }
+            })
+        }),
+    )
+    .await;
+
+    let ledger = Arc::new(InMemorySpendLedger::new(SpendLimits::new()));
+    let run_cfg = RunConfig::builder().spend_ledger(ledger.clone()).build();
+    let model = Arc::new(
+        GeminiInteractionsModel::new(server.backend(), "gemini-live-duplex-1")
+            .with_silence_keepalive(None),
+    ) as BoxedModel;
+    let runner = RealtimeRunner::builder()
+        .model(model)
+        .tool_governance(run_cfg, ApprovalScope::new("voice", "u1", "c1"))
+        .realtime_pricing(RealtimePricing::GEMINI_LIVE_DUPLEX_1)
+        .build()
+        .unwrap();
+    runner.connect().await.unwrap();
+
+    while let Some(ev) = runner.next_event().await {
+        let _ = ev.unwrap();
+    }
+
+    let key = SpendKey::org("voice").with_vendor("gemini");
+    // 600s audio @ 1_500 = 900_000 + 1M input @ 1_500_000 + 200k output @ 7_500_000/M (1_500_000) = 3_900_000.
+    assert_eq!(ledger.spent(&key, SpendPeriod::Day).await.unwrap(), 3_900_000);
+}
+
+#[tokio::test]
+async fn duplex_audio_scoped_silence_keepalive_ticks_across_non_audio_pauses_on_real_audio_and_stops_on_end()
+ {
+    let frames: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let frames_srv = Arc::clone(&frames);
+    let saw_video = Arc::new(Notify::new());
+    let saw_video_srv = Arc::clone(&saw_video);
+    let (server_done_tx, mut server_done_rx) = tokio::sync::watch::channel(false);
+
+    let server = MockInteractionsServer::start(
+        "int-duplex-keepalive",
+        Arc::new(move |mut ws, _| {
+            let frames = Arc::clone(&frames_srv);
+            let saw_video = Arc::clone(&saw_video_srv);
+            let server_done_tx = server_done_tx.clone();
+            Box::pin(async move {
+                let _ = read_client_json(&mut ws).await;
+                send_server_json(&mut ws, json!({ "event_type": "interaction.connected" })).await;
+                // Open one pending function call so the client can legally send `function_result`.
+                send_server_json(
+                    &mut ws,
+                    json!({
+                        "event_type": "function_call",
+                        "call_id": "ka-call-1",
+                        "name": "slow_tool",
+                        "arguments": {}
+                    }),
+                )
+                .await;
+                while let Some(frame) = read_client_json(&mut ws).await {
+                    let ev_type = frame["event_type"].as_str().unwrap_or_default().to_string();
+                    frames.lock().push(frame);
+                    if ev_type == "input.video.append" {
+                        saw_video.notify_one();
+                    }
+                    if matches!(
+                        ev_type.as_str(),
+                        "interaction.cancel" | "interaction.complete" | "interaction.disconnect"
+                    ) {
+                        // Actively read during >2 keepalive intervals (160ms vs 60ms tick)
+                        // while the client awaits terminal ack so any leaked post-end keepalive
+                        // frame is captured instead of left unread in the socket buffer.
+                        let observe_until =
+                            tokio::time::Instant::now() + Duration::from_millis(160);
+                        while let Ok(Some(extra)) =
+                            tokio::time::timeout_at(observe_until, read_client_json(&mut ws)).await
+                        {
+                            frames.lock().push(extra);
+                        }
+                        if ev_type == "interaction.cancel" {
+                            send_server_json(
+                                &mut ws,
+                                json!({ "event_type": "interaction.cancelled" }),
+                            )
+                            .await;
+                        }
+                        while let Some(trailing) = read_client_json(&mut ws).await {
+                            frames.lock().push(trailing);
+                        }
+                        let _ = server_done_tx.send(true);
+                        break;
+                    }
+                }
+            })
+        }),
+    )
+    .await;
+
+    // Invalid interval < 50ms fails validation.
+    let bad_model = GeminiInteractionsModel::new(server.backend(), "gemini-live-duplex-1")
+        .with_silence_keepalive(Some(Duration::from_millis(49)));
+    assert!(matches!(
+        bad_model.connect(RealtimeConfig::default()).await,
+        Err(RealtimeError::ConfigError(_))
+    ));
+
+    let model = GeminiInteractionsModel::new(server.backend(), "gemini-live-duplex-1")
+        .with_silence_keepalive(Some(Duration::from_millis(60)));
+    let session = model.connect(RealtimeConfig::default()).await.unwrap();
+    assert!(matches!(session.next_event().await, Some(Ok(ServerEvent::SessionCreated { .. }))));
+    assert!(matches!(session.next_event().await, Some(Ok(ServerEvent::FunctionCallDone { .. }))));
+
+    // Phase 1: quiet period emits 640-byte zero-PCM silence frames.
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    let quiet_silences = frames.lock().iter().filter(|f| is_zero_pcm_frame(f)).count();
+    assert!(quiet_silences >= 1, "quiet Duplex 1 session must emit silence keepalives");
+
+    // Phase 2: frequent non-audio writes (input.video.append + function_result every 25ms)
+    //          must NOT suppress or reset silence keepalives.
+    let before_non_audio = frames.lock().iter().filter(|f| is_zero_pcm_frame(f)).count();
+    for i in 0..7 {
+        if i == 2 {
+            session
+                .send_tool_response(ToolResponse {
+                    call_id: "ka-call-1".into(),
+                    output: json!({"ok": true}),
+                    scheduling: None,
+                })
+                .await
+                .unwrap();
+        } else {
+            session.send_video_frame("image/jpeg", "AAAA").await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(1), saw_video.notified()).await;
+    let after_non_audio = frames.lock().iter().filter(|f| is_zero_pcm_frame(f)).count();
+    assert!(
+        after_non_audio > before_non_audio,
+        "non-audio writes must not reset keepalive timer (before={before_non_audio}, after={after_non_audio})"
+    );
+
+    // Phase 3: real non-zero PCM audio every 20ms resets the timer so zero silence frames fire.
+    let real_audio = AudioChunk::new(vec![0x7F; 640], AudioFormat::pcm16_16khz());
+    session.send_audio(&real_audio).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    let before_real_audio = frames.lock().iter().filter(|f| is_zero_pcm_frame(f)).count();
+    for _ in 0..8 {
+        session.send_audio(&real_audio).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let after_real_audio = frames.lock().iter().filter(|f| is_zero_pcm_frame(f)).count();
+    assert_eq!(
+        after_real_audio, before_real_audio,
+        "real audio stream must pause silence keepalive emission"
+    );
+
+    // Phase 4: once complete_silently() begins, ZERO silence keepalive frames arrive after cancel.
+    assert!(session.complete_silently().await.unwrap());
+    tokio::time::timeout(Duration::from_secs(2), server_done_rx.wait_for(|&done| done))
+        .await
+        .expect("mock server must finish draining post-cancel observation window")
+        .unwrap();
+    let recorded = frames.lock().clone();
+    let cancel_idx = recorded
+        .iter()
+        .position(|f| f["event_type"] == "interaction.cancel")
+        .expect("complete_silently on Duplex 1 must emit interaction.cancel");
+    let leaked_after_cancel =
+        recorded[cancel_idx + 1..].iter().filter(|f| is_zero_pcm_frame(f)).count();
+    assert_eq!(leaked_after_cancel, 0, "zero keepalive frames may leak after complete_silently");
+}
+
+#[tokio::test]
+async fn duplex_suspend_detached_emits_zero_keepalive_frames_after_disconnect() {
+    let frames: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let frames_srv = Arc::clone(&frames);
+    let (server_done_tx, mut server_done_rx) = tokio::sync::watch::channel(false);
+
+    let server = MockInteractionsServer::start(
+        "int-duplex-detach-ka",
+        Arc::new(move |mut ws, _| {
+            let frames = Arc::clone(&frames_srv);
+            let server_done_tx = server_done_tx.clone();
+            Box::pin(async move {
+                let _ = read_client_json(&mut ws).await;
+                send_server_json(&mut ws, json!({ "event_type": "interaction.connected" })).await;
+                while let Some(frame) = read_client_json(&mut ws).await {
+                    frames.lock().push(frame);
+                }
+                let _ = server_done_tx.send(true);
+            })
+        }),
+    )
+    .await;
+
+    let model = GeminiInteractionsModel::new(server.backend(), "gemini-live-duplex-1")
+        .with_silence_keepalive(Some(Duration::from_millis(50)));
+    let session = model.connect(RealtimeConfig::default()).await.unwrap();
+    let _ = session.next_event().await;
+    assert!(session.suspend_detached().await.unwrap());
+    tokio::time::timeout(Duration::from_secs(2), server_done_rx.wait_for(|&done| done))
+        .await
+        .expect("mock server must drain WebSocket to EOF after suspend_detached")
+        .unwrap();
+
+    let recorded = frames.lock().clone();
+    let disc_idx = recorded
+        .iter()
+        .position(|f| f["event_type"] == "interaction.disconnect")
+        .expect("suspend_detached must emit interaction.disconnect");
+    assert_eq!(
+        recorded[disc_idx + 1..].iter().filter(|f| f["event_type"] == "input.audio.append").count(),
+        0,
+        "zero keepalive frames may leak after suspend_detached"
+    );
+}
+
+#[tokio::test]
+async fn duplex_recover_preserves_keepalive_and_full_duplex_user_transcript_guards_quiescence() {
+    let second_conn_silences = Arc::new(AtomicUsize::new(0));
+    let second_conn_silences_srv = Arc::clone(&second_conn_silences);
+    let second_conn_silence_notify = Arc::new(Notify::new());
+    let second_conn_silence_notify_srv = Arc::clone(&second_conn_silence_notify);
+
+    let server = MockInteractionsServer::start(
+        "int-duplex-recover-ka",
+        Arc::new(move |mut ws, conn_idx| {
+            let silences = Arc::clone(&second_conn_silences_srv);
+            let notify = Arc::clone(&second_conn_silence_notify_srv);
+            Box::pin(async move {
+                let _ = read_client_json(&mut ws).await;
+                send_server_json(&mut ws, json!({ "event_type": "interaction.connected" })).await;
+                if conn_idx == 0 {
+                    // Emit overlapping user transcript + model backchannel audio.
+                    for ev in [
+                        json!({
+                            "event_type": "output.transcript.start",
+                            "transcript_id": "tu-1",
+                            "source": "user"
+                        }),
+                        json!({ "event_type": "output.audio.start", "stream_id": "s-1" }),
+                        json!({
+                            "event_type": "output.audio.append",
+                            "stream_id": "s-1",
+                            "data": base64::engine::general_purpose::STANDARD.encode([0u8; 4])
+                        }),
+                        json!({ "event_type": "output.audio.stop", "stream_id": "s-1" }),
+                        json!({ "event_type": "interaction.status_update", "status": "idle" }),
+                    ] {
+                        send_server_json(&mut ws, ev).await;
+                    }
+                    // Hold until client sends video marker, then close user transcript.
+                    while let Some(frame) = read_client_json(&mut ws).await {
+                        if frame["event_type"] == "input.video.append" {
+                            send_server_json(
+                                &mut ws,
+                                json!({
+                                    "event_type": "output.transcript.stop",
+                                    "transcript_id": "tu-1"
+                                }),
+                            )
+                            .await;
+                        } else if frame["event_type"] == "interaction.disconnect" {
+                            break;
+                        }
+                    }
+                } else {
+                    while let Some(frame) = read_client_json(&mut ws).await {
+                        if is_zero_pcm_frame(&frame) {
+                            silences.fetch_add(1, Ordering::SeqCst);
+                            notify.notify_one();
+                        } else if matches!(
+                            frame["event_type"].as_str(),
+                            Some("interaction.cancel" | "interaction.complete")
+                        ) {
+                            break;
+                        }
+                    }
+                }
+            })
+        }),
+    )
+    .await;
+
+    let model = GeminiInteractionsModel::new(server.backend(), "gemini-live-duplex-1")
+        .with_silence_keepalive(Some(Duration::from_millis(60)));
+    let session = model.connect(RealtimeConfig::default()).await.unwrap();
+    // Drain SessionCreated, ResponseCreated, AudioDelta, AudioDone, GenerationComplete,
+    // ResponseDone, InteractionStatus(Idle), ModelWaitingForInput.
+    loop {
+        match session.next_event().await {
+            Some(Ok(ServerEvent::ModelWaitingForInput { .. })) => break,
+            Some(Ok(_)) => {}
+            other => panic!("unexpected event before ModelWaitingForInput: {other:?}"),
+        }
+    }
+
+    // Even after model audio stopped and status hit idle, the open user transcript
+    // keeps `is_quiescent() == false` so mutate_context refuses with NotQuiescent.
+    assert!(!session.is_quiescent());
+    assert!(matches!(
+        session.mutate_context(RealtimeConfig::default()).await,
+        Err(RealtimeError::NotQuiescent)
+    ));
+
+    // Trigger TranscriptStop; then warm recover() onto conn_idx == 1 and prove keepalive persists.
+    session.send_video_frame("image/jpeg", "AAAA").await.unwrap();
+    let mut attempts = 0;
+    while !session.is_quiescent() && attempts < 20 {
+        let _ = tokio::time::timeout(Duration::from_millis(20), session.next_event()).await;
+        attempts += 1;
+    }
+    assert!(session.is_quiescent(), "closing user transcript must restore quiescence");
+
+    let cfg = RealtimeConfig::default();
+    let cause = adk_realtime::recovery::RecoveryCause::UnexpectedEof;
+    let recovered = session
+        .recovery()
+        .unwrap()
+        .recover(adk_realtime::recovery::RecoveryContext::new(
+            std::num::NonZeroU32::new(1).unwrap(),
+            &cause,
+            &cfg,
+            std::time::Instant::now() + Duration::from_secs(5),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(recovered.continuity(), RecoveryContinuity::Resumed);
+    tokio::time::timeout(Duration::from_secs(2), second_conn_silence_notify.notified())
+        .await
+        .expect("warm recover() must preserve configured silence_keepalive interval");
+    assert!(second_conn_silences.load(Ordering::SeqCst) >= 1);
+    recovered.session().close().await.unwrap();
 }

@@ -1462,10 +1462,10 @@ impl Agent for RealtimeAgent {
                                             Some(current)
                                                 if response.get("usageMetadata").is_some() =>
                                             {
-                                                let delta = current
-                                                    .cumulative_delta(last_cumulative_usage);
-                                                last_cumulative_usage = Some(current);
-                                                delta
+                                                RealtimeUsage::apply_cumulative(
+                                                    &mut last_cumulative_usage,
+                                                    current,
+                                                )
                                             }
                                             other => other,
                                         };
@@ -1505,10 +1505,10 @@ impl Agent for RealtimeAgent {
                                             RealtimeUsage::from_event_usage(&usage)
                                         {
                                             let delta = if usage.cumulative {
-                                                let delta =
-                                                    current.cumulative_delta(last_cumulative_usage);
-                                                last_cumulative_usage = Some(current);
-                                                delta
+                                                RealtimeUsage::apply_cumulative(
+                                                    &mut last_cumulative_usage,
+                                                    current,
+                                                )
                                             } else {
                                                 (!current.is_zero()).then_some(current)
                                             };

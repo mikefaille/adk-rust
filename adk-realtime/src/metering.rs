@@ -84,6 +84,12 @@ pub struct RealtimeUsage {
     /// Output audio tokens, when the provider breaks output down by modality.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_audio_tokens: Option<u32>,
+    /// Connected audio-only session duration in seconds (e.g. `gemini-live-duplex-1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_seconds: Option<u32>,
+    /// Connected audio+video session duration in seconds (e.g. `gemini-live-duplex-1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_video_seconds: Option<u32>,
 }
 
 fn count(value: Option<&Value>) -> Option<u32> {
@@ -125,6 +131,8 @@ impl RealtimeUsage {
             cached_image_input_tokens: None,
             output_text_tokens: count(output.and_then(|d| d.get("text_tokens"))),
             output_audio_tokens: count(output.and_then(|d| d.get("audio_tokens"))),
+            audio_seconds: None,
+            audio_video_seconds: None,
         })
     }
 
@@ -161,15 +169,19 @@ impl RealtimeUsage {
             cached_image_input_tokens: modality(cached, "IMAGE"),
             output_text_tokens: modality(output, "TEXT"),
             output_audio_tokens: modality(output, "AUDIO"),
+            audio_seconds: None,
+            audio_video_seconds: None,
         })
     }
 
     /// Reads the counts a provider-neutral [`Usage`](EventUsage) event
-    /// carries. `None` when it reports no prompt, response, or total count.
+    /// carries. `None` when it reports neither token counts nor session duration.
     pub(crate) fn from_event_usage(usage: &EventUsage) -> Option<Self> {
         if usage.prompt_token_count.is_none()
             && usage.response_token_count.is_none()
             && usage.total_token_count.is_none()
+            && usage.audio_seconds.is_none()
+            && usage.audio_video_seconds.is_none()
         {
             return None;
         }
@@ -204,91 +216,107 @@ impl RealtimeUsage {
             cached_image_input_tokens: modality(usage.cache_tokens_details.as_ref(), "IMAGE"),
             output_text_tokens: modality(usage.response_tokens_details.as_ref(), "TEXT"),
             output_audio_tokens: modality(usage.response_tokens_details.as_ref(), "AUDIO"),
+            audio_seconds: usage.audio_seconds,
+            audio_video_seconds: usage.audio_video_seconds,
         })
     }
 
+    /// Returns `true` when `self` indicates a fresh session baseline reset relative to `prev`.
+    ///
+    /// Uses `self.total_tokens > 0` for aggregate token regression and `.zip()` on optional
+    /// duration counters so omitting a field — or emitting explicit zero optional token
+    /// fields alongside a duration-only heartbeat — never falsely triggers a reset.
+    pub(crate) fn regressed_from(&self, prev: &Self) -> bool {
+        let token_regressed = self.total_tokens > 0 && self.total_tokens < prev.total_tokens;
+        let audio_regressed =
+            self.audio_seconds.zip(prev.audio_seconds).is_some_and(|(cur, old)| cur < old);
+        let audio_video_regressed = self
+            .audio_video_seconds
+            .zip(prev.audio_video_seconds)
+            .is_some_and(|(cur, old)| cur < old);
+        token_regressed || audio_regressed || audio_video_regressed
+    }
+
+    fn combine(
+        self,
+        other: Self,
+        req: impl Fn(u32, u32) -> u32,
+        opt: impl Fn(Option<u32>, Option<u32>) -> Option<u32>,
+    ) -> Self {
+        Self {
+            input_tokens: req(self.input_tokens, other.input_tokens),
+            output_tokens: req(self.output_tokens, other.output_tokens),
+            total_tokens: req(self.total_tokens, other.total_tokens),
+            input_text_tokens: opt(self.input_text_tokens, other.input_text_tokens),
+            input_audio_tokens: opt(self.input_audio_tokens, other.input_audio_tokens),
+            cached_input_tokens: opt(self.cached_input_tokens, other.cached_input_tokens),
+            cached_text_input_tokens: opt(
+                self.cached_text_input_tokens,
+                other.cached_text_input_tokens,
+            ),
+            cached_audio_input_tokens: opt(
+                self.cached_audio_input_tokens,
+                other.cached_audio_input_tokens,
+            ),
+            cached_image_input_tokens: opt(
+                self.cached_image_input_tokens,
+                other.cached_image_input_tokens,
+            ),
+            output_text_tokens: opt(self.output_text_tokens, other.output_text_tokens),
+            output_audio_tokens: opt(self.output_audio_tokens, other.output_audio_tokens),
+            audio_seconds: opt(self.audio_seconds, other.audio_seconds),
+            audio_video_seconds: opt(self.audio_video_seconds, other.audio_video_seconds),
+        }
+    }
+
+    /// Componentwise product-poset join of two cumulative usage watermarks.
+    ///
+    /// On a detected session reset (`current.regressed_from(&prev)`), replaces `prev`
+    /// wholly with `current`. Otherwise retains each counter's observed high-water mark
+    /// (`current_opt.or(prev_opt)` / monotone `.max()`) so partial reports that omit
+    /// duration or token fields never erase prior settled watermarks.
+    pub(crate) fn watermark_join(prev: Self, current: Self) -> Self {
+        if current.regressed_from(&prev) {
+            return current;
+        }
+        current.combine(prev, u32::max, |cur, old| match (cur, old) {
+            (Some(c), Some(o)) => Some(c.max(o)),
+            (cur, old) => cur.or(old),
+        })
+    }
+
+    /// Compute the billable delta against `watermark` and advance `watermark`
+    /// via [`Self::watermark_join`] when a non-zero delta was produced.
+    pub(crate) fn apply_cumulative(watermark: &mut Option<Self>, current: Self) -> Option<Self> {
+        let delta = current.cumulative_delta(*watermark)?;
+        *watermark = Some(match *watermark {
+            Some(prev) => Self::watermark_join(prev, current),
+            None => current,
+        });
+        Some(delta)
+    }
+
     /// The part of a session-cumulative report not already covered by
-    /// `previous`. A lower total is a new session's first report, not a
+    /// `previous`. A regressed counter is a new session's first report, not a
     /// negative delta. Returns `None` when this report adds nothing.
     pub(crate) fn cumulative_delta(self, previous: Option<Self>) -> Option<Self> {
         let Some(previous) = previous else {
             return (!self.is_zero()).then_some(self);
         };
-        if self.total_tokens < previous.total_tokens {
+        if self.regressed_from(&previous) {
             return (!self.is_zero()).then_some(self);
         }
-        let optional_delta = |current: Option<u32>, previous: Option<u32>| match (current, previous)
-        {
-            (Some(current), Some(previous)) => Some(current.saturating_sub(previous)),
-            (Some(current), None) => Some(current),
-            _ => None,
-        };
-        let delta = Self {
-            input_tokens: self.input_tokens.saturating_sub(previous.input_tokens),
-            output_tokens: self.output_tokens.saturating_sub(previous.output_tokens),
-            total_tokens: self.total_tokens.saturating_sub(previous.total_tokens),
-            input_text_tokens: optional_delta(self.input_text_tokens, previous.input_text_tokens),
-            input_audio_tokens: optional_delta(
-                self.input_audio_tokens,
-                previous.input_audio_tokens,
-            ),
-            cached_input_tokens: optional_delta(
-                self.cached_input_tokens,
-                previous.cached_input_tokens,
-            ),
-            cached_text_input_tokens: optional_delta(
-                self.cached_text_input_tokens,
-                previous.cached_text_input_tokens,
-            ),
-            cached_audio_input_tokens: optional_delta(
-                self.cached_audio_input_tokens,
-                previous.cached_audio_input_tokens,
-            ),
-            cached_image_input_tokens: optional_delta(
-                self.cached_image_input_tokens,
-                previous.cached_image_input_tokens,
-            ),
-            output_text_tokens: optional_delta(
-                self.output_text_tokens,
-                previous.output_text_tokens,
-            ),
-            output_audio_tokens: optional_delta(
-                self.output_audio_tokens,
-                previous.output_audio_tokens,
-            ),
-        };
+        let delta = self.combine(previous, u32::saturating_sub, |cur, prev| {
+            cur.map(|c| c.saturating_sub(prev.unwrap_or(0)))
+        });
         (!delta.is_zero()).then_some(delta)
     }
 
     pub(crate) fn saturating_add(self, other: Self) -> Self {
-        let add_opt = |a: Option<u32>, b: Option<u32>| match (a, b) {
+        self.combine(other, u32::saturating_add, |a, b| match (a, b) {
             (Some(a), Some(b)) => Some(a.saturating_add(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
-        Self {
-            input_tokens: self.input_tokens.saturating_add(other.input_tokens),
-            output_tokens: self.output_tokens.saturating_add(other.output_tokens),
-            total_tokens: self.total_tokens.saturating_add(other.total_tokens),
-            input_text_tokens: add_opt(self.input_text_tokens, other.input_text_tokens),
-            input_audio_tokens: add_opt(self.input_audio_tokens, other.input_audio_tokens),
-            cached_input_tokens: add_opt(self.cached_input_tokens, other.cached_input_tokens),
-            cached_text_input_tokens: add_opt(
-                self.cached_text_input_tokens,
-                other.cached_text_input_tokens,
-            ),
-            cached_audio_input_tokens: add_opt(
-                self.cached_audio_input_tokens,
-                other.cached_audio_input_tokens,
-            ),
-            cached_image_input_tokens: add_opt(
-                self.cached_image_input_tokens,
-                other.cached_image_input_tokens,
-            ),
-            output_text_tokens: add_opt(self.output_text_tokens, other.output_text_tokens),
-            output_audio_tokens: add_opt(self.output_audio_tokens, other.output_audio_tokens),
-        }
+            (a, b) => a.or(b),
+        })
     }
 
     pub(crate) fn is_zero(&self) -> bool {
@@ -304,6 +332,8 @@ impl RealtimeUsage {
                 self.cached_image_input_tokens,
                 self.output_text_tokens,
                 self.output_audio_tokens,
+                self.audio_seconds,
+                self.audio_video_seconds,
             ]
             .into_iter()
             .all(|count| count.is_none_or(|count| count == 0))
@@ -358,10 +388,49 @@ pub struct RealtimePricing {
     pub output_text_micro_usd_per_million: u64,
     /// Price of output audio tokens.
     pub output_audio_micro_usd_per_million: u64,
+    /// Price of connected audio-only session duration, in micro-USD per second
+    /// (e.g. `$0.09/min` = `1_500` micro-USD/s for `gemini-live-duplex-1`).
+    #[serde(default)]
+    pub audio_second_micro_usd: u64,
+    /// Price of connected audio+video session duration, in micro-USD per second
+    /// (e.g. `$0.105/min` = `1_750` micro-USD/s for `gemini-live-duplex-1`).
+    #[serde(default)]
+    pub audio_video_second_micro_usd: u64,
 }
 
 impl RealtimePricing {
-    /// The cost of `usage` in micro-USD, rounded up per token kind.
+    /// Gemini Live 1 (`models/gemini-live-1`, GA).
+    ///
+    /// Text input $0.75/MTok, audio input $3.00/MTok, cached text $0.0375/MTok,
+    /// text output $4.50/MTok, audio output $12.00/MTok.
+    pub const GEMINI_LIVE_1: Self = Self {
+        input_text_micro_usd_per_million: 750_000,
+        input_audio_micro_usd_per_million: 3_000_000,
+        cached_input_micro_usd_per_million: 37_500,
+        output_text_micro_usd_per_million: 4_500_000,
+        output_audio_micro_usd_per_million: 12_000_000,
+        audio_second_micro_usd: 0,
+        audio_video_second_micro_usd: 0,
+    };
+
+    /// Gemini Live Duplex 1 (`models/gemini-live-duplex-1`, full-duplex).
+    ///
+    /// Connected session time: $0.09/min audio-only (`1_500` micro-USD/s),
+    /// $0.105/min audio+video (`1_750` micro-USD/s).
+    /// Background thinking tokens: input $1.50/MTok, cached $0.075/MTok,
+    /// output $7.50/MTok.
+    pub const GEMINI_LIVE_DUPLEX_1: Self = Self {
+        input_text_micro_usd_per_million: 1_500_000,
+        input_audio_micro_usd_per_million: 0,
+        cached_input_micro_usd_per_million: 75_000,
+        output_text_micro_usd_per_million: 7_500_000,
+        output_audio_micro_usd_per_million: 0,
+        audio_second_micro_usd: 1_500,
+        audio_video_second_micro_usd: 1_750,
+    };
+
+    /// The cost of `usage` in micro-USD, rounded up per token kind plus exact
+    /// per-second session duration charges.
     pub fn cost_micro_usd(&self, usage: &RealtimeUsage) -> u64 {
         let priced =
             |tokens: u32, price: u64| u64::from(tokens).saturating_mul(price).div_ceil(1_000_000);
@@ -389,11 +458,17 @@ impl RealtimePricing {
                 (None, None) => (usage.output_tokens, 0),
                 (text, audio) => (text.unwrap_or(0), audio.unwrap_or(0)),
             };
+        let audio_duration =
+            u64::from(usage.audio_seconds.unwrap_or(0)).saturating_mul(self.audio_second_micro_usd);
+        let audio_video_duration = u64::from(usage.audio_video_seconds.unwrap_or(0))
+            .saturating_mul(self.audio_video_second_micro_usd);
         priced(input_text, self.input_text_micro_usd_per_million)
             .saturating_add(priced(input_audio, self.input_audio_micro_usd_per_million))
             .saturating_add(priced(cached, self.cached_input_micro_usd_per_million))
             .saturating_add(priced(output_text, self.output_text_micro_usd_per_million))
             .saturating_add(priced(output_audio, self.output_audio_micro_usd_per_million))
+            .saturating_add(audio_duration)
+            .saturating_add(audio_video_duration)
     }
 
     /// The cost of `usage` in USD.
@@ -616,7 +691,10 @@ impl ResponseMeter {
             Ok(_) => {
                 if let Some(guard) = state_guard.as_mut() {
                     if let Some(current) = cumulative_to_store {
-                        guard.last_usage = Some(current);
+                        guard.last_usage = Some(match guard.last_usage {
+                            Some(prev) => RealtimeUsage::watermark_join(prev, current),
+                            None => current,
+                        });
                     }
                     if incremental_to_retry.is_some() {
                         guard.pending_incremental = None;
@@ -747,6 +825,7 @@ mod tests {
             cached_input_micro_usd_per_million: 500_000,
             output_text_micro_usd_per_million: 3_000_000,
             output_audio_micro_usd_per_million: 4_000_000,
+            ..RealtimePricing::default()
         };
         // 10 text (12 minus 2 cached) + 8 audio + 2 cached + 4 text + 6 audio.
         assert_eq!(pricing.cost_micro_usd(&usage), 10 + 16 + 1 + 12 + 24);
@@ -796,14 +875,7 @@ mod tests {
             prompt_token_count: Some(prompt),
             response_token_count: Some(response),
             total_token_count: Some(total),
-            cached_content_token_count: None,
-            thoughts_token_count: None,
-            tool_use_prompt_token_count: None,
-            prompt_tokens_details: None,
-            response_tokens_details: None,
-            cache_tokens_details: None,
-            tool_use_prompt_tokens_details: None,
-            cumulative: true,
+            ..Default::default()
         }
     }
 
@@ -817,6 +889,7 @@ mod tests {
             cached_input_micro_usd_per_million: 100_000,
             output_text_micro_usd_per_million: 1_000_000,
             output_audio_micro_usd_per_million: 1_000_000,
+            ..RealtimePricing::default()
         };
         let meter =
             ResponseMeter::for_run(&config, "voice", "agent", "gemini-live-1", Some(pricing))
@@ -1140,6 +1213,8 @@ mod tests {
             tool_use_prompt_token_count: None,
             tool_use_prompt_tokens_details: None,
             thoughts_token_count: None,
+            audio_seconds: None,
+            audio_video_seconds: None,
             cumulative: false,
         };
         assert!(meter.end_usage(&inc_a).await.unwrap().is_none());
@@ -1189,5 +1264,275 @@ mod tests {
         // Calling flush_and_abandon again must not double-commit the flushed usage.
         meter.flush_and_abandon().await;
         assert_eq!(ledger.spent(&key, SpendPeriod::Day).await.unwrap(), 500_000);
+    }
+
+    #[test]
+    fn duplex_and_live_1_pricing_constants_match_published_rates() {
+        let audio_600s = RealtimeUsage { audio_seconds: Some(600), ..Default::default() };
+        assert_eq!(RealtimePricing::GEMINI_LIVE_DUPLEX_1.cost_micro_usd(&audio_600s), 900_000);
+        assert!((RealtimePricing::GEMINI_LIVE_DUPLEX_1.cost_usd(&audio_600s) - 0.90).abs() < 1e-9);
+
+        let av_600s = RealtimeUsage { audio_video_seconds: Some(600), ..Default::default() };
+        assert_eq!(RealtimePricing::GEMINI_LIVE_DUPLEX_1.cost_micro_usd(&av_600s), 1_050_000);
+
+        let duplex_mixed = RealtimeUsage {
+            input_tokens: 1_000_000,
+            output_tokens: 1_000_000,
+            total_tokens: 2_000_000,
+            cached_input_tokens: Some(1_000_000),
+            audio_seconds: Some(600),
+            ..Default::default()
+        };
+        // 0 uncached input + 1M cached ($0.075 = 75_000) + 1M output ($7.50 = 7_500_000) + 600s audio ($0.90 = 900_000).
+        assert_eq!(
+            RealtimePricing::GEMINI_LIVE_DUPLEX_1.cost_micro_usd(&duplex_mixed),
+            75_000 + 7_500_000 + 900_000
+        );
+
+        let live_1 = RealtimeUsage {
+            input_tokens: 2_000_000,
+            output_tokens: 2_000_000,
+            total_tokens: 4_000_000,
+            input_text_tokens: Some(1_000_000),
+            input_audio_tokens: Some(1_000_000),
+            output_text_tokens: Some(1_000_000),
+            output_audio_tokens: Some(1_000_000),
+            ..Default::default()
+        };
+        assert_eq!(
+            RealtimePricing::GEMINI_LIVE_1.cost_micro_usd(&live_1),
+            750_000 + 3_000_000 + 4_500_000 + 12_000_000
+        );
+    }
+
+    #[tokio::test]
+    async fn interleaved_duration_and_token_reports_settle_exact_telescoping_spend() {
+        let ledger = Arc::new(InMemorySpendLedger::new(SpendLimits::new()));
+        let config = RunConfig::builder().spend_ledger(ledger.clone()).build();
+        let meter = ResponseMeter::for_run(
+            &config,
+            "voice",
+            "duplex-agent",
+            "gemini-live-duplex-1",
+            Some(RealtimePricing::GEMINI_LIVE_DUPLEX_1),
+        )
+        .unwrap();
+        let key = SpendKey::org("voice").with_vendor("gemini");
+
+        // 1. 15s duration-only heartbeat (0 tokens): 15 * 1_500 = 22_500 micro-USD.
+        let r1 = EventUsage { audio_seconds: Some(15), ..Default::default() };
+        meter.end_usage(&r1).await.unwrap().expect("duration-only report must settle");
+        assert_eq!(ledger.spent(&key, SpendPeriod::Day).await.unwrap(), 22_500);
+
+        // 2. Token-only thinking turn (omits audio_seconds): must NOT trigger reset or erase 15s watermark.
+        let r2 = EventUsage {
+            prompt_token_count: Some(1_000_000),
+            response_token_count: Some(0),
+            total_token_count: Some(1_000_000),
+            ..Default::default()
+        };
+        meter.end_usage(&r2).await.unwrap().expect("token-only report must settle");
+        assert_eq!(ledger.spent(&key, SpendPeriod::Day).await.unwrap(), 22_500 + 1_500_000);
+
+        // 3. 30s duration-only heartbeat with explicit zero optional token fields:
+        //    must NOT trigger a false session reset or double-bill prior duration/tokens.
+        let r3 = EventUsage {
+            cached_content_token_count: Some(0),
+            prompt_tokens_details: Some(vec![crate::events::ModalityTokenCount {
+                modality: Some("TEXT".into()),
+                token_count: Some(0),
+            }]),
+            audio_seconds: Some(30),
+            ..Default::default()
+        };
+        meter.end_usage(&r3).await.unwrap().expect("second duration-only heartbeat must settle");
+        assert_eq!(ledger.spent(&key, SpendPeriod::Day).await.unwrap(), 45_000 + 1_500_000);
+
+        // 4. Final combined report (45s audio, 1M input + 200k output): +15s (22_500) + 200k output (1_500_000).
+        let r4 = EventUsage {
+            prompt_token_count: Some(1_000_000),
+            response_token_count: Some(200_000),
+            total_token_count: Some(1_200_000),
+            audio_seconds: Some(45),
+            ..Default::default()
+        };
+        meter.end_usage(&r4).await.unwrap().expect("final combined report must settle");
+        assert_eq!(ledger.spent(&key, SpendPeriod::Day).await.unwrap(), 67_500 + 3_000_000);
+
+        // 5. New session baseline reset (duration drops 45 -> 10, tokens 0): bills fresh 10s (15_000).
+        let r5 = EventUsage { audio_seconds: Some(10), ..Default::default() };
+        meter.end_usage(&r5).await.unwrap().expect("session reset report must settle");
+        assert_eq!(
+            ledger.spent(&key, SpendPeriod::Day).await.unwrap(),
+            67_500 + 3_000_000 + 15_000
+        );
+    }
+
+    mod proptests {
+        use super::*;
+        use proptest::prelude::*;
+
+        #[derive(Debug, Clone, Copy)]
+        enum ObservationMask {
+            DurationOnly,
+            DurationOnlyWithExplicitZeroOptionals,
+            TokensOnly,
+            Combined,
+            AudioOnlyNoVideo,
+            VideoOnlyNoAudio,
+        }
+
+        fn arb_mask() -> impl Strategy<Value = ObservationMask> {
+            prop_oneof![
+                Just(ObservationMask::DurationOnly),
+                Just(ObservationMask::DurationOnlyWithExplicitZeroOptionals),
+                Just(ObservationMask::TokensOnly),
+                Just(ObservationMask::Combined),
+                Just(ObservationMask::AudioOnlyNoVideo),
+                Just(ObservationMask::VideoOnlyNoAudio),
+            ]
+        }
+
+        proptest! {
+            #[test]
+            fn partial_interleaved_cumulative_reports_satisfy_telescoping_conservation(
+                steps in prop::collection::vec((0u32..500, 0u32..500, 0u32..60, 0u32..60, arb_mask()), 1..40)
+            ) {
+                let mut true_in = 0u32;
+                let mut true_out = 0u32;
+                let mut true_audio = 0u32;
+                let mut true_av = 0u32;
+
+                let mut max_obs_in = 0u32;
+                let mut max_obs_out = 0u32;
+                let mut max_obs_total = 0u32;
+                let mut max_obs_audio = 0u32;
+                let mut max_obs_av = 0u32;
+
+                let mut sum_in = 0u32;
+                let mut sum_out = 0u32;
+                let mut sum_total = 0u32;
+                let mut sum_audio = 0u32;
+                let mut sum_av = 0u32;
+
+                let mut watermark: Option<RealtimeUsage> = None;
+
+                for (d_in, d_out, d_audio, d_av, mask) in steps {
+                    true_in += d_in;
+                    true_out += d_out;
+                    true_audio += d_audio;
+                    true_av += d_av;
+                    let true_total = true_in + true_out;
+
+                    let (emit_tokens, explicit_zero_opt_tokens, emit_audio, emit_av) = match mask {
+                        ObservationMask::DurationOnly => (false, false, true, true),
+                        ObservationMask::DurationOnlyWithExplicitZeroOptionals => {
+                            (false, true, true, true)
+                        }
+                        ObservationMask::TokensOnly => (true, false, false, false),
+                        ObservationMask::Combined => (true, false, true, true),
+                        ObservationMask::AudioOnlyNoVideo => (false, false, true, false),
+                        ObservationMask::VideoOnlyNoAudio => (false, false, false, true),
+                    };
+
+                    let report = RealtimeUsage {
+                        input_tokens: if emit_tokens { true_in } else { 0 },
+                        output_tokens: if emit_tokens { true_out } else { 0 },
+                        total_tokens: if emit_tokens { true_total } else { 0 },
+                        input_text_tokens: explicit_zero_opt_tokens.then_some(0),
+                        cached_input_tokens: explicit_zero_opt_tokens.then_some(0),
+                        audio_seconds: emit_audio.then_some(true_audio),
+                        audio_video_seconds: emit_av.then_some(true_av),
+                        ..Default::default()
+                    };
+
+                    if emit_tokens {
+                        max_obs_in = max_obs_in.max(true_in);
+                        max_obs_out = max_obs_out.max(true_out);
+                        max_obs_total = max_obs_total.max(true_total);
+                    }
+                    if emit_audio {
+                        max_obs_audio = max_obs_audio.max(true_audio);
+                    }
+                    if emit_av {
+                        max_obs_av = max_obs_av.max(true_av);
+                    }
+
+                    if let Some(prev) = watermark {
+                        prop_assert!(
+                            !report.regressed_from(&prev),
+                            "monotone partial report falsely triggered regression: prev={prev:?}, report={report:?}"
+                        );
+                    }
+
+                    if let Some(delta) = RealtimeUsage::apply_cumulative(&mut watermark, report) {
+                        sum_in += delta.input_tokens;
+                        sum_out += delta.output_tokens;
+                        sum_total += delta.total_tokens;
+                        sum_audio += delta.audio_seconds.unwrap_or(0);
+                        sum_av += delta.audio_video_seconds.unwrap_or(0);
+                    }
+                }
+
+                prop_assert_eq!(sum_in, max_obs_in);
+                prop_assert_eq!(sum_out, max_obs_out);
+                prop_assert_eq!(sum_total, max_obs_total);
+                prop_assert_eq!(sum_audio, max_obs_audio);
+                prop_assert_eq!(sum_av, max_obs_av);
+            }
+
+            #[test]
+            fn baseline_reset_telescopes_independently_across_two_epochs(
+                epoch1_in in 10u32..5_000,
+                epoch1_out in 10u32..5_000,
+                epoch1_audio in 10u32..600,
+                epoch2_in in 1u32..9,
+                epoch2_out in 1u32..9,
+                epoch2_audio in 1u32..9,
+                epoch2_extra_in in 1u32..500,
+                epoch2_extra_audio in 1u32..120,
+            ) {
+                let r1 = RealtimeUsage {
+                    input_tokens: epoch1_in,
+                    output_tokens: epoch1_out,
+                    total_tokens: epoch1_in + epoch1_out,
+                    audio_seconds: Some(epoch1_audio),
+                    ..Default::default()
+                };
+                // Epoch 2 starts lower on both counters (regression reset).
+                let r2 = RealtimeUsage {
+                    input_tokens: epoch2_in,
+                    output_tokens: epoch2_out,
+                    total_tokens: epoch2_in + epoch2_out,
+                    audio_seconds: Some(epoch2_audio),
+                    ..Default::default()
+                };
+                // Epoch 2 continues with partial duration-only, then combined.
+                let r3 = RealtimeUsage {
+                    audio_seconds: Some(epoch2_audio + epoch2_extra_audio),
+                    ..Default::default()
+                };
+                let r4 = RealtimeUsage {
+                    input_tokens: epoch2_in + epoch2_extra_in,
+                    output_tokens: epoch2_out,
+                    total_tokens: epoch2_in + epoch2_extra_in + epoch2_out,
+                    audio_seconds: Some(epoch2_audio + epoch2_extra_audio),
+                    ..Default::default()
+                };
+
+                let mut watermark = None;
+                let mut sum_total = 0u32;
+                let mut sum_audio = 0u32;
+                for r in [r1, r2, r3, r4] {
+                    if let Some(delta) = RealtimeUsage::apply_cumulative(&mut watermark, r) {
+                        sum_total += delta.total_tokens;
+                        sum_audio += delta.audio_seconds.unwrap_or(0);
+                    }
+                }
+
+                prop_assert_eq!(sum_total, r1.total_tokens + r4.total_tokens);
+                prop_assert_eq!(sum_audio, epoch1_audio + epoch2_audio + epoch2_extra_audio);
+            }
+        }
     }
 }

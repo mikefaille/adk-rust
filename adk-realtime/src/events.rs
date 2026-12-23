@@ -806,6 +806,12 @@ pub struct Usage {
     /// Tool-use prompt tokens split by modality.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_use_prompt_tokens_details: Option<Vec<ModalityTokenCount>>,
+    /// Connected audio-only session duration in seconds (e.g. `gemini-live-duplex-1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_seconds: Option<u32>,
+    /// Connected audio+video session duration in seconds (e.g. `gemini-live-duplex-1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_video_seconds: Option<u32>,
     /// Whether the token counts are session-cumulative (`true`, requiring
     /// baseline subtraction across turns) or already incremental per-turn
     /// deltas (`false`, emitted by standalone incremental `usage_update`
@@ -827,6 +833,8 @@ impl Default for Usage {
             response_tokens_details: None,
             cache_tokens_details: None,
             tool_use_prompt_tokens_details: None,
+            audio_seconds: None,
+            audio_video_seconds: None,
             cumulative: true,
         }
     }
