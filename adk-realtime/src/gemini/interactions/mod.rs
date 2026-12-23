@@ -120,6 +120,7 @@ pub const GEMINI_INTERACTIONS_DEFAULT_MODEL: &str = "models/gemini-live-1";
 const WRITER_CHANNEL_CAPACITY: usize = 256;
 const INPUT_AUDIO_FRAME_BYTES: usize = 640; // 20 ms @ 16 kHz mono PCM16LE
 const MIN_SILENCE_KEEPALIVE_INTERVAL: Duration = Duration::from_millis(50);
+const MAX_SILENCE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(3600);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const COMPLETE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITER_ENQUEUE_TIMEOUT: Duration = Duration::from_millis(500);
@@ -236,14 +237,23 @@ fn zero_pcm_silence_frame() -> &'static Utf8Bytes {
 }
 
 fn validate_silence_keepalive(interval: Option<Duration>) -> Result<()> {
-    if let Some(duration) = interval
-        && duration < MIN_SILENCE_KEEPALIVE_INTERVAL
-    {
-        return Err(RealtimeError::config(format!(
-            "silence_keepalive interval must be at least {}ms, got {}ms",
-            MIN_SILENCE_KEEPALIVE_INTERVAL.as_millis(),
-            duration.as_millis()
-        )));
+    if let Some(duration) = interval {
+        if duration < MIN_SILENCE_KEEPALIVE_INTERVAL {
+            return Err(RealtimeError::config(format!(
+                "silence_keepalive interval must be at least {}ms, got {}ms",
+                MIN_SILENCE_KEEPALIVE_INTERVAL.as_millis(),
+                duration.as_millis()
+            )));
+        }
+        if duration > MAX_SILENCE_KEEPALIVE_INTERVAL
+            || tokio::time::Instant::now().checked_add(duration).is_none()
+        {
+            return Err(RealtimeError::config(format!(
+                "silence_keepalive interval must be at most {}s, got {}s",
+                MAX_SILENCE_KEEPALIVE_INTERVAL.as_secs(),
+                duration.as_secs()
+            )));
+        }
     }
     Ok(())
 }
@@ -396,36 +406,35 @@ impl InteractionsCredential {
     fn redact_secret<'a>(&self, message: &'a str) -> Cow<'a, str> {
         match self {
             Self::ApiKey(_) => Cow::Borrowed(message),
-            Self::EphemeralToken(secret) => {
-                redact_secret_values(message, &[secret.expose_secret()])
-            }
+            Self::EphemeralToken(secret) => redact_secret_value(message, secret.expose_secret()),
         }
     }
 }
 
-enum StudioRestOp<'a> {
+#[derive(Clone, Copy)]
+enum StudioRestOp {
     Create,
     CreateAuthToken,
-    RevokeAuthToken { redact: [&'a str; 2] },
+    RevokeAuthToken,
 }
 
-impl<'a> StudioRestOp<'a> {
-    fn spec(&self) -> (reqwest::Method, &'static str, &'static str, bool, &[&'a str]) {
+impl StudioRestOp {
+    fn spec(self) -> (reqwest::Method, &'static str, &'static str, bool, bool) {
         match self {
-            Self::Create => (reqwest::Method::POST, "create", "POST /interactions", true, &[]),
+            Self::Create => (reqwest::Method::POST, "create", "POST /interactions", true, true),
             Self::CreateAuthToken => (
                 reqwest::Method::POST,
                 "create auth_token",
                 "POST /interactions/{id}/auth_tokens",
                 true,
-                &[],
+                false,
             ),
-            Self::RevokeAuthToken { redact } => (
+            Self::RevokeAuthToken => (
                 reqwest::Method::DELETE,
                 "revoke auth_token",
                 "DELETE /interactions/{id}/auth_tokens/{token}",
                 false,
-                redact.as_slice(),
+                false,
             ),
         }
     }
@@ -534,11 +543,11 @@ impl GeminiInteractionsBackend {
 
     async fn send_studio_rest<B: serde::Serialize + ?Sized>(
         &self,
-        op: StudioRestOp<'_>,
+        op: StudioRestOp,
         segments: &[&str],
         body: Option<&B>,
     ) -> Result<String> {
-        let (method, op_label, transport_label, map_404_as_expired, redact_secrets) = op.spec();
+        let (method, _, transport_label, _, _) = op.spec();
         let api_key = self.credential().api_key_for_http()?;
         let url = build_interaction_url(self.http_base_url(), segments)?;
         let client = interactions_http_client(is_loopback_url(url.as_str()))?;
@@ -556,13 +565,7 @@ impl GeminiInteractionsBackend {
         let status = response.status();
         let response_text = response.text().await.unwrap_or_default();
         if !status.is_success() {
-            return Err(classify_http_error(
-                status,
-                &response_text,
-                op_label,
-                map_404_as_expired,
-                redact_secrets,
-            ));
+            return Err(classify_http_error(status, &response_text, op));
         }
         Ok(response_text)
     }
@@ -605,7 +608,7 @@ impl GeminiInteractionsBackend {
         let bare_token = token.strip_prefix("auth_tokens/").unwrap_or(token);
         let bare_token = validate_path_segment("auth_token", bare_token)?;
         self.send_studio_rest::<()>(
-            StudioRestOp::RevokeAuthToken { redact: [token, bare_token] },
+            StudioRestOp::RevokeAuthToken,
             &["interactions", interaction_id, "auth_tokens", bare_token],
             None,
         )
@@ -1976,12 +1979,11 @@ fn spawn_writer_task(
     silence_keepalive: Option<Duration>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut silence_armed = silence_keepalive.is_some();
-        let silence_sleep = tokio::time::sleep_until(
-            silence_keepalive.map_or_else(tokio::time::Instant::now, |interval| {
-                tokio::time::Instant::now() + interval
-            }),
-        );
+        let initial_deadline = silence_keepalive
+            .and_then(|interval| tokio::time::Instant::now().checked_add(interval));
+        let mut silence_armed = initial_deadline.is_some();
+        let silence_sleep =
+            tokio::time::sleep_until(initial_deadline.unwrap_or_else(tokio::time::Instant::now));
         tokio::pin!(silence_sleep);
         loop {
             if cancel_token.is_cancelled() {
@@ -2001,10 +2003,14 @@ fn spawn_writer_task(
                             if cmd.is_audio
                                 && let Some(interval) = silence_keepalive
                             {
-                                silence_sleep
-                                    .as_mut()
-                                    .reset(tokio::time::Instant::now() + interval);
-                                silence_armed = true;
+                                if let Some(deadline) =
+                                    tokio::time::Instant::now().checked_add(interval)
+                                {
+                                    silence_sleep.as_mut().reset(deadline);
+                                    silence_armed = true;
+                                } else {
+                                    silence_armed = false;
+                                }
                             }
                             if let Some(ack) = cmd.ack {
                                 let _ = ack.send(Ok(()));
@@ -2036,18 +2042,27 @@ fn spawn_writer_task(
                     if !writable {
                         if permanently_inactive {
                             silence_armed = false;
+                        } else if let Some(deadline) =
+                            tokio::time::Instant::now().checked_add(interval)
+                        {
+                            silence_sleep.as_mut().reset(deadline);
                         } else {
-                            silence_sleep
-                                .as_mut()
-                                .reset(tokio::time::Instant::now() + interval);
+                            silence_armed = false;
                         }
                         continue;
                     }
+                    // Accepted 1-frame TOCTOU window: `protocol.core` is dropped before `.await`
+                    // so we never hold the mutex across I/O; a concurrent `complete()` or
+                    // `complete_silently()` may emit at most one trailing silence frame before close.
                     match sink.send(Message::Text(zero_pcm_silence_frame().clone())).await {
                         Ok(()) => {
-                            silence_sleep
-                                .as_mut()
-                                .reset(tokio::time::Instant::now() + interval);
+                            if let Some(deadline) =
+                                tokio::time::Instant::now().checked_add(interval)
+                            {
+                                silence_sleep.as_mut().reset(deadline);
+                            } else {
+                                silence_armed = false;
+                            }
                         }
                         Err(_error) => {
                             fail_writer_send(
@@ -2102,55 +2117,65 @@ fn build_interaction_url(base: &str, segments: &[&str]) -> Result<url::Url> {
     Ok(url)
 }
 
-fn redact_secret_values<'a>(message: &'a str, secrets: &[&str]) -> Cow<'a, str> {
-    let mut out: Option<String> = None;
-    for &secret in secrets {
-        if secret.is_empty() {
-            continue;
-        }
-        let encoded = url::form_urlencoded::byte_serialize(secret.as_bytes()).collect::<String>();
-        let current = out.as_deref().unwrap_or(message);
-        if current.contains(secret) || current.contains(&encoded) {
-            out = Some(current.replace(&encoded, "<redacted>").replace(secret, "<redacted>"));
-        }
+fn redact_secret_value<'a>(message: &'a str, secret: &str) -> Cow<'a, str> {
+    if secret.is_empty() {
+        return Cow::Borrowed(message);
     }
-    match out {
-        Some(owned) => Cow::Owned(owned),
-        None => Cow::Borrowed(message),
+    let encoded = url::form_urlencoded::byte_serialize(secret.as_bytes()).collect::<String>();
+    if message.contains(secret) || message.contains(&encoded) {
+        Cow::Owned(message.replace(&encoded, "<redacted>").replace(secret, "<redacted>"))
+    } else {
+        Cow::Borrowed(message)
     }
 }
 
 fn classify_http_error(
     status: reqwest::StatusCode,
     response_text: &str,
-    op_label: &str,
-    map_404_as_expired: bool,
-    redact_secrets: &[&str],
+    op: StudioRestOp,
 ) -> RealtimeError {
-    let parsed_err = serde_json::from_str::<Value>(response_text).ok();
-    let err_code_raw = parsed_err
-        .as_ref()
-        .and_then(|v| v.get("error"))
-        .and_then(|e| e.get("code"))
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let err_msg_raw = parsed_err
-        .as_ref()
-        .and_then(|v| v.get("error"))
-        .and_then(|e| e.get("message"))
-        .and_then(Value::as_str)
-        .unwrap_or("request failed");
-    let err_code = redact_secret_values(err_code_raw, redact_secrets);
-    let err_msg = redact_secret_values(err_msg_raw, redact_secrets);
+    let (_, op_label, _, map_404_as_expired, echo_provider_error) = op.spec();
     match status.as_u16() {
         401 | 403 => {
             RealtimeError::AuthError(format!("Live Interactions auth rejected (HTTP {status})"))
         }
-        400 => RealtimeError::config(format!(
-            "Live Interactions {op_label} rejected (HTTP 400 {err_code}): {err_msg}"
-        )),
         404 if map_404_as_expired => RealtimeError::InteractionExpired,
-        code => RealtimeError::server(code.to_string(), err_msg.into_owned()),
+        code => {
+            if !echo_provider_error {
+                // Omit provider response body on token REST ops so echoed auth_tokens
+                // can never enter error strings or logs (CWE-532).
+                return if code == 400 {
+                    RealtimeError::config(format!(
+                        "Live Interactions {op_label} rejected (HTTP 400)"
+                    ))
+                } else {
+                    RealtimeError::server(
+                        code.to_string(),
+                        format!("Live Interactions {op_label} failed (HTTP {status})"),
+                    )
+                };
+            }
+            let parsed_err = serde_json::from_str::<Value>(response_text).ok();
+            let err_code = parsed_err
+                .as_ref()
+                .and_then(|v| v.get("error"))
+                .and_then(|e| e.get("code"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let err_msg = parsed_err
+                .as_ref()
+                .and_then(|v| v.get("error"))
+                .and_then(|e| e.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("request failed");
+            if code == 400 {
+                RealtimeError::config(format!(
+                    "Live Interactions {op_label} rejected (HTTP 400 {err_code}): {err_msg}"
+                ))
+            } else {
+                RealtimeError::server(code.to_string(), err_msg.to_owned())
+            }
+        }
     }
 }
 
@@ -2299,7 +2324,16 @@ mod tests {
             validate_silence_keepalive(Some(Duration::from_millis(49))),
             Err(RealtimeError::ConfigError(_))
         ));
+        assert!(matches!(
+            validate_silence_keepalive(Some(Duration::from_secs(3601))),
+            Err(RealtimeError::ConfigError(_))
+        ));
+        assert!(matches!(
+            validate_silence_keepalive(Some(Duration::MAX)),
+            Err(RealtimeError::ConfigError(_))
+        ));
         assert!(validate_silence_keepalive(Some(Duration::from_millis(50))).is_ok());
+        assert!(validate_silence_keepalive(Some(Duration::from_secs(3600))).is_ok());
         assert!(validate_silence_keepalive(None).is_ok());
     }
 
@@ -2339,36 +2373,79 @@ mod tests {
     }
 
     #[test]
-    fn classify_http_error_redacts_revoked_token_and_distinguishes_404() {
+    fn classify_http_error_omits_provider_body_on_token_ops_and_preserves_create_details() {
         let secret = "auth_tokens/deadbeefcafe0123456789";
         let bare = "deadbeefcafe0123456789";
         let body = format!(
             r#"{{"error":{{"code":"not_found","message":"token {secret} ({bare}) already revoked"}}}}"#
         );
-        let err = classify_http_error(
+
+        let revoke_404 = classify_http_error(
             reqwest::StatusCode::NOT_FOUND,
             &body,
-            "revoke auth_token",
-            false,
-            &[secret, bare],
+            StudioRestOp::RevokeAuthToken,
         );
         assert!(
-            matches!(err, RealtimeError::ServerError { ref code, .. } if code == "404"),
-            "{err:?}"
+            matches!(revoke_404, RealtimeError::ServerError { ref code, .. } if code == "404"),
+            "{revoke_404:?}"
         );
-        let rendered = err.to_string();
+        let rendered = revoke_404.to_string();
         assert!(!rendered.contains(bare), "token leaked in error: {rendered}");
-        assert!(rendered.contains("<redacted>"), "{rendered}");
+        assert!(!rendered.contains("already revoked"), "provider body leaked: {rendered}");
 
-        let bad_req = classify_http_error(
+        let revoke_400 = classify_http_error(
             reqwest::StatusCode::BAD_REQUEST,
             &body,
-            "revoke auth_token",
-            false,
-            &[secret, bare],
+            StudioRestOp::RevokeAuthToken,
         );
-        assert!(matches!(bad_req, RealtimeError::ConfigError(_)), "{bad_req:?}");
-        assert!(!bad_req.to_string().contains(bare));
+        assert!(matches!(revoke_400, RealtimeError::ConfigError(_)), "{revoke_400:?}");
+        assert!(!revoke_400.to_string().contains(bare));
+        assert!(!revoke_400.to_string().contains("already revoked"));
+
+        let create_tok_400 = classify_http_error(
+            reqwest::StatusCode::BAD_REQUEST,
+            &body,
+            StudioRestOp::CreateAuthToken,
+        );
+        assert!(matches!(create_tok_400, RealtimeError::ConfigError(_)), "{create_tok_400:?}");
+        assert!(!create_tok_400.to_string().contains(bare));
+
+        let create_tok_500 = classify_http_error(
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            &body,
+            StudioRestOp::CreateAuthToken,
+        );
+        assert!(
+            matches!(create_tok_500, RealtimeError::ServerError { ref code, .. } if code == "500"),
+            "{create_tok_500:?}"
+        );
+        assert!(!create_tok_500.to_string().contains(bare));
+
+        assert!(matches!(
+            classify_http_error(
+                reqwest::StatusCode::NOT_FOUND,
+                &body,
+                StudioRestOp::CreateAuthToken,
+            ),
+            RealtimeError::InteractionExpired
+        ));
+        assert!(matches!(
+            classify_http_error(
+                reqwest::StatusCode::UNAUTHORIZED,
+                &body,
+                StudioRestOp::CreateAuthToken,
+            ),
+            RealtimeError::AuthError(_)
+        ));
+
+        let create_400 = classify_http_error(
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"error":{"code":"invalid_argument","message":"unsupported voice"}}"#,
+            StudioRestOp::Create,
+        );
+        assert!(matches!(create_400, RealtimeError::ConfigError(_)), "{create_400:?}");
+        assert!(create_400.to_string().contains("invalid_argument"));
+        assert!(create_400.to_string().contains("unsupported voice"));
     }
 
     #[tokio::test]

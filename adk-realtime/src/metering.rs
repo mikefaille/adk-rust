@@ -286,14 +286,30 @@ impl RealtimeUsage {
     }
 
     /// Compute the billable delta against `watermark` and advance `watermark`
-    /// via [`Self::watermark_join`] when a non-zero delta was produced.
+    /// via [`Self::watermark_join`].
+    ///
+    /// When `current` regresses to a zero-valued reset report (for example,
+    /// `audio_seconds: Some(0)` after a prior session reached `Some(30)`),
+    /// returns `None` while still resetting `watermark` to `Some(current)` so
+    /// the next non-zero report in the new session bills from zero instead of
+    /// subtracting the prior session's high-water mark.
     pub(crate) fn apply_cumulative(watermark: &mut Option<Self>, current: Self) -> Option<Self> {
-        let delta = current.cumulative_delta(*watermark)?;
-        *watermark = Some(match *watermark {
-            Some(prev) => Self::watermark_join(prev, current),
-            None => current,
-        });
-        Some(delta)
+        let regressed = watermark.is_some_and(|prev| current.regressed_from(&prev));
+        match current.cumulative_delta(*watermark) {
+            Some(delta) => {
+                *watermark = Some(match *watermark {
+                    Some(prev) => Self::watermark_join(prev, current),
+                    None => current,
+                });
+                Some(delta)
+            }
+            None => {
+                if regressed {
+                    *watermark = Some(current);
+                }
+                None
+            }
+        }
     }
 
     /// The part of a session-cumulative report not already covered by
@@ -631,15 +647,24 @@ impl ResponseMeter {
         // `last_usage` only tracks cumulative watermarks.
         let usage = match reported {
             Some(current) if is_cumulative => {
-                let guard = self.cumulative_state.lock().await;
+                let mut guard = self.cumulative_state.lock().await;
+                let regressed = guard.last_usage.is_some_and(|prev| current.regressed_from(&prev));
                 let delta = current.cumulative_delta(guard.last_usage);
-                state_guard = Some(guard);
                 match delta {
                     Some(delta) => {
+                        state_guard = Some(guard);
                         cumulative_to_store = Some(current);
                         Some(delta)
                     }
-                    None => return Ok(None),
+                    None => {
+                        if regressed {
+                            // Zero-valued regression report (e.g. new session starting at
+                            // `audio_seconds: Some(0)`): nothing to settle yet, but clear
+                            // the prior session watermark so the next report bills in full.
+                            guard.last_usage = Some(current);
+                        }
+                        return Ok(None);
+                    }
                 }
             }
             Some(current) => {
@@ -1366,6 +1391,77 @@ mod tests {
             ledger.spent(&key, SpendPeriod::Day).await.unwrap(),
             67_500 + 3_000_000 + 15_000
         );
+    }
+
+    #[tokio::test]
+    async fn reset_to_zero_without_delta_advances_watermark() {
+        // Pure `apply_cumulative` path: [30s] -> [0s] -> [35s] must bill 65s, not 35s.
+        let mut watermark = None;
+        let d1 = RealtimeUsage::apply_cumulative(
+            &mut watermark,
+            RealtimeUsage { audio_seconds: Some(30), ..Default::default() },
+        );
+        let d2 = RealtimeUsage::apply_cumulative(
+            &mut watermark,
+            RealtimeUsage { audio_seconds: Some(0), ..Default::default() },
+        );
+        let d3 = RealtimeUsage::apply_cumulative(
+            &mut watermark,
+            RealtimeUsage { audio_seconds: Some(35), ..Default::default() },
+        );
+        assert_eq!(d1.and_then(|u| u.audio_seconds), Some(30));
+        assert_eq!(d2, None);
+        assert_eq!(d3.and_then(|u| u.audio_seconds), Some(35));
+
+        // Duplicate and omitted-counter reports must NOT reset the watermark.
+        let dup = RealtimeUsage::apply_cumulative(
+            &mut watermark,
+            RealtimeUsage { audio_seconds: Some(35), ..Default::default() },
+        );
+        let omitted = RealtimeUsage::apply_cumulative(&mut watermark, RealtimeUsage::default());
+        let next = RealtimeUsage::apply_cumulative(
+            &mut watermark,
+            RealtimeUsage { audio_seconds: Some(40), ..Default::default() },
+        );
+        assert_eq!(dup, None);
+        assert_eq!(omitted, None);
+        assert_eq!(next.and_then(|u| u.audio_seconds), Some(5));
+
+        // `ResponseMeter::end_usage` ledger path: [30s] -> [0s] -> [35s] = 65s (97_500 micro-USD).
+        let ledger = Arc::new(InMemorySpendLedger::new(SpendLimits::new()));
+        let config = RunConfig::builder().spend_ledger(ledger.clone()).build();
+        let meter = ResponseMeter::for_run(
+            &config,
+            "voice",
+            "duplex-agent",
+            "gemini-live-duplex-1",
+            Some(RealtimePricing::GEMINI_LIVE_DUPLEX_1),
+        )
+        .unwrap();
+        let key = SpendKey::org("voice").with_vendor("gemini");
+
+        assert!(
+            meter
+                .end_usage(&EventUsage { audio_seconds: Some(30), ..Default::default() })
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            meter
+                .end_usage(&EventUsage { audio_seconds: Some(0), ..Default::default() })
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            meter
+                .end_usage(&EventUsage { audio_seconds: Some(35), ..Default::default() })
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(ledger.spent(&key, SpendPeriod::Day).await.unwrap(), 65 * 1_500);
     }
 
     mod proptests {
