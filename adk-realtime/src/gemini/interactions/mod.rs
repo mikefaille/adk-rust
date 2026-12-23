@@ -97,8 +97,8 @@ use crate::session::{
 
 use super::{GEMINI_VOICES, normalize_model_id};
 use protocol::{
-    IngestEffect, IngestOutcome, LifecycleEffect, LifecycleEvent, PendingEnd, PollLifecycle,
-    ProtocolCore, ToolResponsePlan,
+    IngestEffect, IngestOutcome, KeepaliveEligibility, LifecycleEffect, LifecycleEvent, PendingEnd,
+    PollLifecycle, ProtocolCore, ToolResponsePlan,
 };
 pub use wire::InteractionsModelProfile;
 use wire::{
@@ -236,8 +236,11 @@ fn zero_pcm_silence_frame() -> &'static Utf8Bytes {
     })
 }
 
-fn validate_silence_keepalive(interval: Option<Duration>) -> Result<()> {
-    if let Some(duration) = interval {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KeepaliveInterval(Duration);
+
+impl KeepaliveInterval {
+    fn parse(duration: Duration) -> Result<Self> {
         if duration < MIN_SILENCE_KEEPALIVE_INTERVAL {
             return Err(RealtimeError::config(format!(
                 "silence_keepalive interval must be at least {}ms, got {}ms",
@@ -254,8 +257,48 @@ fn validate_silence_keepalive(interval: Option<Duration>) -> Result<()> {
                 duration.as_secs()
             )));
         }
+        Ok(Self(duration))
     }
-    Ok(())
+
+    fn parse_optional(interval: Option<Duration>) -> Result<Option<Self>> {
+        interval.map(Self::parse).transpose()
+    }
+
+    fn next_deadline(self) -> Option<tokio::time::Instant> {
+        tokio::time::Instant::now().checked_add(self.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeepaliveSchedule {
+    Disarmed,
+    Armed(KeepaliveInterval),
+}
+
+impl KeepaliveSchedule {
+    fn start(interval: Option<KeepaliveInterval>) -> (Self, tokio::time::Instant) {
+        match interval.and_then(|iv| iv.next_deadline().map(|deadline| (iv, deadline))) {
+            Some((iv, deadline)) => (Self::Armed(iv), deadline),
+            None => (Self::Disarmed, tokio::time::Instant::now()),
+        }
+    }
+
+    fn is_armed(self) -> bool {
+        matches!(self, Self::Armed(_))
+    }
+
+    fn rearm(self, sleep: Pin<&mut tokio::time::Sleep>) -> Self {
+        match self {
+            Self::Armed(iv) => match iv.next_deadline() {
+                Some(deadline) => {
+                    sleep.reset(deadline);
+                    Self::Armed(iv)
+                }
+                None => Self::Disarmed,
+            },
+            Self::Disarmed => Self::Disarmed,
+        }
+    }
 }
 
 /// Cancel-safe guard for `complete_silently()` and `suspend_detached()`.
@@ -419,23 +462,71 @@ enum StudioRestOp {
 }
 
 impl StudioRestOp {
-    fn spec(self) -> (reqwest::Method, &'static str, &'static str, bool, bool) {
+    fn method(self) -> reqwest::Method {
         match self {
-            Self::Create => (reqwest::Method::POST, "create", "POST /interactions", true, true),
-            Self::CreateAuthToken => (
-                reqwest::Method::POST,
-                "create auth_token",
-                "POST /interactions/{id}/auth_tokens",
-                true,
-                false,
+            Self::Create | Self::CreateAuthToken => reqwest::Method::POST,
+            Self::RevokeAuthToken => reqwest::Method::DELETE,
+        }
+    }
+
+    fn op_label(self) -> &'static str {
+        match self {
+            Self::Create => "create",
+            Self::CreateAuthToken => "create auth_token",
+            Self::RevokeAuthToken => "revoke auth_token",
+        }
+    }
+
+    fn transport_label(self) -> &'static str {
+        match self {
+            Self::Create => "POST /interactions",
+            Self::CreateAuthToken => "POST /interactions/{id}/auth_tokens",
+            Self::RevokeAuthToken => "DELETE /interactions/{id}/auth_tokens/{token}",
+        }
+    }
+
+    fn classify_http_error(
+        self,
+        status: reqwest::StatusCode,
+        response_text: &str,
+    ) -> RealtimeError {
+        let op_label = self.op_label();
+        match (self, status.as_u16()) {
+            (_, 401 | 403) => {
+                RealtimeError::AuthError(format!("Live Interactions auth rejected (HTTP {status})"))
+            }
+            (Self::Create | Self::CreateAuthToken, 404) => RealtimeError::InteractionExpired,
+            // Omit provider response body on token REST ops so echoed auth_tokens
+            // can never enter error strings or logs (CWE-532).
+            (Self::CreateAuthToken | Self::RevokeAuthToken, 400) => {
+                RealtimeError::config(format!("Live Interactions {op_label} rejected (HTTP 400)"))
+            }
+            (Self::CreateAuthToken | Self::RevokeAuthToken, code) => RealtimeError::server(
+                code.to_string(),
+                format!("Live Interactions {op_label} failed (HTTP {status})"),
             ),
-            Self::RevokeAuthToken => (
-                reqwest::Method::DELETE,
-                "revoke auth_token",
-                "DELETE /interactions/{id}/auth_tokens/{token}",
-                false,
-                false,
-            ),
+            (Self::Create, code) => {
+                let parsed_err = serde_json::from_str::<Value>(response_text).ok();
+                let err_code = parsed_err
+                    .as_ref()
+                    .and_then(|v| v.get("error"))
+                    .and_then(|e| e.get("code"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let err_msg = parsed_err
+                    .as_ref()
+                    .and_then(|v| v.get("error"))
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("request failed");
+                if code == 400 {
+                    RealtimeError::config(format!(
+                        "Live Interactions {op_label} rejected (HTTP 400 {err_code}): {err_msg}"
+                    ))
+                } else {
+                    RealtimeError::server(code.to_string(), err_msg.to_owned())
+                }
+            }
         }
     }
 }
@@ -547,11 +638,10 @@ impl GeminiInteractionsBackend {
         segments: &[&str],
         body: Option<&B>,
     ) -> Result<String> {
-        let (method, _, transport_label, _, _) = op.spec();
         let api_key = self.credential().api_key_for_http()?;
         let url = build_interaction_url(self.http_base_url(), segments)?;
         let client = interactions_http_client(is_loopback_url(url.as_str()))?;
-        let mut req = client.request(method, url);
+        let mut req = client.request(op.method(), url);
         if let Some(payload) = body {
             req = req.json(payload);
         }
@@ -560,12 +650,16 @@ impl GeminiInteractionsBackend {
         }
         let response = req.send().await.map_err(|e| {
             // Strip URL so revoked auth_token path segments never enter logs or errors.
-            RealtimeError::connection(format!("{transport_label} failed: {}", e.without_url()))
+            RealtimeError::connection(format!(
+                "{} failed: {}",
+                op.transport_label(),
+                e.without_url()
+            ))
         })?;
         let status = response.status();
         let response_text = response.text().await.unwrap_or_default();
         if !status.is_success() {
-            return Err(classify_http_error(status, &response_text, op));
+            return Err(op.classify_http_error(status, &response_text));
         }
         Ok(response_text)
     }
@@ -762,7 +856,7 @@ pub struct GeminiInteractionsSession {
     thinking_active: bool,
     started_with_tools: bool,
     profile: InteractionsModelProfile,
-    silence_keepalive: Option<Duration>,
+    silence_keepalive: Option<KeepaliveInterval>,
     backend: GeminiInteractionsBackend,
     model_id: String,
     active_config: Arc<ParkingMutex<RealtimeConfig>>,
@@ -811,7 +905,7 @@ impl GeminiInteractionsSession {
                 "ephemeral auth_token credentials cannot create interactions via POST /v1beta/interactions; use GeminiInteractionsModel::attach(interaction_id, config) instead",
             ));
         }
-        validate_silence_keepalive(silence_keepalive)?;
+        let silence_keepalive = KeepaliveInterval::parse_optional(silence_keepalive)?;
         let normalized_model = normalize_model_id(model);
         let create_body = build_create_request_dto(&normalized_model, &config)?;
         let interaction_id = create_interaction(&backend, &create_body).await?;
@@ -864,6 +958,7 @@ impl GeminiInteractionsSession {
         silence_keepalive: Option<Duration>,
     ) -> Result<Self> {
         adk_core::ensure_crypto_provider();
+        let silence_keepalive = KeepaliveInterval::parse_optional(silence_keepalive)?;
         let normalized_model = normalize_model_id(model);
         Self::attach_with_deadline(
             backend,
@@ -884,12 +979,11 @@ impl GeminiInteractionsSession {
         config: RealtimeConfig,
         deadline: Instant,
         enqueue_session_created: bool,
-        silence_keepalive: Option<Duration>,
+        silence_keepalive: Option<KeepaliveInterval>,
     ) -> Result<Self> {
         if interaction_id.trim().is_empty() {
             return Err(RealtimeError::config("interaction_id must be non-empty"));
         }
-        validate_silence_keepalive(silence_keepalive)?;
         let profile = InteractionsModelProfile::from_model_id(normalized_model);
         let parsed_cfg = profile.parse_config(&config)?;
         let thinking_active = parsed_cfg.thinking_active;
@@ -1976,14 +2070,11 @@ fn spawn_writer_task(
     mut outbound_rx: mpsc::Receiver<OutboundCommand>,
     cancel_token: CancellationToken,
     protocol: Arc<ProtocolCell>,
-    silence_keepalive: Option<Duration>,
+    silence_keepalive: Option<KeepaliveInterval>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let initial_deadline = silence_keepalive
-            .and_then(|interval| tokio::time::Instant::now().checked_add(interval));
-        let mut silence_armed = initial_deadline.is_some();
-        let silence_sleep =
-            tokio::time::sleep_until(initial_deadline.unwrap_or_else(tokio::time::Instant::now));
+        let (mut keepalive, initial_deadline) = KeepaliveSchedule::start(silence_keepalive);
+        let silence_sleep = tokio::time::sleep_until(initial_deadline);
         tokio::pin!(silence_sleep);
         loop {
             if cancel_token.is_cancelled() {
@@ -2000,17 +2091,8 @@ fn spawn_writer_task(
                     let should_close = matches!(cmd.message, Message::Close(_));
                     match sink.send(cmd.message).await {
                         Ok(()) => {
-                            if cmd.is_audio
-                                && let Some(interval) = silence_keepalive
-                            {
-                                if let Some(deadline) =
-                                    tokio::time::Instant::now().checked_add(interval)
-                                {
-                                    silence_sleep.as_mut().reset(deadline);
-                                    silence_armed = true;
-                                } else {
-                                    silence_armed = false;
-                                }
+                            if cmd.is_audio {
+                                keepalive = keepalive.rearm(silence_sleep.as_mut());
                             }
                             if let Some(ack) = cmd.ack {
                                 let _ = ack.send(Ok(()));
@@ -2030,48 +2112,33 @@ fn spawn_writer_task(
                         }
                     }
                 }
-                () = &mut silence_sleep, if silence_armed => {
-                    let Some(interval) = silence_keepalive else {
-                        silence_armed = false;
-                        continue;
-                    };
-                    let (writable, permanently_inactive) = {
-                        let core = protocol.core.lock();
-                        (core.is_active_writable(), core.is_permanently_inactive())
-                    };
-                    if !writable {
-                        if permanently_inactive {
-                            silence_armed = false;
-                        } else if let Some(deadline) =
-                            tokio::time::Instant::now().checked_add(interval)
-                        {
-                            silence_sleep.as_mut().reset(deadline);
-                        } else {
-                            silence_armed = false;
+                () = &mut silence_sleep, if keepalive.is_armed() => {
+                    let eligibility = protocol.core.lock().keepalive_eligibility();
+                    match eligibility {
+                        KeepaliveEligibility::Disarm => {
+                            keepalive = KeepaliveSchedule::Disarmed;
                         }
-                        continue;
-                    }
-                    // Accepted 1-frame TOCTOU window: `protocol.core` is dropped before `.await`
-                    // so we never hold the mutex across I/O; a concurrent `complete()` or
-                    // `complete_silently()` may emit at most one trailing silence frame before close.
-                    match sink.send(Message::Text(zero_pcm_silence_frame().clone())).await {
-                        Ok(()) => {
-                            if let Some(deadline) =
-                                tokio::time::Instant::now().checked_add(interval)
-                            {
-                                silence_sleep.as_mut().reset(deadline);
-                            } else {
-                                silence_armed = false;
+                        KeepaliveEligibility::Defer => {
+                            keepalive = keepalive.rearm(silence_sleep.as_mut());
+                        }
+                        KeepaliveEligibility::Emit => {
+                            // Accepted 1-frame TOCTOU window: `protocol.core` is dropped before `.await`
+                            // so we never hold the mutex across I/O; a concurrent `complete()` or
+                            // `complete_silently()` may emit at most one trailing silence frame before close.
+                            match sink.send(Message::Text(zero_pcm_silence_frame().clone())).await {
+                                Ok(()) => {
+                                    keepalive = keepalive.rearm(silence_sleep.as_mut());
+                                }
+                                Err(_error) => {
+                                    fail_writer_send(
+                                        &protocol,
+                                        &mut outbound_rx,
+                                        None,
+                                        "Gemini Live Interactions WebSocket keepalive send failed",
+                                    );
+                                    break;
+                                }
                             }
-                        }
-                        Err(_error) => {
-                            fail_writer_send(
-                                &protocol,
-                                &mut outbound_rx,
-                                None,
-                                "Gemini Live Interactions WebSocket keepalive send failed",
-                            );
-                            break;
                         }
                     }
                 }
@@ -2126,56 +2193,6 @@ fn redact_secret_value<'a>(message: &'a str, secret: &str) -> Cow<'a, str> {
         Cow::Owned(message.replace(&encoded, "<redacted>").replace(secret, "<redacted>"))
     } else {
         Cow::Borrowed(message)
-    }
-}
-
-fn classify_http_error(
-    status: reqwest::StatusCode,
-    response_text: &str,
-    op: StudioRestOp,
-) -> RealtimeError {
-    let (_, op_label, _, map_404_as_expired, echo_provider_error) = op.spec();
-    match status.as_u16() {
-        401 | 403 => {
-            RealtimeError::AuthError(format!("Live Interactions auth rejected (HTTP {status})"))
-        }
-        404 if map_404_as_expired => RealtimeError::InteractionExpired,
-        code => {
-            if !echo_provider_error {
-                // Omit provider response body on token REST ops so echoed auth_tokens
-                // can never enter error strings or logs (CWE-532).
-                return if code == 400 {
-                    RealtimeError::config(format!(
-                        "Live Interactions {op_label} rejected (HTTP 400)"
-                    ))
-                } else {
-                    RealtimeError::server(
-                        code.to_string(),
-                        format!("Live Interactions {op_label} failed (HTTP {status})"),
-                    )
-                };
-            }
-            let parsed_err = serde_json::from_str::<Value>(response_text).ok();
-            let err_code = parsed_err
-                .as_ref()
-                .and_then(|v| v.get("error"))
-                .and_then(|e| e.get("code"))
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let err_msg = parsed_err
-                .as_ref()
-                .and_then(|v| v.get("error"))
-                .and_then(|e| e.get("message"))
-                .and_then(Value::as_str)
-                .unwrap_or("request failed");
-            if code == 400 {
-                RealtimeError::config(format!(
-                    "Live Interactions {op_label} rejected (HTTP 400 {err_code}): {err_msg}"
-                ))
-            } else {
-                RealtimeError::server(code.to_string(), err_msg.to_owned())
-            }
-        }
     }
 }
 
@@ -2321,20 +2338,20 @@ mod tests {
         assert!(decoded.iter().all(|&b| b == 0));
 
         assert!(matches!(
-            validate_silence_keepalive(Some(Duration::from_millis(49))),
+            KeepaliveInterval::parse_optional(Some(Duration::from_millis(49))),
             Err(RealtimeError::ConfigError(_))
         ));
         assert!(matches!(
-            validate_silence_keepalive(Some(Duration::from_secs(3601))),
+            KeepaliveInterval::parse_optional(Some(Duration::from_secs(3601))),
             Err(RealtimeError::ConfigError(_))
         ));
         assert!(matches!(
-            validate_silence_keepalive(Some(Duration::MAX)),
+            KeepaliveInterval::parse_optional(Some(Duration::MAX)),
             Err(RealtimeError::ConfigError(_))
         ));
-        assert!(validate_silence_keepalive(Some(Duration::from_millis(50))).is_ok());
-        assert!(validate_silence_keepalive(Some(Duration::from_secs(3600))).is_ok());
-        assert!(validate_silence_keepalive(None).is_ok());
+        assert!(KeepaliveInterval::parse_optional(Some(Duration::from_millis(50))).is_ok());
+        assert!(KeepaliveInterval::parse_optional(Some(Duration::from_secs(3600))).is_ok());
+        assert!(KeepaliveInterval::parse_optional(None).is_ok());
     }
 
     #[test]
@@ -2380,11 +2397,8 @@ mod tests {
             r#"{{"error":{{"code":"not_found","message":"token {secret} ({bare}) already revoked"}}}}"#
         );
 
-        let revoke_404 = classify_http_error(
-            reqwest::StatusCode::NOT_FOUND,
-            &body,
-            StudioRestOp::RevokeAuthToken,
-        );
+        let revoke_404 = StudioRestOp::RevokeAuthToken
+            .classify_http_error(reqwest::StatusCode::NOT_FOUND, &body);
         assert!(
             matches!(revoke_404, RealtimeError::ServerError { ref code, .. } if code == "404"),
             "{revoke_404:?}"
@@ -2393,28 +2407,19 @@ mod tests {
         assert!(!rendered.contains(bare), "token leaked in error: {rendered}");
         assert!(!rendered.contains("already revoked"), "provider body leaked: {rendered}");
 
-        let revoke_400 = classify_http_error(
-            reqwest::StatusCode::BAD_REQUEST,
-            &body,
-            StudioRestOp::RevokeAuthToken,
-        );
+        let revoke_400 = StudioRestOp::RevokeAuthToken
+            .classify_http_error(reqwest::StatusCode::BAD_REQUEST, &body);
         assert!(matches!(revoke_400, RealtimeError::ConfigError(_)), "{revoke_400:?}");
         assert!(!revoke_400.to_string().contains(bare));
         assert!(!revoke_400.to_string().contains("already revoked"));
 
-        let create_tok_400 = classify_http_error(
-            reqwest::StatusCode::BAD_REQUEST,
-            &body,
-            StudioRestOp::CreateAuthToken,
-        );
+        let create_tok_400 = StudioRestOp::CreateAuthToken
+            .classify_http_error(reqwest::StatusCode::BAD_REQUEST, &body);
         assert!(matches!(create_tok_400, RealtimeError::ConfigError(_)), "{create_tok_400:?}");
         assert!(!create_tok_400.to_string().contains(bare));
 
-        let create_tok_500 = classify_http_error(
-            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
-            &body,
-            StudioRestOp::CreateAuthToken,
-        );
+        let create_tok_500 = StudioRestOp::CreateAuthToken
+            .classify_http_error(reqwest::StatusCode::INTERNAL_SERVER_ERROR, &body);
         assert!(
             matches!(create_tok_500, RealtimeError::ServerError { ref code, .. } if code == "500"),
             "{create_tok_500:?}"
@@ -2422,26 +2427,19 @@ mod tests {
         assert!(!create_tok_500.to_string().contains(bare));
 
         assert!(matches!(
-            classify_http_error(
-                reqwest::StatusCode::NOT_FOUND,
-                &body,
-                StudioRestOp::CreateAuthToken,
-            ),
+            StudioRestOp::CreateAuthToken
+                .classify_http_error(reqwest::StatusCode::NOT_FOUND, &body),
             RealtimeError::InteractionExpired
         ));
         assert!(matches!(
-            classify_http_error(
-                reqwest::StatusCode::UNAUTHORIZED,
-                &body,
-                StudioRestOp::CreateAuthToken,
-            ),
+            StudioRestOp::CreateAuthToken
+                .classify_http_error(reqwest::StatusCode::UNAUTHORIZED, &body),
             RealtimeError::AuthError(_)
         ));
 
-        let create_400 = classify_http_error(
+        let create_400 = StudioRestOp::Create.classify_http_error(
             reqwest::StatusCode::BAD_REQUEST,
             r#"{"error":{"code":"invalid_argument","message":"unsupported voice"}}"#,
-            StudioRestOp::Create,
         );
         assert!(matches!(create_400, RealtimeError::ConfigError(_)), "{create_400:?}");
         assert!(create_400.to_string().contains("invalid_argument"));

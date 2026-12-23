@@ -268,25 +268,50 @@ impl RealtimeUsage {
             audio_video_seconds: opt(self.audio_video_seconds, other.audio_video_seconds),
         }
     }
+}
 
-    /// Componentwise product-poset join of two cumulative usage watermarks.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum CumulativeStep {
+    NoChange,
+    ResetEmpty { next_watermark: RealtimeUsage },
+    Billable { delta: RealtimeUsage, next_watermark: RealtimeUsage },
+}
+
+impl RealtimeUsage {
+    /// Single-pass transition over the product-poset cumulative watermark.
     ///
-    /// On a detected session reset (`current.regressed_from(&prev)`), replaces `prev`
-    /// wholly with `current`. Otherwise retains each counter's observed high-water mark
-    /// (`current_opt.or(prev_opt)` / monotone `.max()`) so partial reports that omit
-    /// duration or token fields never erase prior settled watermarks.
-    pub(crate) fn watermark_join(prev: Self, current: Self) -> Self {
-        if current.regressed_from(&prev) {
-            return current;
+    /// Replaces separate regression booleans and join calls so callers cannot
+    /// drop a zero-valued session reset or recompute `regressed_from`.
+    pub(crate) fn step_cumulative(self, previous: Option<Self>) -> CumulativeStep {
+        let Some(prev) = previous else {
+            return if self.is_zero() {
+                CumulativeStep::NoChange
+            } else {
+                CumulativeStep::Billable { delta: self, next_watermark: self }
+            };
+        };
+        if self.regressed_from(&prev) {
+            return if self.is_zero() {
+                CumulativeStep::ResetEmpty { next_watermark: self }
+            } else {
+                CumulativeStep::Billable { delta: self, next_watermark: self }
+            };
         }
-        current.combine(prev, u32::max, |cur, old| match (cur, old) {
+        let delta = self.combine(prev, u32::saturating_sub, |cur, old| {
+            cur.map(|c| c.saturating_sub(old.unwrap_or(0)))
+        });
+        if delta.is_zero() {
+            return CumulativeStep::NoChange;
+        }
+        let next_watermark = self.combine(prev, u32::max, |cur, old| match (cur, old) {
             (Some(c), Some(o)) => Some(c.max(o)),
             (cur, old) => cur.or(old),
-        })
+        });
+        CumulativeStep::Billable { delta, next_watermark }
     }
 
     /// Compute the billable delta against `watermark` and advance `watermark`
-    /// via [`Self::watermark_join`].
+    /// via [`Self::step_cumulative`].
     ///
     /// When `current` regresses to a zero-valued reset report (for example,
     /// `audio_seconds: Some(0)` after a prior session reached `Some(30)`),
@@ -294,38 +319,25 @@ impl RealtimeUsage {
     /// the next non-zero report in the new session bills from zero instead of
     /// subtracting the prior session's high-water mark.
     pub(crate) fn apply_cumulative(watermark: &mut Option<Self>, current: Self) -> Option<Self> {
-        let regressed = watermark.is_some_and(|prev| current.regressed_from(&prev));
-        match current.cumulative_delta(*watermark) {
-            Some(delta) => {
-                *watermark = Some(match *watermark {
-                    Some(prev) => Self::watermark_join(prev, current),
-                    None => current,
-                });
-                Some(delta)
-            }
-            None => {
-                if regressed {
-                    *watermark = Some(current);
-                }
+        match current.step_cumulative(*watermark) {
+            CumulativeStep::NoChange => None,
+            CumulativeStep::ResetEmpty { next_watermark } => {
+                *watermark = Some(next_watermark);
                 None
+            }
+            CumulativeStep::Billable { delta, next_watermark } => {
+                *watermark = Some(next_watermark);
+                Some(delta)
             }
         }
     }
 
-    /// The part of a session-cumulative report not already covered by
-    /// `previous`. A regressed counter is a new session's first report, not a
-    /// negative delta. Returns `None` when this report adds nothing.
+    #[cfg(test)]
     pub(crate) fn cumulative_delta(self, previous: Option<Self>) -> Option<Self> {
-        let Some(previous) = previous else {
-            return (!self.is_zero()).then_some(self);
-        };
-        if self.regressed_from(&previous) {
-            return (!self.is_zero()).then_some(self);
+        match self.step_cumulative(previous) {
+            CumulativeStep::Billable { delta, .. } => Some(delta),
+            CumulativeStep::NoChange | CumulativeStep::ResetEmpty { .. } => None,
         }
-        let delta = self.combine(previous, u32::saturating_sub, |cur, prev| {
-            cur.map(|c| c.saturating_sub(prev.unwrap_or(0)))
-        });
-        (!delta.is_zero()).then_some(delta)
     }
 
     pub(crate) fn saturating_add(self, other: Self) -> Self {
@@ -637,7 +649,7 @@ impl ResponseMeter {
         is_cumulative: bool,
     ) -> Result<Option<UsageMetadata>> {
         let mut state_guard: Option<tokio::sync::MutexGuard<'_, CumulativeBaselineState>> = None;
-        let mut cumulative_to_store = None;
+        let mut next_cumulative_watermark = None;
         let mut incremental_to_retry = None;
         let mut precomputed_cost_micro_usd: Option<u64> = None;
         // Empirical wire contract: cumulative (`interaction.status_update` /
@@ -648,23 +660,20 @@ impl ResponseMeter {
         let usage = match reported {
             Some(current) if is_cumulative => {
                 let mut guard = self.cumulative_state.lock().await;
-                let regressed = guard.last_usage.is_some_and(|prev| current.regressed_from(&prev));
-                let delta = current.cumulative_delta(guard.last_usage);
-                match delta {
-                    Some(delta) => {
+                match current.step_cumulative(guard.last_usage) {
+                    CumulativeStep::Billable { delta, next_watermark } => {
                         state_guard = Some(guard);
-                        cumulative_to_store = Some(current);
+                        next_cumulative_watermark = Some(next_watermark);
                         Some(delta)
                     }
-                    None => {
-                        if regressed {
-                            // Zero-valued regression report (e.g. new session starting at
-                            // `audio_seconds: Some(0)`): nothing to settle yet, but clear
-                            // the prior session watermark so the next report bills in full.
-                            guard.last_usage = Some(current);
-                        }
+                    CumulativeStep::ResetEmpty { next_watermark } => {
+                        // Zero-valued regression report (e.g. new session starting at
+                        // `audio_seconds: Some(0)`): nothing to settle yet, but clear
+                        // the prior session watermark so the next report bills in full.
+                        guard.last_usage = Some(next_watermark);
                         return Ok(None);
                     }
+                    CumulativeStep::NoChange => return Ok(None),
                 }
             }
             Some(current) => {
@@ -715,11 +724,8 @@ impl ResponseMeter {
         match hold.try_settle().await {
             Ok(_) => {
                 if let Some(guard) = state_guard.as_mut() {
-                    if let Some(current) = cumulative_to_store {
-                        guard.last_usage = Some(match guard.last_usage {
-                            Some(prev) => RealtimeUsage::watermark_join(prev, current),
-                            None => current,
-                        });
+                    if let Some(next_watermark) = next_cumulative_watermark {
+                        guard.last_usage = Some(next_watermark);
                     }
                     if incremental_to_retry.is_some() {
                         guard.pending_incremental = None;
@@ -1395,6 +1401,19 @@ mod tests {
 
     #[tokio::test]
     async fn reset_to_zero_without_delta_advances_watermark() {
+        let r30 = RealtimeUsage { audio_seconds: Some(30), ..Default::default() };
+        let r0 = RealtimeUsage { audio_seconds: Some(0), ..Default::default() };
+        let r35 = RealtimeUsage { audio_seconds: Some(35), ..Default::default() };
+        assert_eq!(
+            r0.step_cumulative(Some(r30)),
+            CumulativeStep::ResetEmpty { next_watermark: r0 }
+        );
+        assert_eq!(r30.step_cumulative(Some(r30)), CumulativeStep::NoChange);
+        assert_eq!(
+            r35.step_cumulative(Some(r0)),
+            CumulativeStep::Billable { delta: r35, next_watermark: r35 }
+        );
+
         // Pure `apply_cumulative` path: [30s] -> [0s] -> [35s] must bill 65s, not 35s.
         let mut watermark = None;
         let d1 = RealtimeUsage::apply_cumulative(
