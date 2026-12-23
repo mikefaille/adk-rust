@@ -221,28 +221,13 @@ impl RealtimeUsage {
         })
     }
 
-    fn has_tokens(&self) -> bool {
-        self.input_tokens > 0
-            || self.output_tokens > 0
-            || self.total_tokens > 0
-            || self.input_text_tokens.is_some()
-            || self.input_audio_tokens.is_some()
-            || self.cached_input_tokens.is_some()
-            || self.cached_text_input_tokens.is_some()
-            || self.cached_audio_input_tokens.is_some()
-            || self.cached_image_input_tokens.is_some()
-            || self.output_text_tokens.is_some()
-            || self.output_audio_tokens.is_some()
-    }
-
     /// Returns `true` when `self` indicates a fresh session baseline reset relative to `prev`.
     ///
-    /// Uses `.zip()` on optional duration counters so omitting a field in an intermediate
-    /// partial report (e.g. a token-only update between 15s duration heartbeats, or a
-    /// duration-only heartbeat with zero tokens after a thinking turn) never falsely
-    /// triggers a reset.
+    /// Uses `self.total_tokens > 0` for aggregate token regression and `.zip()` on optional
+    /// duration counters so omitting a field — or emitting explicit zero optional token
+    /// fields alongside a duration-only heartbeat — never falsely triggers a reset.
     pub(crate) fn regressed_from(&self, prev: &Self) -> bool {
-        let token_regressed = self.has_tokens() && self.total_tokens < prev.total_tokens;
+        let token_regressed = self.total_tokens > 0 && self.total_tokens < prev.total_tokens;
         let audio_regressed =
             self.audio_seconds.zip(prev.audio_seconds).is_some_and(|(cur, old)| cur < old);
         let audio_video_regressed = self
@@ -1400,8 +1385,17 @@ mod tests {
         meter.end_usage(&r2).await.unwrap().expect("token-only report must settle");
         assert_eq!(ledger.spent(&key, SpendPeriod::Day).await.unwrap(), 22_500 + 1_500_000);
 
-        // 3. 30s duration-only heartbeat (omits tokens): must NOT trigger reset or double-bill first 15s.
-        let r3 = EventUsage { audio_seconds: Some(30), ..Default::default() };
+        // 3. 30s duration-only heartbeat with explicit zero optional token fields:
+        //    must NOT trigger a false session reset or double-bill prior duration/tokens.
+        let r3 = EventUsage {
+            cached_content_token_count: Some(0),
+            prompt_tokens_details: Some(vec![crate::events::ModalityTokenCount {
+                modality: Some("TEXT".into()),
+                token_count: Some(0),
+            }]),
+            audio_seconds: Some(30),
+            ..Default::default()
+        };
         meter.end_usage(&r3).await.unwrap().expect("second duration-only heartbeat must settle");
         assert_eq!(ledger.spent(&key, SpendPeriod::Day).await.unwrap(), 45_000 + 1_500_000);
 
@@ -1432,6 +1426,7 @@ mod tests {
         #[derive(Debug, Clone, Copy)]
         enum ObservationMask {
             DurationOnly,
+            DurationOnlyWithExplicitZeroOptionals,
             TokensOnly,
             Combined,
             AudioOnlyNoVideo,
@@ -1441,6 +1436,7 @@ mod tests {
         fn arb_mask() -> impl Strategy<Value = ObservationMask> {
             prop_oneof![
                 Just(ObservationMask::DurationOnly),
+                Just(ObservationMask::DurationOnlyWithExplicitZeroOptionals),
                 Just(ObservationMask::TokensOnly),
                 Just(ObservationMask::Combined),
                 Just(ObservationMask::AudioOnlyNoVideo),
@@ -1479,18 +1475,23 @@ mod tests {
                     true_av += d_av;
                     let true_total = true_in + true_out;
 
-                    let (emit_tokens, emit_audio, emit_av) = match mask {
-                        ObservationMask::DurationOnly => (false, true, true),
-                        ObservationMask::TokensOnly => (true, false, false),
-                        ObservationMask::Combined => (true, true, true),
-                        ObservationMask::AudioOnlyNoVideo => (false, true, false),
-                        ObservationMask::VideoOnlyNoAudio => (false, false, true),
+                    let (emit_tokens, explicit_zero_opt_tokens, emit_audio, emit_av) = match mask {
+                        ObservationMask::DurationOnly => (false, false, true, true),
+                        ObservationMask::DurationOnlyWithExplicitZeroOptionals => {
+                            (false, true, true, true)
+                        }
+                        ObservationMask::TokensOnly => (true, false, false, false),
+                        ObservationMask::Combined => (true, false, true, true),
+                        ObservationMask::AudioOnlyNoVideo => (false, false, true, false),
+                        ObservationMask::VideoOnlyNoAudio => (false, false, false, true),
                     };
 
                     let report = RealtimeUsage {
                         input_tokens: if emit_tokens { true_in } else { 0 },
                         output_tokens: if emit_tokens { true_out } else { 0 },
                         total_tokens: if emit_tokens { true_total } else { 0 },
+                        input_text_tokens: explicit_zero_opt_tokens.then_some(0),
+                        cached_input_tokens: explicit_zero_opt_tokens.then_some(0),
                         audio_seconds: emit_audio.then_some(true_audio),
                         audio_video_seconds: emit_av.then_some(true_av),
                         ..Default::default()

@@ -397,17 +397,7 @@ impl InteractionsCredential {
         match self {
             Self::ApiKey(_) => Cow::Borrowed(message),
             Self::EphemeralToken(secret) => {
-                let raw = secret.expose_secret();
-                if raw.is_empty() {
-                    return Cow::Borrowed(message);
-                }
-                let encoded =
-                    url::form_urlencoded::byte_serialize(raw.as_bytes()).collect::<String>();
-                if message.contains(raw) || message.contains(&encoded) {
-                    Cow::Owned(message.replace(&encoded, "<redacted>").replace(raw, "<redacted>"))
-                } else {
-                    Cow::Borrowed(message)
-                }
+                redact_secret_values(message, &[secret.expose_secret()])
             }
         }
     }
@@ -526,10 +516,13 @@ impl GeminiInteractionsBackend {
     ) -> Result<SecretString> {
         let api_key = self.credential().api_key_for_http()?;
         let interaction_id = validate_path_segment("interaction_id", interaction_id)?;
-        let url = format!("{}/interactions/{interaction_id}/auth_tokens", self.http_base_url());
-        let client = interactions_http_client(is_loopback_url(&url))?;
+        let url = build_interaction_url(
+            self.http_base_url(),
+            &["interactions", interaction_id, "auth_tokens"],
+        )?;
+        let client = interactions_http_client(is_loopback_url(url.as_str()))?;
 
-        let mut req = client.post(&url).json(&CreateAuthTokenRequest { expire_time });
+        let mut req = client.post(url).json(&CreateAuthTokenRequest { expire_time });
         if !api_key.is_empty() {
             req = req.header("x-goog-api-key", api_key);
         }
@@ -542,7 +535,13 @@ impl GeminiInteractionsBackend {
         let status = response.status();
         let response_text = response.text().await.unwrap_or_default();
         if !status.is_success() {
-            return Err(classify_http_error(status, &response_text, "create auth_token"));
+            return Err(classify_http_error(
+                status,
+                &response_text,
+                "create auth_token",
+                true,
+                &[],
+            ));
         }
         let parsed: WireAuthTokenResponse = serde_json::from_str(&response_text)
             .map_err(|e| RealtimeError::protocol(format!("invalid create auth_token JSON: {e}")))?;
@@ -564,13 +563,13 @@ impl GeminiInteractionsBackend {
         let interaction_id = validate_path_segment("interaction_id", interaction_id)?;
         let bare_token = token.strip_prefix("auth_tokens/").unwrap_or(token);
         let bare_token = validate_path_segment("auth_token", bare_token)?;
-        let url = format!(
-            "{}/interactions/{interaction_id}/auth_tokens/{bare_token}",
-            self.http_base_url()
-        );
-        let client = interactions_http_client(is_loopback_url(&url))?;
+        let url = build_interaction_url(
+            self.http_base_url(),
+            &["interactions", interaction_id, "auth_tokens", bare_token],
+        )?;
+        let client = interactions_http_client(is_loopback_url(url.as_str()))?;
 
-        let mut req = client.delete(&url);
+        let mut req = client.delete(url);
         if !api_key.is_empty() {
             req = req.header("x-goog-api-key", api_key);
         }
@@ -584,7 +583,13 @@ impl GeminiInteractionsBackend {
         let status = response.status();
         let response_text = response.text().await.unwrap_or_default();
         if !status.is_success() {
-            return Err(classify_http_error(status, &response_text, "revoke auth_token"));
+            return Err(classify_http_error(
+                status,
+                &response_text,
+                "revoke auth_token",
+                false,
+                &[token, bare_token],
+            ));
         }
         Ok(())
     }
@@ -1939,19 +1944,18 @@ fn spawn_writer_task(
     silence_keepalive: Option<Duration>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut next_silence_at =
-            silence_keepalive.map(|interval| tokio::time::Instant::now() + interval);
+        let mut silence_armed = silence_keepalive.is_some();
+        let silence_sleep = tokio::time::sleep_until(
+            silence_keepalive.map_or_else(tokio::time::Instant::now, |interval| {
+                tokio::time::Instant::now() + interval
+            }),
+        );
+        tokio::pin!(silence_sleep);
         loop {
             if cancel_token.is_cancelled() {
                 drain_pending_acks(&mut outbound_rx, "WebSocket writer cancelled before send");
                 break;
             }
-            let silence_tick = async {
-                match next_silence_at {
-                    Some(deadline) => tokio::time::sleep_until(deadline).await,
-                    None => std::future::pending::<()>().await,
-                }
-            };
             tokio::select! {
                 _ = cancel_token.cancelled() => {
                     drain_pending_acks(&mut outbound_rx, "WebSocket writer cancelled before send");
@@ -1967,8 +1971,10 @@ fn spawn_writer_task(
                                     if is_audio
                                         && let Some(interval) = silence_keepalive
                                     {
-                                        next_silence_at =
-                                            Some(tokio::time::Instant::now() + interval);
+                                        silence_sleep
+                                            .as_mut()
+                                            .reset(tokio::time::Instant::now() + interval);
+                                        silence_armed = true;
                                     }
                                     if let Some(ack) = cmd.ack {
                                         let _ = ack.send(Ok(()));
@@ -1999,8 +2005,9 @@ fn spawn_writer_task(
                         None => break,
                     }
                 }
-                () = silence_tick => {
+                () = &mut silence_sleep, if silence_armed => {
                     let Some(interval) = silence_keepalive else {
+                        silence_armed = false;
                         continue;
                     };
                     let (writable, permanently_inactive) = {
@@ -2008,16 +2015,20 @@ fn spawn_writer_task(
                         (core.is_active_writable(), core.is_permanently_inactive())
                     };
                     if !writable {
-                        next_silence_at = if permanently_inactive {
-                            None
+                        if permanently_inactive {
+                            silence_armed = false;
                         } else {
-                            Some(tokio::time::Instant::now() + interval)
-                        };
+                            silence_sleep
+                                .as_mut()
+                                .reset(tokio::time::Instant::now() + interval);
+                        }
                         continue;
                     }
                     match sink.send(Message::Text(zero_pcm_silence_frame().clone())).await {
                         Ok(()) => {
-                            next_silence_at = Some(tokio::time::Instant::now() + interval);
+                            silence_sleep
+                                .as_mut()
+                                .reset(tokio::time::Instant::now() + interval);
                         }
                         Err(_error) => {
                             protocol.mark_transport_closed();
@@ -2047,39 +2058,74 @@ fn is_loopback_url(url: &str) -> bool {
 }
 
 fn validate_path_segment<'a>(label: &str, value: &'a str) -> Result<&'a str> {
-    let trimmed = value.trim();
-    if trimmed.is_empty()
-        || trimmed.contains('/')
-        || trimmed.contains('?')
-        || trimmed.contains('#')
-        || trimmed == "."
-        || trimmed == ".."
+    if value.is_empty()
+        || value == "."
+        || value == ".."
+        || value.chars().any(|c| {
+            matches!(c, '/' | '\\' | '?' | '#' | '%') || c.is_whitespace() || c.is_control()
+        })
     {
         return Err(RealtimeError::config(format!(
             "{label} must be a single non-empty URL path segment"
         )));
     }
-    Ok(trimmed)
+    Ok(value)
+}
+
+fn build_interaction_url(base: &str, segments: &[&str]) -> Result<url::Url> {
+    let mut url = url::Url::parse(base).map_err(|e| {
+        RealtimeError::config(format!("invalid Live Interactions HTTP base URL: {e}"))
+    })?;
+    {
+        let mut path = url.path_segments_mut().map_err(|()| {
+            RealtimeError::config("Live Interactions HTTP base URL cannot be a base")
+        })?;
+        path.pop_if_empty();
+        path.extend(segments);
+    }
+    Ok(url)
+}
+
+fn redact_secret_values<'a>(message: &'a str, secrets: &[&str]) -> Cow<'a, str> {
+    let mut out: Option<String> = None;
+    for &secret in secrets {
+        if secret.is_empty() {
+            continue;
+        }
+        let encoded = url::form_urlencoded::byte_serialize(secret.as_bytes()).collect::<String>();
+        let current = out.as_deref().unwrap_or(message);
+        if current.contains(secret) || current.contains(&encoded) {
+            out = Some(current.replace(&encoded, "<redacted>").replace(secret, "<redacted>"));
+        }
+    }
+    match out {
+        Some(owned) => Cow::Owned(owned),
+        None => Cow::Borrowed(message),
+    }
 }
 
 fn classify_http_error(
     status: reqwest::StatusCode,
     response_text: &str,
     op_label: &str,
+    map_404_as_expired: bool,
+    redact_secrets: &[&str],
 ) -> RealtimeError {
     let parsed_err = serde_json::from_str::<Value>(response_text).ok();
-    let err_code = parsed_err
+    let err_code_raw = parsed_err
         .as_ref()
         .and_then(|v| v.get("error"))
         .and_then(|e| e.get("code"))
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let err_msg = parsed_err
+    let err_msg_raw = parsed_err
         .as_ref()
         .and_then(|v| v.get("error"))
         .and_then(|e| e.get("message"))
         .and_then(Value::as_str)
         .unwrap_or("request failed");
+    let err_code = redact_secret_values(err_code_raw, redact_secrets);
+    let err_msg = redact_secret_values(err_msg_raw, redact_secrets);
     match status.as_u16() {
         401 | 403 => {
             RealtimeError::AuthError(format!("Live Interactions auth rejected (HTTP {status})"))
@@ -2087,12 +2133,13 @@ fn classify_http_error(
         400 => RealtimeError::config(format!(
             "Live Interactions {op_label} rejected (HTTP 400 {err_code}): {err_msg}"
         )),
-        404 => RealtimeError::InteractionExpired,
-        code => RealtimeError::server(code.to_string(), err_msg.to_string()),
+        404 if map_404_as_expired => RealtimeError::InteractionExpired,
+        code => RealtimeError::server(code.to_string(), err_msg.into_owned()),
     }
 }
 
 fn interactions_http_client(bypass_proxy: bool) -> Result<&'static reqwest::Client> {
+    adk_core::ensure_crypto_provider();
     static DIRECT_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     static PROXIED_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     let slot = if bypass_proxy { &DIRECT_CLIENT } else { &PROXIED_CLIENT };
@@ -2132,7 +2179,7 @@ async fn create_interaction(
     let response_text = response.text().await.unwrap_or_default();
 
     if !status.is_success() {
-        return Err(classify_http_error(status, &response_text, "create"));
+        return Err(classify_http_error(status, &response_text, "create", true, &[]));
     }
 
     let parsed: WireCreateResponse = serde_json::from_str(&response_text)
@@ -2256,5 +2303,112 @@ mod tests {
         ));
         assert!(validate_silence_keepalive(Some(Duration::from_millis(50))).is_ok());
         assert!(validate_silence_keepalive(None).is_ok());
+    }
+
+    #[test]
+    fn validate_path_segment_rejects_traversal_and_special_chars() {
+        for bad in [
+            "",
+            ".",
+            "..",
+            "a/b",
+            r"a\..\..\other",
+            "a%2fb",
+            "a?foo=bar",
+            "a#frag",
+            " leading",
+            "trailing ",
+            "a b",
+            "a\nb",
+            "a\0b",
+        ] {
+            assert!(
+                matches!(validate_path_segment("seg", bad), Err(RealtimeError::ConfigError(_))),
+                "expected ConfigError for invalid segment {bad:?}"
+            );
+        }
+        assert_eq!(validate_path_segment("seg", "int_abc-123.v1").unwrap(), "int_abc-123.v1");
+
+        let url = build_interaction_url(
+            "https://generativelanguage.googleapis.com/v1beta/",
+            &["interactions", "int-1", "auth_tokens", "tok-1"],
+        )
+        .unwrap();
+        assert_eq!(
+            url.as_str(),
+            "https://generativelanguage.googleapis.com/v1beta/interactions/int-1/auth_tokens/tok-1"
+        );
+    }
+
+    #[test]
+    fn classify_http_error_redacts_revoked_token_and_distinguishes_404() {
+        let secret = "auth_tokens/deadbeefcafe0123456789";
+        let bare = "deadbeefcafe0123456789";
+        let body = format!(
+            r#"{{"error":{{"code":"not_found","message":"token {secret} ({bare}) already revoked"}}}}"#
+        );
+        let err = classify_http_error(
+            reqwest::StatusCode::NOT_FOUND,
+            &body,
+            "revoke auth_token",
+            false,
+            &[secret, bare],
+        );
+        assert!(
+            matches!(err, RealtimeError::ServerError { ref code, .. } if code == "404"),
+            "{err:?}"
+        );
+        let rendered = err.to_string();
+        assert!(!rendered.contains(bare), "token leaked in error: {rendered}");
+        assert!(rendered.contains("<redacted>"), "{rendered}");
+
+        let bad_req = classify_http_error(
+            reqwest::StatusCode::BAD_REQUEST,
+            &body,
+            "revoke auth_token",
+            false,
+            &[secret, bare],
+        );
+        assert!(matches!(bad_req, RealtimeError::ConfigError(_)), "{bad_req:?}");
+        assert!(!bad_req.to_string().contains(bare));
+    }
+
+    #[tokio::test]
+    async fn auth_token_endpoints_reject_traversal_before_http() {
+        let backend = GeminiInteractionsBackend::studio_with_endpoints(
+            "api-key",
+            "http://127.0.0.1:1/v1beta",
+            "ws://127.0.0.1:1/live",
+        );
+        for bad in ["", "..", r"a\..\..\other", "a/b", "a%2fb", " id "] {
+            assert!(
+                matches!(
+                    backend.create_auth_token(bad, None).await,
+                    Err(RealtimeError::ConfigError(_))
+                ),
+                "create_auth_token must reject {bad:?}"
+            );
+            assert!(
+                matches!(
+                    backend.revoke_auth_token(bad, "tok1").await,
+                    Err(RealtimeError::ConfigError(_))
+                ),
+                "revoke_auth_token must reject interaction_id {bad:?}"
+            );
+            assert!(
+                matches!(
+                    backend.revoke_auth_token("int1", bad).await,
+                    Err(RealtimeError::ConfigError(_))
+                ),
+                "revoke_auth_token must reject token {bad:?}"
+            );
+            assert!(
+                matches!(
+                    backend.revoke_auth_token("int1", &format!("auth_tokens/{bad}")).await,
+                    Err(RealtimeError::ConfigError(_))
+                ),
+                "revoke_auth_token must reject prefixed token {bad:?}"
+            );
+        }
     }
 }
