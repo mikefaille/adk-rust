@@ -100,34 +100,75 @@ pub struct RuleOutcome {
     pub outcome: ConditionOutcome,
 }
 
-/// Internal three-valued condition result.
+/// Why an `if` clause could not be decided.
 ///
-/// `has_unsupported_keyword` distinguishes an undecided condition caused
-/// solely by absent keys (which clears once those keys are collected)
-/// from one caused by an unsupported keyword (which must survive the
-/// already-collected filter and populate `unsupported_conditions`).
+/// Semigroup under [`Self::merge`]: `AwaitingKeys` stays decidable as soon as
+/// its keys arrive, whereas `Unsupported` absorbs `AwaitingKeys` while
+/// preserving every gate key seen so far.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UndecidedReason {
+    /// Decidable once the named absent keys are collected.
+    AwaitingKeys(BTreeSet<String>),
+    /// Blocked by an unsupported JSON Schema keyword (possibly alongside
+    /// named property/absent gate keys).
+    Unsupported(BTreeSet<String>),
+}
+
+impl UndecidedReason {
+    fn awaiting_key(key: String) -> Self {
+        Self::AwaitingKeys(BTreeSet::from([key]))
+    }
+
+    fn unsupported_key(key: String) -> Self {
+        Self::Unsupported(BTreeSet::from([key]))
+    }
+
+    fn unsupported_keyword() -> Self {
+        Self::Unsupported(BTreeSet::new())
+    }
+
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::AwaitingKeys(mut left), Self::AwaitingKeys(right)) => {
+                left.extend(right);
+                Self::AwaitingKeys(left)
+            }
+            (
+                Self::AwaitingKeys(mut left) | Self::Unsupported(mut left),
+                Self::AwaitingKeys(right) | Self::Unsupported(right),
+            ) => {
+                left.extend(right);
+                Self::Unsupported(left)
+            }
+        }
+    }
+}
+
+fn merge_undecided(slot: &mut Option<UndecidedReason>, incoming: UndecidedReason) {
+    *slot = Some(match slot.take() {
+        Some(existing) => existing.merge(incoming),
+        None => incoming,
+    });
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Condition {
     Matched,
     Unmatched,
-    Undecided {
-        absent: BTreeSet<String>,
-        unsupported: BTreeSet<String>,
-        has_unsupported_keyword: bool,
-    },
+    Undecided(UndecidedReason),
 }
 
 impl Condition {
-    fn undecided(
-        absent: BTreeSet<String>,
-        unsupported: BTreeSet<String>,
-        has_unsupported_keyword: bool,
-    ) -> Self {
-        Self::Undecided { absent, unsupported, has_unsupported_keyword }
+    fn unsupported_keyword() -> Self {
+        Self::Undecided(UndecidedReason::unsupported_keyword())
     }
 
-    fn unsupported_keyword() -> Self {
-        Self::undecided(BTreeSet::new(), BTreeSet::new(), true)
+    fn outcome(&self) -> ConditionOutcome {
+        match self {
+            Self::Matched => ConditionOutcome::Matched,
+            Self::Unmatched => ConditionOutcome::Unmatched,
+            Self::Undecided(_) => ConditionOutcome::Undecided,
+        }
     }
 }
 
@@ -159,71 +200,36 @@ impl Polarity {
 /// Kleene conjunction: a single `Unmatched` falsifies the whole;
 /// otherwise any `Undecided` stays undecided with unioned gate sets.
 fn combine_all(conditions: impl IntoIterator<Item = Condition>) -> Condition {
-    let mut absent = BTreeSet::new();
-    let mut unsupported = BTreeSet::new();
-    let mut has_unsupported_keyword = false;
-    let mut saw_undecided = false;
+    let mut undecided: Option<UndecidedReason> = None;
     for condition in conditions {
         match condition {
             Condition::Matched => {}
             Condition::Unmatched => return Condition::Unmatched,
-            Condition::Undecided {
-                absent: child_absent,
-                unsupported: child_unsupported,
-                has_unsupported_keyword: child_unsupported_keyword,
-            } => {
-                saw_undecided = true;
-                absent.extend(child_absent);
-                unsupported.extend(child_unsupported);
-                has_unsupported_keyword |= child_unsupported_keyword;
-            }
+            Condition::Undecided(reason) => merge_undecided(&mut undecided, reason),
         }
     }
-    if saw_undecided {
-        Condition::Undecided { absent, unsupported, has_unsupported_keyword }
-    } else {
-        Condition::Matched
-    }
+    undecided.map_or(Condition::Matched, Condition::Undecided)
 }
 
 /// Kleene disjunction: a single `Matched` satisfies the whole;
 /// otherwise any `Undecided` stays undecided.
 fn combine_any(conditions: impl IntoIterator<Item = Condition>) -> Condition {
-    let mut absent = BTreeSet::new();
-    let mut unsupported = BTreeSet::new();
-    let mut has_unsupported_keyword = false;
-    let mut saw_undecided = false;
+    let mut undecided: Option<UndecidedReason> = None;
     for condition in conditions {
         match condition {
             Condition::Matched => return Condition::Matched,
             Condition::Unmatched => {}
-            Condition::Undecided {
-                absent: child_absent,
-                unsupported: child_unsupported,
-                has_unsupported_keyword: child_unsupported_keyword,
-            } => {
-                saw_undecided = true;
-                absent.extend(child_absent);
-                unsupported.extend(child_unsupported);
-                has_unsupported_keyword |= child_unsupported_keyword;
-            }
+            Condition::Undecided(reason) => merge_undecided(&mut undecided, reason),
         }
     }
-    if saw_undecided {
-        Condition::Undecided { absent, unsupported, has_unsupported_keyword }
-    } else {
-        Condition::Unmatched
-    }
+    undecided.map_or(Condition::Unmatched, Condition::Undecided)
 }
 
 /// Kleene exclusive disjunction: exactly one `Matched` with no
 /// `Undecided` satisfies; two or more matched falsifies immediately.
 fn combine_one(conditions: impl IntoIterator<Item = Condition>) -> Condition {
     let mut matched_count = 0usize;
-    let mut absent = BTreeSet::new();
-    let mut unsupported = BTreeSet::new();
-    let mut has_unsupported_keyword = false;
-    let mut saw_undecided = false;
+    let mut undecided: Option<UndecidedReason> = None;
     for condition in conditions {
         match condition {
             Condition::Matched => {
@@ -233,20 +239,11 @@ fn combine_one(conditions: impl IntoIterator<Item = Condition>) -> Condition {
                 }
             }
             Condition::Unmatched => {}
-            Condition::Undecided {
-                absent: child_absent,
-                unsupported: child_unsupported,
-                has_unsupported_keyword: child_unsupported_keyword,
-            } => {
-                saw_undecided = true;
-                absent.extend(child_absent);
-                unsupported.extend(child_unsupported);
-                has_unsupported_keyword |= child_unsupported_keyword;
-            }
+            Condition::Undecided(reason) => merge_undecided(&mut undecided, reason),
         }
     }
-    if saw_undecided {
-        Condition::Undecided { absent, unsupported, has_unsupported_keyword }
+    if let Some(reason) = undecided {
+        Condition::Undecided(reason)
     } else if matched_count == 1 {
         Condition::Matched
     } else {
@@ -260,7 +257,7 @@ fn invert(condition: Condition) -> Condition {
     match condition {
         Condition::Matched => Condition::Unmatched,
         Condition::Unmatched => Condition::Matched,
-        undecided @ Condition::Undecided { .. } => undecided,
+        undecided @ Condition::Undecided(_) => undecided,
     }
 }
 
@@ -416,11 +413,9 @@ fn evaluate_clause(
                             {
                                 outcomes.push(Condition::Unmatched);
                             } else {
-                                outcomes.push(Condition::Undecided {
-                                    absent: BTreeSet::from([key.to_string()]),
-                                    unsupported: BTreeSet::new(),
-                                    has_unsupported_keyword: false,
-                                });
+                                outcomes.push(Condition::Undecided(UndecidedReason::awaiting_key(
+                                    key.to_string(),
+                                )));
                             }
                         }
                         if keys.iter().any(|key| !key.is_string()) {
@@ -440,11 +435,9 @@ fn evaluate_clause(
                                 None if mode == EvaluationMode::Complete => {
                                     outcomes.push(Condition::Matched);
                                 }
-                                None => outcomes.push(Condition::Undecided {
-                                    absent: BTreeSet::from([key.clone()]),
-                                    unsupported: BTreeSet::new(),
-                                    has_unsupported_keyword: false,
-                                }),
+                                None => outcomes.push(Condition::Undecided(
+                                    UndecidedReason::awaiting_key(key.clone()),
+                                )),
                             }
                         }
                     }
@@ -463,11 +456,8 @@ fn evaluate_value_constraint(subschema: &Value, actual: &Value, key: &str) -> Co
         Value::Bool(true) => Condition::Matched,
         Value::Bool(false) => Condition::Unmatched,
         Value::Object(object) => {
-            let unsupported_key = || Condition::Undecided {
-                absent: BTreeSet::new(),
-                unsupported: BTreeSet::from([key.to_string()]),
-                has_unsupported_keyword: true,
-            };
+            let unsupported_key =
+                || Condition::Undecided(UndecidedReason::unsupported_key(key.to_string()));
             let mut outcomes: Vec<Condition> = Vec::new();
             for (keyword, operand) in object {
                 let parsed = SchemaKeyword::parse(keyword);
@@ -535,11 +525,7 @@ fn evaluate_value_constraint(subschema: &Value, actual: &Value, key: &str) -> Co
             }
             combine_all(outcomes)
         }
-        _ => Condition::Undecided {
-            absent: BTreeSet::new(),
-            unsupported: BTreeSet::from([key.to_string()]),
-            has_unsupported_keyword: true,
-        },
+        _ => Condition::Undecided(UndecidedReason::unsupported_key(key.to_string())),
     }
 }
 
@@ -687,58 +673,33 @@ fn collect_active(
 
     if let Some(if_clause) = node.get_keyword(SchemaKeyword::If) {
         let condition = evaluate_clause(if_clause, collected, mode, Polarity::Positive);
-        let (outcome, absent_gates, unsupported_gates, has_unsupported_keyword) = match &condition {
-            Condition::Matched => {
-                (ConditionOutcome::Matched, BTreeSet::new(), BTreeSet::new(), false)
-            }
-            Condition::Unmatched => {
-                (ConditionOutcome::Unmatched, BTreeSet::new(), BTreeSet::new(), false)
-            }
-            Condition::Undecided { absent, unsupported, has_unsupported_keyword } => (
-                ConditionOutcome::Undecided,
-                absent.clone(),
-                unsupported.clone(),
-                *has_unsupported_keyword,
-            ),
-        };
-        walk.rules.push(RuleOutcome { pointer: pointer.to_string(), outcome });
-        match outcome {
-            ConditionOutcome::Matched => {
-                if let Some(then) = node.get_keyword(SchemaKeyword::Then) {
-                    collect_active(
-                        then,
-                        &child(pointer, SchemaKeyword::Then.as_str()),
-                        collected,
-                        mode,
-                        walk,
-                    );
-                }
-            }
-            ConditionOutcome::Unmatched => {
-                if let Some(otherwise) = node.get_keyword(SchemaKeyword::Else) {
-                    collect_active(
-                        otherwise,
-                        &child(pointer, SchemaKeyword::Else.as_str()),
-                        collected,
-                        mode,
-                        walk,
-                    );
-                }
-            }
-            ConditionOutcome::Undecided => {
+        walk.rules.push(RuleOutcome { pointer: pointer.to_string(), outcome: condition.outcome() });
+        let branch_kw = match condition {
+            Condition::Matched => Some(SchemaKeyword::Then),
+            Condition::Unmatched => Some(SchemaKeyword::Else),
+            Condition::Undecided(reason) => {
                 // An `if` with neither `then` nor `else` has no
                 // validation effect (Draft 2020-12 §10.2.2.1): record
                 // the outcome but never block completeness on it.
-                let has_branch = then_else_branches(node).next().is_some();
-                if has_branch {
-                    walk.undecided.extend(absent_gates);
-                    walk.undecided.extend(unsupported_gates);
-                    if has_unsupported_keyword {
-                        walk.unsupported_conditions
-                            .insert(child(pointer, SchemaKeyword::If.as_str()));
+                if then_else_branches(node).next().is_some() {
+                    match reason {
+                        UndecidedReason::AwaitingKeys(keys) => {
+                            walk.undecided.extend(keys);
+                        }
+                        UndecidedReason::Unsupported(keys) => {
+                            walk.undecided.extend(keys);
+                            walk.unsupported_conditions
+                                .insert(child(pointer, SchemaKeyword::If.as_str()));
+                        }
                     }
                 }
+                None
             }
+        };
+        if let Some(kw) = branch_kw
+            && let Some(branch) = node.get_keyword(kw)
+        {
+            collect_active(branch, &child(pointer, kw.as_str()), collected, mode, walk);
         }
     }
 

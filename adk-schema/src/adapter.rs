@@ -70,6 +70,9 @@ pub trait SchemaAdapterExt: SchemaAdapter {
         policy: &IngestionPolicy,
     ) -> Result<Projection<R>> {
         let reduced = self.normalize_schema(canonical.as_value().clone());
+        if canonical.satisfies_policy(policy) && reduced == *canonical.as_value() {
+            return Ok(Projection { projected: canonical.clone(), dropped: Vec::new() });
+        }
         let projected = crate::SchemaDocument::<R>::from_value(reduced, policy)?;
         let dropped = canonical.diff(&projected);
 
@@ -190,5 +193,33 @@ mod tests {
             Tightens.project(&canonical, &IngestionPolicy::default()).expect("projection ingests");
 
         assert!(projection.leaves_enforcement_gap());
+    }
+
+    #[test]
+    fn identity_projection_still_enforces_stricter_policy() {
+        #[derive(Debug)]
+        struct Identity;
+        impl SchemaAdapter for Identity {
+            fn normalize_schema(&self, schema: serde_json::Value) -> serde_json::Value {
+                schema
+            }
+        }
+
+        let canonical = ingest(json!({
+            "type": "object",
+            "properties": { "name": { "type": "string" } }
+        }));
+        let strict = IngestionPolicy { max_nodes: 1, ..IngestionPolicy::default() };
+
+        let err = Identity
+            .project(&canonical, &strict)
+            .expect_err("fast path must not bypass stricter policy");
+        assert!(matches!(err, crate::SchemaError::LimitExceeded { .. }), "unexpected: {err:?}");
+
+        let ok = Identity
+            .project(&canonical, &IngestionPolicy::default())
+            .expect("matching policy succeeds");
+        assert!(ok.dropped.is_empty());
+        assert_eq!(ok.projected.digest(), canonical.digest());
     }
 }

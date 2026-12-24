@@ -109,6 +109,9 @@ impl<R: SchemaRole> SchemaDocument<R> {
     /// # Ok::<(), SchemaError>(())
     /// ```
     pub fn diff(&self, other: &Self) -> Vec<Difference> {
+        if self == other {
+            return Vec::new();
+        }
         let mut differences = Vec::new();
         walk(self.as_value(), other.as_value(), "", true, &mut differences);
         differences

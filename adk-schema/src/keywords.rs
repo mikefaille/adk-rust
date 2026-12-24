@@ -9,6 +9,7 @@ use serde_json::{Map, Value};
 
 /// A JSON Schema primitive type name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
 pub(crate) enum JsonSchemaType {
     Null,
     Boolean,
@@ -18,6 +19,8 @@ pub(crate) enum JsonSchemaType {
     Number,
     Integer,
 }
+
+const _: () = assert!((JsonSchemaType::Integer as u8) < (u8::BITS as u8));
 
 impl JsonSchemaType {
     /// Parses a primitive type name; `None` for a name outside the seven
@@ -68,8 +71,47 @@ impl JsonSchemaType {
     }
 
     /// Whether every instance of `self` is also an instance of `other`.
+    #[allow(dead_code)]
     pub(crate) fn is_subset_of(self, other: Self) -> bool {
         self == other || (self == Self::Integer && other == Self::Number)
+    }
+
+    pub(crate) const fn bit(self) -> u8 {
+        1u8 << (self as u8)
+    }
+}
+
+/// 1-byte bitset over the 7 Draft 2020-12 primitive types.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(transparent)]
+pub(crate) struct JsonTypeMask(u8);
+
+impl JsonTypeMask {
+    pub(crate) const EMPTY: Self = Self(0);
+
+    pub(crate) const fn contains(self, ty: JsonSchemaType) -> bool {
+        (self.0 & ty.bit()) != 0
+    }
+
+    pub(crate) const fn insert(&mut self, ty: JsonSchemaType) {
+        self.0 |= ty.bit();
+    }
+
+    pub(crate) fn from_strs<'a>(iter: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut mask = Self::EMPTY;
+        for name in iter {
+            if let Some(ty) = JsonSchemaType::parse(name) {
+                mask.insert(ty);
+            }
+        }
+        mask
+    }
+
+    /// Whether a refinement set admits `current` (either directly or via
+    /// `integer ⊆ number`).
+    pub(crate) const fn allows_narrower(self, current: JsonSchemaType) -> bool {
+        self.contains(current)
+            || (matches!(current, JsonSchemaType::Integer) && self.contains(JsonSchemaType::Number))
     }
 }
 

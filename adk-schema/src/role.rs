@@ -85,15 +85,38 @@ impl InputSchema {
     /// This produces an ideal, flattened schema representation at compile/init time, removing
     /// redundant nesting and simplifying runtime validation for Gemini and tools.
     pub fn flatten_static_all_of(&self, policy: &IngestionPolicy) -> Result<Self> {
+        let reuse_or_reingest = || {
+            if self.satisfies_policy(policy) {
+                Ok(self.clone())
+            } else {
+                Self::from_value(self.as_value().clone(), policy)
+            }
+        };
+
+        let Some(base_obj) = self.as_value().as_object() else {
+            return reuse_or_reingest();
+        };
+        let Some(all_of_ref) =
+            base_obj.get_keyword(SchemaKeyword::AllOf).and_then(|v| v.as_array())
+        else {
+            return reuse_or_reingest();
+        };
+        let has_mergeable = all_of_ref.iter().any(|item| {
+            item.as_object().is_some_and(|item_obj| can_merge_statically(item, item_obj, base_obj))
+        });
+        if !has_mergeable {
+            return reuse_or_reingest();
+        }
+
         let mut val = self.as_value().clone();
         let Some(obj) = val.as_object_mut() else {
-            return Ok(self.clone());
+            return reuse_or_reingest();
         };
 
         let Some(all_of_val) =
             obj.get_keyword(SchemaKeyword::AllOf).and_then(|v| v.as_array()).cloned()
         else {
-            return Ok(self.clone());
+            return reuse_or_reingest();
         };
 
         let mut remaining_all_of = Vec::new();
@@ -238,5 +261,23 @@ mod tests {
         let properties = val.get("properties").and_then(|p| p.as_object()).expect("properties");
         assert!(properties.contains_key("age"), "mergeable sibling was not merged: {val}");
         assert!(properties.contains_key("name"), "base property lost: {val}");
+    }
+
+    #[test]
+    fn test_flatten_static_all_of_noop_reuses_arc_and_enforces_stricter_policy() {
+        let policy = IngestionPolicy::default();
+        let raw = serde_json::json!({
+            "type": "object",
+            "allOf": [{ "type": "string" }]
+        });
+        let schema = InputSchema::from_value(raw, &policy).expect("valid schema");
+        let flattened = schema.flatten_static_all_of(&policy).expect("noop flatten succeeds");
+        assert_eq!(flattened.digest(), schema.digest());
+
+        let strict = IngestionPolicy { max_nodes: 1, ..IngestionPolicy::default() };
+        let err = schema
+            .flatten_static_all_of(&strict)
+            .expect_err("noop flatten must not bypass stricter policy");
+        assert!(matches!(err, crate::SchemaError::LimitExceeded { .. }), "unexpected: {err:?}");
     }
 }

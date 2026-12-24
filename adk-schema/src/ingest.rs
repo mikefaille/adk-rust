@@ -248,6 +248,9 @@ pub(crate) fn validate_reference_graph(
     schema_locations: &HashSet<String>,
     _policy: &IngestionPolicy,
 ) -> Result<()> {
+    if references.is_empty() {
+        return Ok(());
+    }
     // 1. Verify all targets exist, are syntactically valid pointers, point to known schema locations, and resolve to object or boolean schemas.
     for edge in references {
         let resolved = resolve_local_pointer(root, &edge.target).map_err(|err| match err {
