@@ -164,4 +164,40 @@ impl<R: SchemaRole> SchemaDocument<R> {
     pub fn dialect(&self) -> JsonSchemaDialect {
         self.inner.dialect
     }
+
+    /// Whether this already-ingested document satisfies `policy`'s dialect and
+    /// structural limits without re-walking the JSON tree.
+    pub(crate) fn satisfies_policy(&self, policy: &IngestionPolicy) -> bool {
+        self.inner.dialect == policy.dialect
+            && self.inner.canonical_bytes.len() <= policy.max_canonical_bytes
+            && self.inner.metrics.depth <= policy.max_depth
+            && self.inner.metrics.node_count <= policy.max_nodes
+            && self.inner.metrics.reference_count <= policy.max_references
+    }
+}
+
+impl<R: SchemaRole> serde::Serialize for SchemaDocument<R> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        self.inner.canonical_value.serialize(serializer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::InputSchema;
+
+    #[test]
+    fn schema_document_serializes_as_canonical_value() {
+        let policy = IngestionPolicy::default();
+        let doc = InputSchema::from_value(
+            serde_json::json!({ "type": "object", "properties": { "a": { "type": "string" } } }),
+            &policy,
+        )
+        .expect("ingests");
+        assert_eq!(serde_json::to_value(&doc).expect("serializes"), *doc.as_value());
+    }
 }

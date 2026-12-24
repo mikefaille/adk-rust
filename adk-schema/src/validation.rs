@@ -39,6 +39,10 @@ impl<R: SchemaRole> ValidatedSchemaDocument<R> {
     pub fn as_document(&self) -> &SchemaDocument<R> {
         &self.document
     }
+    /// Consumes this validated wrapper and returns the underlying [`SchemaDocument`].
+    pub fn into_document(self) -> SchemaDocument<R> {
+        self.document
+    }
     /// Access the underlying canonical JSON Value.
     pub fn document(&self) -> &serde_json::Value {
         self.document.as_value()
@@ -130,6 +134,32 @@ impl<R: SchemaRole> ValidatedSchemaDocument<R> {
 }
 
 #[cfg(feature = "runtime-validation")]
+impl<R: SchemaRole> AsRef<SchemaDocument<R>> for ValidatedSchemaDocument<R> {
+    fn as_ref(&self) -> &SchemaDocument<R> {
+        &self.document
+    }
+}
+
+#[cfg(feature = "runtime-validation")]
+impl<R: SchemaRole> std::ops::Deref for ValidatedSchemaDocument<R> {
+    type Target = SchemaDocument<R>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.document
+    }
+}
+
+#[cfg(feature = "runtime-validation")]
+impl<R: SchemaRole> serde::Serialize for ValidatedSchemaDocument<R> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        self.document.serialize(serializer)
+    }
+}
+
+#[cfg(feature = "runtime-validation")]
 #[cfg_attr(docsrs, doc(cfg(feature = "runtime-validation")))]
 impl<R: SchemaRole> SchemaDocument<R> {
     /// Compile this schema into a `ValidatedSchemaDocument`.
@@ -187,6 +217,32 @@ mod tests {
         let doc = InputSchema::from_value(schema, &policy).unwrap();
         let validated = doc.compile().unwrap();
         assert!(validated.validate(&json!({"intent": "emergency"})).is_ok());
+    }
+
+    #[test]
+    fn validated_document_deref_as_ref_into_document_and_serialize() {
+        let policy = IngestionPolicy::default();
+        let doc = InputSchema::from_value(
+            json!({
+                "type": "object",
+                "properties": { "intent": { "type": "string" } },
+                "required": ["intent"]
+            }),
+            &policy,
+        )
+        .expect("ingests");
+        let expected_value = doc.as_value().clone();
+        let expected_digest = doc.digest();
+        let validated = doc.compile().expect("compiles");
+
+        assert_eq!(validated.fields().len(), 1);
+        assert_eq!(validated.metrics(), validated.as_document().metrics());
+        let borrowed: &crate::SchemaDocument<crate::Input> = validated.as_ref();
+        assert_eq!(borrowed.digest(), expected_digest);
+        assert_eq!(serde_json::to_value(&validated).expect("serializes"), expected_value);
+
+        let unwrapped = validated.into_document();
+        assert_eq!(unwrapped.digest(), expected_digest);
     }
 
     /// Fixtures generated from Rust types, so a fixture cannot drift from the

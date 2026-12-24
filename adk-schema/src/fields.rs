@@ -1,5 +1,7 @@
 use crate::document::SchemaDocument;
-use crate::keywords::{JsonSchemaType, KeywordLookup, SchemaKeyword, is_vendor_extension};
+use crate::keywords::{
+    JsonSchemaType, JsonTypeMask, KeywordLookup, SchemaKeyword, is_vendor_extension,
+};
 use crate::pointer::child;
 use crate::role::SchemaRole;
 use serde_json::{Map, Value};
@@ -337,27 +339,19 @@ fn merge_definition(existing: &mut CollectedField, definition: &Value) {
 /// an exact match on both sides, so they stay verbatim in
 /// [`FieldEntry::types`].
 fn intersect_types(existing: &mut Vec<String>, refined: &[String]) {
-    let existing_has_number =
-        existing.iter().any(|ty| JsonSchemaType::parse(ty) == Some(JsonSchemaType::Number));
-    let refined_has_integer =
-        refined.iter().any(|ty| JsonSchemaType::parse(ty) == Some(JsonSchemaType::Integer));
+    let existing_mask = JsonTypeMask::from_strs(existing.iter().map(String::as_str));
+    let refined_mask = JsonTypeMask::from_strs(refined.iter().map(String::as_str));
 
-    // Exact string matches keep unknown type names verbatim; parsed types
-    // additionally keep a narrower type (`"integer"`) against a wider one
-    // (`"number"`) via the shared subset relation.
-    existing.retain(|ty| {
-        let current = JsonSchemaType::parse(ty);
-        refined.iter().any(|candidate| {
-            ty == candidate
-                || matches!(
-                    (current, JsonSchemaType::parse(candidate)),
-                    (Some(current), Some(other)) if current.is_subset_of(other)
-                )
-        })
+    // Known primitive types resolve in O(1) against the 1-byte bitmask
+    // (preserving `integer ⊆ number`); unknown names survive only on an exact
+    // match so they stay verbatim in [`FieldEntry::types`].
+    existing.retain(|ty| match JsonSchemaType::parse(ty) {
+        Some(current) => refined_mask.allows_narrower(current),
+        None => refined.iter().any(|candidate| candidate == ty),
     });
-    if existing_has_number
-        && refined_has_integer
-        && !existing.iter().any(|ty| ty == JsonSchemaType::Integer.as_str())
+    if existing_mask.contains(JsonSchemaType::Number)
+        && refined_mask.contains(JsonSchemaType::Integer)
+        && !existing_mask.contains(JsonSchemaType::Integer)
     {
         existing.push(JsonSchemaType::Integer.as_str().to_string());
     }
