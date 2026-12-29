@@ -96,6 +96,7 @@ use crate::session::{
 };
 
 use super::{GEMINI_VOICES, normalize_model_id};
+use adk_gemini::provider_error::{ClassifiedGoogleError, extract_error_code_and_message};
 use protocol::{
     IngestEffect, IngestOutcome, KeepaliveEligibility, LifecycleEffect, LifecycleEvent, PendingEnd,
     PollLifecycle, ProtocolCore, ToolResponsePlan,
@@ -104,7 +105,8 @@ pub use wire::InteractionsModelProfile;
 use wire::{
     ClientFrame, ControlFrame, CreateAuthTokenRequest, CreateInteractionRequest, InputPart,
     ServerFrame, WireAuthTokenResponse, WireCreateResponse, build_create_request_dto,
-    classify_wire_error, compile_interactions_tools, is_expired_message, translate_user_parts,
+    classify_wire_error, compile_interactions_tools, is_expired_message, refusal_to_realtime_error,
+    translate_user_parts,
 };
 
 /// Default HTTP base URL for Gemini Live Interactions (`v1beta`).
@@ -448,8 +450,9 @@ impl InteractionsCredential {
 
     fn redact_secret<'a>(&self, message: &'a str) -> Cow<'a, str> {
         match self {
-            Self::ApiKey(_) => Cow::Borrowed(message),
-            Self::EphemeralToken(secret) => redact_secret_value(message, secret.expose_secret()),
+            Self::ApiKey(secret) | Self::EphemeralToken(secret) => {
+                redact_secret_value(message, secret.expose_secret())
+            }
         }
     }
 }
@@ -459,6 +462,43 @@ enum StudioRestOp {
     Create,
     CreateAuthToken,
     RevokeAuthToken,
+}
+
+const MAX_PROVIDER_ERROR_CODE_BYTES: usize = 64;
+const MAX_PROVIDER_ERROR_MESSAGE_BYTES: usize = 256;
+
+fn sanitize_provider_error_text(
+    raw: Option<&str>,
+    default: &str,
+    max_bytes: usize,
+    credential: Option<&InteractionsCredential>,
+) -> String {
+    let base = raw.map(str::trim).filter(|m| !m.is_empty()).unwrap_or(default);
+    let redacted = match credential {
+        Some(cred) => cred.redact_secret(base),
+        None => Cow::Borrowed(base),
+    };
+    if redacted.len() <= max_bytes {
+        redacted.into_owned()
+    } else {
+        let mut end = max_bytes;
+        while !redacted.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", &redacted[..end])
+    }
+}
+
+fn sanitize_create_error_message(
+    raw: Option<&str>,
+    credential: Option<&InteractionsCredential>,
+) -> String {
+    sanitize_provider_error_text(
+        raw,
+        "request failed",
+        MAX_PROVIDER_ERROR_MESSAGE_BYTES,
+        credential,
+    )
 }
 
 impl StudioRestOp {
@@ -485,15 +525,39 @@ impl StudioRestOp {
         }
     }
 
+    #[cfg(test)]
     fn classify_http_error(
         self,
         status: reqwest::StatusCode,
         response_text: &str,
     ) -> RealtimeError {
+        self.classify_http_error_with_credential(status, response_text, None)
+    }
+
+    fn classify_http_error_with_credential(
+        self,
+        status: reqwest::StatusCode,
+        response_text: &str,
+        credential: Option<&InteractionsCredential>,
+    ) -> RealtimeError {
         let op_label = self.op_label();
         match (self, status.as_u16()) {
-            (_, 401 | 403) => {
+            // Omit provider response body on token REST ops so echoed auth_tokens
+            // can never enter error strings or logs (CWE-532).
+            (Self::CreateAuthToken | Self::RevokeAuthToken, 401 | 403) => {
                 RealtimeError::AuthError(format!("Live Interactions auth rejected (HTTP {status})"))
+            }
+            (Self::Create, 401 | 403) => {
+                let classified =
+                    ClassifiedGoogleError::parse_envelope(Some(status.as_u16()), response_text);
+                refusal_to_realtime_error(classified, &format!("HTTP {status}")).unwrap_or_else(
+                    || {
+                        RealtimeError::AuthError(format!(
+                            "Live Interactions auth rejected (HTTP {status}; {})",
+                            classified.sanitized_label()
+                        ))
+                    },
+                )
             }
             (Self::Create | Self::CreateAuthToken, 404) => RealtimeError::InteractionExpired,
             // Omit provider response body on token REST ops so echoed auth_tokens
@@ -506,25 +570,27 @@ impl StudioRestOp {
                 format!("Live Interactions {op_label} failed (HTTP {status})"),
             ),
             (Self::Create, code) => {
-                let parsed_err = serde_json::from_str::<Value>(response_text).ok();
-                let err_code = parsed_err
-                    .as_ref()
-                    .and_then(|v| v.get("error"))
-                    .and_then(|e| e.get("code"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let err_msg = parsed_err
-                    .as_ref()
-                    .and_then(|v| v.get("error"))
-                    .and_then(|e| e.get("message"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("request failed");
+                let classified = ClassifiedGoogleError::parse_envelope(Some(code), response_text);
+                if code == 400
+                    && let Some(refusal) =
+                        refusal_to_realtime_error(classified, &format!("HTTP {status}"))
+                {
+                    return refusal;
+                }
+                let (err_code, raw_msg) = extract_error_code_and_message(code, response_text);
+                let err_code = sanitize_provider_error_text(
+                    err_code.as_deref(),
+                    "",
+                    MAX_PROVIDER_ERROR_CODE_BYTES,
+                    credential,
+                );
+                let err_msg = sanitize_create_error_message(raw_msg.as_deref(), credential);
                 if code == 400 {
                     RealtimeError::config(format!(
                         "Live Interactions {op_label} rejected (HTTP 400 {err_code}): {err_msg}"
                     ))
                 } else {
-                    RealtimeError::server(code.to_string(), err_msg.to_owned())
+                    RealtimeError::server(code.to_string(), err_msg)
                 }
             }
         }
@@ -659,7 +725,11 @@ impl GeminiInteractionsBackend {
         let status = response.status();
         let response_text = response.text().await.unwrap_or_default();
         if !status.is_success() {
-            return Err(op.classify_http_error(status, &response_text));
+            return Err(op.classify_http_error_with_credential(
+                status,
+                &response_text,
+                Some(self.credential()),
+            ));
         }
         Ok(response_text)
     }
@@ -1501,6 +1571,7 @@ impl RealtimeRecovery for GeminiInteractionsSession {
         match error {
             RealtimeError::InteractionExpired
             | RealtimeError::AuthError(_)
+            | RealtimeError::ProviderRefused { .. }
             | RealtimeError::ConfigError(_) => RecoveryDisposition::Fatal,
             RealtimeError::ConnectionError(_) | RealtimeError::Timeout(_) => {
                 RecoveryDisposition::Recoverable
@@ -2444,6 +2515,137 @@ mod tests {
         assert!(matches!(create_400, RealtimeError::ConfigError(_)), "{create_400:?}");
         assert!(create_400.to_string().contains("invalid_argument"));
         assert!(create_400.to_string().contains("unsupported voice"));
+    }
+
+    #[test]
+    fn classify_http_error_unwraps_array_and_maps_provider_refused_without_leaking_details() {
+        let array_spend_cap = r#"[{ "error": { "code": 403, "message": "Spend cap breached for project: projects/360365119564 for service: generativelanguage.googleapis.com. Correlation id: -179666217749682416", "status": "PERMISSION_DENIED" } }]"#;
+        let err = StudioRestOp::Create
+            .classify_http_error(reqwest::StatusCode::FORBIDDEN, array_spend_cap);
+        assert!(
+            matches!(
+                err,
+                RealtimeError::ProviderRefused {
+                    code: crate::error::ProviderRefusalCode::SpendCapBreached,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(err.kind(), "provider_refused");
+        let rendered = err.to_string();
+        assert!(rendered.contains("spend_cap_breached"), "{rendered}");
+        assert!(!rendered.contains("spend ledger"), "{rendered}");
+        for leak in ["360365119564", "179666217749682416", "generativelanguage"] {
+            assert!(!rendered.contains(leak), "provider detail leaked: {rendered}");
+        }
+
+        let obj_spend_cap = r#"{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"reason":"SPEND_CAP_BREACHED"}]}}"#;
+        assert!(matches!(
+            StudioRestOp::Create.classify_http_error(reqwest::StatusCode::FORBIDDEN, obj_spend_cap),
+            RealtimeError::ProviderRefused {
+                code: crate::error::ProviderRefusalCode::SpendCapBreached,
+                ..
+            }
+        ));
+
+        let billing_403 = r#"{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"reason":"BILLING_DISABLED"}]}}"#;
+        assert!(matches!(
+            StudioRestOp::Create.classify_http_error(reqwest::StatusCode::FORBIDDEN, billing_403),
+            RealtimeError::ProviderRefused {
+                code: crate::error::ProviderRefusalCode::BillingDisabled,
+                ..
+            }
+        ));
+
+        let non_spend_403 = r#"[{"error":{"code":403,"message":"API key AIzaSySecretMixedCase12345678901234567 blocked on projects/360365119564","status":"PERMISSION_DENIED","details":[{"reason":"API_KEY_SERVICE_BLOCKED"}]}}]"#;
+        let auth_403 =
+            StudioRestOp::Create.classify_http_error(reqwest::StatusCode::FORBIDDEN, non_spend_403);
+        assert!(matches!(auth_403, RealtimeError::AuthError(_)), "{auth_403:?}");
+        let rendered_403 = auth_403.to_string();
+        assert!(rendered_403.contains("HTTP 403 Forbidden"), "{rendered_403}");
+        assert!(rendered_403.contains("PERMISSION_DENIED"), "{rendered_403}");
+        assert!(rendered_403.contains("API_KEY_SERVICE_BLOCKED"), "{rendered_403}");
+        for leak in ["AIzaSy", "360365119564", "blocked on"] {
+            assert!(!rendered_403.contains(leak), "secret leaked in 403: {rendered_403}");
+        }
+
+        let unauth_401 = r#"{"error":{"code":401,"message":"bad key secret123","status":"UNAUTHENTICATED","details":[{"reason":"NOT_ALLOWLISTED"}]}}"#;
+        let auth_401 =
+            StudioRestOp::Create.classify_http_error(reqwest::StatusCode::UNAUTHORIZED, unauth_401);
+        assert!(matches!(auth_401, RealtimeError::AuthError(_)), "{auth_401:?}");
+        let rendered_401 = auth_401.to_string();
+        assert!(rendered_401.contains("HTTP 401 Unauthorized"), "{rendered_401}");
+        assert!(rendered_401.contains("UNAUTHENTICATED"), "{rendered_401}");
+        assert!(!rendered_401.contains("NOT_ALLOWLISTED"), "{rendered_401}");
+        assert!(!rendered_401.contains("secret123"), "{rendered_401}");
+
+        // Token endpoints must never inspect the body, even on spend-cap 403.
+        for op in [StudioRestOp::CreateAuthToken, StudioRestOp::RevokeAuthToken] {
+            let tok_err = op.classify_http_error(reqwest::StatusCode::FORBIDDEN, array_spend_cap);
+            assert!(matches!(tok_err, RealtimeError::AuthError(_)), "{tok_err:?}");
+            assert_eq!(
+                tok_err.to_string(),
+                "Authentication error: Live Interactions auth rejected (HTTP 403 Forbidden)"
+            );
+        }
+
+        // Array-wrapped HTTP 400 with integer code falls back to RPC status label,
+        // redacts echoed ApiKey values, and bounds oversized payloads.
+        let cred = InteractionsCredential::parse("AIzaSyTestKeySecret");
+        let long_tail = "x".repeat(400);
+        let array_400 = format!(
+            r#"[{{"error":{{"code":400,"status":"INVALID_ARGUMENT","message":"bad field AIzaSyTestKeySecret {long_tail}"}}}}]"#
+        );
+        let err_400 = StudioRestOp::Create.classify_http_error_with_credential(
+            reqwest::StatusCode::BAD_REQUEST,
+            &array_400,
+            Some(&cred),
+        );
+        assert!(matches!(err_400, RealtimeError::ConfigError(_)), "{err_400:?}");
+        let rendered_400 = err_400.to_string();
+        assert!(rendered_400.contains("HTTP 400 INVALID_ARGUMENT"), "{rendered_400}");
+        assert!(!rendered_400.contains("HTTP 400 400"), "{rendered_400}");
+        assert!(!rendered_400.contains("AIzaSyTestKeySecret"), "{rendered_400}");
+        assert!(rendered_400.contains("<redacted>"), "{rendered_400}");
+        assert!(rendered_400.len() < 360, "expected bounded error message: {}", rendered_400.len());
+
+        // HTTP 400 with API_KEY_INVALID must route to closed AuthError, not ConfigError.
+        let api_key_invalid_400 = r#"{"error":{"code":400,"status":"INVALID_ARGUMENT","details":[{"reason":"API_KEY_INVALID"}],"message":"API key not valid: AIzaSyTestKeySecret"}}"#;
+        let err_key_400 = StudioRestOp::Create.classify_http_error_with_credential(
+            reqwest::StatusCode::BAD_REQUEST,
+            api_key_invalid_400,
+            Some(&cred),
+        );
+        assert!(matches!(err_key_400, RealtimeError::AuthError(_)), "{err_key_400:?}");
+        let rendered_key_400 = err_key_400.to_string();
+        assert!(rendered_key_400.contains("API_KEY_INVALID"), "{rendered_key_400}");
+        assert!(!rendered_key_400.contains("AIzaSyTestKeySecret"), "{rendered_key_400}");
+
+        // HTTP 400 error.code echoing a credential must also be redacted and length-bounded.
+        let long_code_tail = "z".repeat(200);
+        let echoed_code_400 = format!(
+            r#"{{"error":{{"code":"BAD_CODE_AIzaSyTestKeySecret_{long_code_tail}","message":"bad request"}}}}"#
+        );
+        let err_code_400 = StudioRestOp::Create.classify_http_error_with_credential(
+            reqwest::StatusCode::BAD_REQUEST,
+            &echoed_code_400,
+            Some(&cred),
+        );
+        assert!(matches!(err_code_400, RealtimeError::ConfigError(_)), "{err_code_400:?}");
+        let rendered_code_400 = err_code_400.to_string();
+        assert!(!rendered_code_400.contains("AIzaSyTestKeySecret"), "{rendered_code_400}");
+        assert!(rendered_code_400.contains("<redacted>"), "{rendered_code_400}");
+        let code_segment = rendered_code_400
+            .split_once("(HTTP 400 ")
+            .and_then(|(_, rest)| rest.split_once("):"))
+            .map(|(segment, _)| segment)
+            .expect("HTTP 400 code segment");
+        assert!(
+            code_segment.len() <= MAX_PROVIDER_ERROR_CODE_BYTES + 3,
+            "expected bounded error.code ({}): {code_segment}",
+            code_segment.len()
+        );
     }
 
     #[tokio::test]

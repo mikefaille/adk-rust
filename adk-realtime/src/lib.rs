@@ -141,7 +141,7 @@ pub use config::{
     InterruptionDetection, LanguageCode, LanguageCodeError, RealtimeConfig, RealtimeConfigBuilder,
     VadConfig, VadMode,
 };
-pub use error::{RealtimeError, Result};
+pub use error::{ProviderRefusalCode, RealtimeError, Result};
 pub use events::{ClientEvent, ServerEvent, ToolCall, ToolResponse};
 pub use model::{BoxedModel, RealtimeModel};
 pub use recovery::{
