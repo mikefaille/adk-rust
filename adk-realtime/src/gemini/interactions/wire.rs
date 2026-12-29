@@ -8,7 +8,9 @@ use std::borrow::Cow;
 use std::time::Duration;
 
 use adk_core::{SchemaAdapter, SchemaCache};
-use adk_gemini::provider_error::{ClassifiedGoogleError, ProviderRefusalKind};
+use adk_gemini::provider_error::{
+    ClassifiedGoogleError, GoogleErrorReason, GoogleRpcStatus, ProviderRefusalKind,
+};
 use adk_gemini::schema_adapter::GeminiSchemaAdapter;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -423,6 +425,8 @@ pub(super) enum ServerTerminalKind {
 pub(super) struct WireError {
     pub code: String,
     pub message: String,
+    status: Option<String>,
+    classified: ClassifiedGoogleError,
 }
 
 pub(super) fn refusal_to_realtime_error(
@@ -446,28 +450,60 @@ pub(super) fn refusal_to_realtime_error(
 }
 
 impl WireError {
+    fn from_code_and_message(code: impl Into<String>, message: impl Into<String>) -> Self {
+        let code = code.into();
+        let message = message.into();
+        let classified = ClassifiedGoogleError::classify_code_and_message(&code, &message);
+        Self { code, message, status: None, classified }
+    }
+
+    fn unknown() -> Self {
+        Self::from_code_and_message("unknown", "provider error")
+    }
+
     pub(super) fn is_expired(&self) -> bool {
-        is_expired_wire_error(&self.code, &self.message)
+        is_expired_wire_error(&self.code, self.status.as_deref(), &self.message)
     }
 
     pub(super) fn into_realtime_error(self) -> RealtimeError {
         if self.is_expired() {
             return RealtimeError::InteractionExpired;
         }
-        let classified =
-            ClassifiedGoogleError::classify_code_and_message(&self.code, &self.message);
-        if let Some(err) = refusal_to_realtime_error(classified, "error") {
+        if let Some(err) = refusal_to_realtime_error(self.classified, "error") {
             return err;
         }
         RealtimeError::server(self.code, self.message)
     }
 
     pub(super) fn into_error_info(self) -> ErrorInfo {
-        ErrorInfo {
-            error_type: self.code.clone(),
-            code: Some(self.code),
-            message: self.message,
-            param: None,
+        match refusal_to_realtime_error(self.classified, "error") {
+            Some(RealtimeError::ProviderRefused { code, message }) => ErrorInfo {
+                error_type: "provider_refused".to_owned(),
+                code: Some(code.as_str().to_owned()),
+                message,
+                param: None,
+            },
+            Some(RealtimeError::AuthError(message)) => ErrorInfo {
+                error_type: "auth".to_owned(),
+                code: Some(ProviderRefusalKind::AuthRejected.as_str().to_owned()),
+                message,
+                param: None,
+            },
+            Some(other) => {
+                let kind = other.kind().to_owned();
+                ErrorInfo {
+                    error_type: kind.clone(),
+                    code: Some(kind),
+                    message: other.to_string(),
+                    param: None,
+                }
+            }
+            None => ErrorInfo {
+                error_type: self.code.clone(),
+                code: Some(self.code),
+                message: self.message,
+                param: None,
+            },
         }
     }
 }
@@ -588,27 +624,63 @@ struct WireReconnect {
 
 #[derive(Debug, Default, Deserialize)]
 struct WireErrorBody {
-    code: Option<String>,
+    code: Option<Value>,
+    status: Option<String>,
     message: Option<String>,
+    details: Option<Vec<Value>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct WireErrorEnvelope {
     error: Option<WireErrorBody>,
-    code: Option<String>,
+    code: Option<Value>,
+    status: Option<String>,
     message: Option<String>,
+    details: Option<Vec<Value>>,
 }
 
 impl WireErrorEnvelope {
     fn into_wire_error(self) -> WireError {
-        let (code, message) = match self.error {
-            Some(inner) => (inner.code.or(self.code), inner.message.or(self.message)),
-            None => (self.code, self.message),
+        let (raw_code, status, message, details) = match self.error {
+            Some(inner) => (
+                inner.code.or(self.code),
+                inner.status.or(self.status),
+                inner.message.or(self.message),
+                inner.details.or(self.details),
+            ),
+            None => (self.code, self.status, self.message, self.details),
         };
-        WireError {
-            code: code.unwrap_or_else(|| "unknown".to_string()),
-            message: message.unwrap_or_else(|| "provider error".to_string()),
-        }
+        let code_str = raw_code.as_ref().and_then(Value::as_str);
+        let code_http_status = raw_code
+            .as_ref()
+            .and_then(|value| {
+                value
+                    .as_u64()
+                    .and_then(|n| u16::try_from(n).ok())
+                    .or_else(|| value.as_str().and_then(|s| s.parse::<u16>().ok()))
+            })
+            .filter(|&n| (100..=599).contains(&n));
+        let numeric_code = raw_code.as_ref().and_then(|value| {
+            value.as_u64().map(|n| n.to_string()).or_else(|| value.as_i64().map(|n| n.to_string()))
+        });
+        let detail_reason = details.as_deref().and_then(GoogleErrorReason::select_from_details);
+        let raw_status = status.as_deref().or(code_str);
+        let raw_reason = detail_reason.map(GoogleErrorReason::as_str).or(code_str);
+        let message_text = message.unwrap_or_else(|| "provider error".to_string());
+        let classified = ClassifiedGoogleError::classify_parts(
+            code_http_status,
+            raw_status,
+            raw_reason,
+            Some(&message_text),
+        );
+        let code = match (code_str, numeric_code, status.as_deref()) {
+            (Some(s), _, _) => s.to_owned(),
+            (None, _, Some(st)) if GoogleRpcStatus::parse(st).is_some() => st.to_owned(),
+            (None, Some(n), _) => n,
+            (None, None, Some(st)) => st.to_owned(),
+            (None, None, None) => "unknown".to_owned(),
+        };
+        WireError { code, message: message_text, status, classified }
     }
 }
 
@@ -888,10 +960,7 @@ impl ServerFrame {
             "error" => {
                 let parsed = serde_json::from_value::<WireErrorEnvelope>(value)
                     .map(WireErrorEnvelope::into_wire_error)
-                    .unwrap_or_else(|_| WireError {
-                        code: "unknown".to_string(),
-                        message: "provider error".to_string(),
-                    });
+                    .unwrap_or_else(|_| WireError::unknown());
                 Ok(Self::Error(parsed))
             }
 
@@ -1030,15 +1099,15 @@ pub(super) fn translate_user_parts<'a>(
 pub(super) fn classify_wire_error(value: &Value) -> RealtimeError {
     serde_json::from_value::<WireErrorEnvelope>(value.clone())
         .map(WireErrorEnvelope::into_wire_error)
-        .unwrap_or_else(|_| WireError {
-            code: "unknown".to_string(),
-            message: "provider error".to_string(),
-        })
+        .unwrap_or_else(|_| WireError::unknown())
         .into_realtime_error()
 }
 
-fn is_expired_wire_error(code: &str, message: &str) -> bool {
-    if code.eq_ignore_ascii_case("interaction_expired") || code.eq_ignore_ascii_case("not_found") {
+fn is_expired_wire_error(code: &str, status: Option<&str>, message: &str) -> bool {
+    let is_expired_token = |token: &str| {
+        token.eq_ignore_ascii_case("interaction_expired") || token.eq_ignore_ascii_case("not_found")
+    };
+    if is_expired_token(code) || status.is_some_and(is_expired_token) {
         return true;
     }
     is_expired_message(message)
@@ -1386,10 +1455,10 @@ mod tests {
 
     #[test]
     fn wire_error_classifies_spend_cap_and_redacts_auth_messages() {
-        let cap = WireError {
-            code: "PERMISSION_DENIED".to_string(),
-            message: "Spend cap breached for project: projects/360365119564".to_string(),
-        }
+        let cap = WireError::from_code_and_message(
+            "PERMISSION_DENIED",
+            "Spend cap breached for project: projects/360365119564",
+        )
         .into_realtime_error();
         assert!(matches!(
             cap,
@@ -1400,10 +1469,10 @@ mod tests {
         ));
         assert!(!cap.to_string().contains("360365119564"), "{cap}");
 
-        let billing = WireError {
-            code: "PERMISSION_DENIED".to_string(),
-            message: "Billing disabled for project 999".to_string(),
-        }
+        let billing = WireError::from_code_and_message(
+            "PERMISSION_DENIED",
+            "Billing disabled for project 999",
+        )
         .into_realtime_error();
         assert!(matches!(
             billing,
@@ -1414,20 +1483,112 @@ mod tests {
         ));
         assert!(!billing.to_string().contains("999"), "{billing}");
 
-        let auth = WireError {
-            code: "unauthenticated".to_string(),
-            message: "invalid key AIzaSyLeakSecret987654321".to_string(),
-        }
+        let auth = WireError::from_code_and_message(
+            "unauthenticated",
+            "invalid key AIzaSyLeakSecret987654321",
+        )
         .into_realtime_error();
         assert!(matches!(auth, RealtimeError::AuthError(_)), "{auth:?}");
         assert!(auth.to_string().contains("UNAUTHENTICATED"), "{auth}");
         assert!(!auth.to_string().contains("AIzaSyLeakSecret"), "{auth}");
 
-        let invalid = WireError {
-            code: "INVALID_ARGUMENT".to_string(),
-            message: "Spend cap parameter not supported".to_string(),
-        }
+        let invalid = WireError::from_code_and_message(
+            "INVALID_ARGUMENT",
+            "Spend cap parameter not supported",
+        )
         .into_realtime_error();
         assert!(matches!(invalid, RealtimeError::ServerError { .. }), "{invalid:?}");
+
+        let unrecognized = WireError::from_code_and_message(
+            "invalid_request",
+            "Spend cap parameter not supported",
+        )
+        .into_realtime_error();
+        assert!(matches!(unrecognized, RealtimeError::ServerError { .. }), "{unrecognized:?}");
+    }
+
+    #[test]
+    fn wire_error_envelope_preserves_status_details_and_integer_code() {
+        let cap_details = json!({
+            "event_type": "error",
+            "error": {
+                "code": 403,
+                "status": "PERMISSION_DENIED",
+                "details": [
+                    { "reason": "QUOTA_EXCEEDED" },
+                    { "reason": "SPEND_CAP_BREACHED" }
+                ],
+                "message": "Spend cap breached for project: projects/360365119564"
+            }
+        });
+        let err = classify_wire_error(&cap_details);
+        assert!(
+            matches!(
+                err,
+                RealtimeError::ProviderRefused {
+                    code: crate::error::ProviderRefusalCode::SpendCapBreached,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert!(!err.to_string().contains("360365119564"), "{err}");
+        assert!(err.to_string().contains("PERMISSION_DENIED"), "{err}");
+        assert!(err.to_string().contains("SPEND_CAP_BREACHED"), "{err}");
+
+        let int_403_only = json!({
+            "event_type": "error",
+            "error": {
+                "code": 403,
+                "message": "Spend cap breached for project: projects/123456"
+            }
+        });
+        let err_403 = classify_wire_error(&int_403_only);
+        assert!(
+            matches!(
+                err_403,
+                RealtimeError::ProviderRefused {
+                    code: crate::error::ProviderRefusalCode::SpendCapBreached,
+                    ..
+                }
+            ),
+            "{err_403:?}"
+        );
+        assert!(!err_403.to_string().contains("123456"), "{err_403}");
+
+        let int_403_auth = json!({
+            "event_type": "error",
+            "error": {
+                "code": 403,
+                "message": "Forbidden key AIzaSyLeakSecret987654321"
+            }
+        });
+        let err_403_auth = classify_wire_error(&int_403_auth);
+        assert!(matches!(err_403_auth, RealtimeError::AuthError(_)), "{err_403_auth:?}");
+        assert!(err_403_auth.to_string().contains("http_status=403"), "{err_403_auth}");
+        assert!(!err_403_auth.to_string().contains("AIzaSyLeakSecret"), "{err_403_auth}");
+
+        let expired_takes_precedence = json!({
+            "event_type": "error",
+            "error": {
+                "code": 404,
+                "status": "NOT_FOUND",
+                "details": [{ "reason": "SPEND_CAP_BREACHED" }],
+                "message": "Interaction not found"
+            }
+        });
+        assert!(matches!(
+            classify_wire_error(&expired_takes_precedence),
+            RealtimeError::InteractionExpired
+        ));
+
+        let frame = ServerFrame::parse(&cap_details.to_string()).expect("parse error frame");
+        let ServerFrame::Error(wire_err) = frame else {
+            panic!("expected ServerFrame::Error");
+        };
+        let info = wire_err.into_error_info();
+        assert_eq!(info.error_type, "provider_refused");
+        assert_eq!(info.code.as_deref(), Some("spend_cap_breached"));
+        assert!(!info.message.contains("360365119564"), "{info:?}");
     }
 }

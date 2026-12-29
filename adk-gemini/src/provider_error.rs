@@ -114,6 +114,31 @@ impl GoogleErrorReason {
         let trimmed = raw.trim();
         TABLE.iter().find(|(name, _)| trimmed.eq_ignore_ascii_case(name)).map(|(_, reason)| *reason)
     }
+
+    /// Deterministic precedence rank when multiple allowlisted reasons appear.
+    ///
+    /// Lower values win: spend-cap and billing refusals outrank credential/key
+    /// restrictions, which outrank rate-limit and quota exhaustion.
+    const fn precedence(self) -> u8 {
+        match self {
+            Self::SpendCapBreached => 0,
+            Self::BillingDisabled => 1,
+            Self::ApiKeyInvalid => 2,
+            Self::ApiKeyServiceBlocked => 3,
+            Self::ApiKeyHttpReferrerBlocked => 4,
+            Self::ApiKeyIpAddressBlocked => 5,
+            Self::RateLimitExceeded => 6,
+            Self::QuotaExceeded => 7,
+        }
+    }
+
+    /// Selects the highest-precedence allowlisted `reason` across all `details` entries.
+    pub fn select_from_details(details: &[Value]) -> Option<Self> {
+        details
+            .iter()
+            .filter_map(|item| item.get("reason").and_then(Value::as_str).and_then(Self::parse))
+            .min_by_key(|reason| reason.precedence())
+    }
 }
 
 /// Deterministic upstream refusal class for a Google API request.
@@ -180,7 +205,8 @@ fn allows_billing_refusal_context(
     matches!(
         (http_status, rpc_status),
         (_, Some(GoogleRpcStatus::PermissionDenied))
-            | (Some(403) | None, None | Some(GoogleRpcStatus::FailedPrecondition))
+            | (Some(403), None)
+            | (Some(403) | None, Some(GoogleRpcStatus::FailedPrecondition))
     )
 }
 
@@ -197,11 +223,10 @@ impl ClassifiedGoogleError {
             .get("status")
             .and_then(Value::as_str)
             .or_else(|| err.get("code").and_then(Value::as_str));
-        let detail_reason = err.get("details").and_then(Value::as_array).and_then(|details| {
-            details.iter().find_map(|item| {
-                item.get("reason").and_then(Value::as_str).and_then(GoogleErrorReason::parse)
-            })
-        });
+        let detail_reason = err
+            .get("details")
+            .and_then(Value::as_array)
+            .and_then(|details| GoogleErrorReason::select_from_details(details));
         let raw_message = err.get("message").and_then(Value::as_str);
         Self::classify_parts(
             http_status,
@@ -225,18 +250,18 @@ impl ClassifiedGoogleError {
     ) -> Self {
         let rpc_status = raw_status.and_then(GoogleRpcStatus::parse);
         let structured_reason = raw_reason.and_then(GoogleErrorReason::parse);
+        // Gate only message-derived spend/billing inference on a positive
+        // denial/precondition context; explicit allowlisted reasons stand alone.
         let billing_context = allows_billing_refusal_context(http_status, rpc_status);
         let reason = structured_reason.or_else(|| {
             let detected = detect_message_reason(raw_message)?;
             billing_context.then_some(detected)
         });
         let refusal = match reason {
-            Some(GoogleErrorReason::SpendCapBreached) if billing_context => {
+            Some(GoogleErrorReason::SpendCapBreached) => {
                 Some(ProviderRefusalKind::SpendCapBreached)
             }
-            Some(GoogleErrorReason::BillingDisabled) if billing_context => {
-                Some(ProviderRefusalKind::BillingDisabled)
-            }
+            Some(GoogleErrorReason::BillingDisabled) => Some(ProviderRefusalKind::BillingDisabled),
             Some(
                 GoogleErrorReason::ApiKeyInvalid
                 | GoogleErrorReason::ApiKeyServiceBlocked
@@ -375,6 +400,15 @@ mod tests {
         assert_eq!(ws_invalid.reason, None);
         assert_eq!(ws_invalid.refusal, None);
         assert_eq!(ws_invalid.sanitized_label(), "status=INVALID_ARGUMENT");
+
+        let ws_unrecognized = ClassifiedGoogleError::classify_code_and_message(
+            "invalid_request",
+            "Spend cap parameter not supported",
+        );
+        assert_eq!(ws_unrecognized.rpc_status, None);
+        assert_eq!(ws_unrecognized.reason, None);
+        assert_eq!(ws_unrecognized.refusal, None);
+        assert_eq!(ws_unrecognized.sanitized_label(), "unknown");
     }
 
     #[test]
@@ -393,5 +427,47 @@ mod tests {
             invalid_key.sanitized_label(),
             "status=INVALID_ARGUMENT, reason=API_KEY_INVALID"
         );
+    }
+
+    #[test]
+    fn detail_reason_precedence_is_order_independent_and_independent_of_message_context() {
+        let quota_first = r#"{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"reason":"QUOTA_EXCEEDED"},{"reason":"SPEND_CAP_BREACHED"}]}}"#;
+        let cap_first = r#"{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"reason":"SPEND_CAP_BREACHED"},{"reason":"QUOTA_EXCEEDED"}]}}"#;
+        for body in [quota_first, cap_first] {
+            let classified = ClassifiedGoogleError::parse_envelope(Some(403), body);
+            assert_eq!(classified.reason, Some(GoogleErrorReason::SpendCapBreached));
+            assert_eq!(classified.refusal, Some(ProviderRefusalKind::SpendCapBreached));
+        }
+
+        let key_vs_billing_1 = r#"{"error":{"code":403,"details":[{"reason":"API_KEY_INVALID"},{"reason":"BILLING_DISABLED"}]}}"#;
+        let key_vs_billing_2 = r#"{"error":{"code":403,"details":[{"reason":"BILLING_DISABLED"},{"reason":"API_KEY_INVALID"}]}}"#;
+        for body in [key_vs_billing_1, key_vs_billing_2] {
+            let classified = ClassifiedGoogleError::parse_envelope(Some(403), body);
+            assert_eq!(classified.reason, Some(GoogleErrorReason::BillingDisabled));
+            assert_eq!(classified.refusal, Some(ProviderRefusalKind::BillingDisabled));
+        }
+
+        let cap_vs_billing_1 = r#"{"error":{"code":403,"details":[{"reason":"BILLING_DISABLED"},{"reason":"SPEND_CAP_BREACHED"}]}}"#;
+        let cap_vs_billing_2 = r#"{"error":{"code":403,"details":[{"reason":"SPEND_CAP_BREACHED"},{"reason":"BILLING_DISABLED"}]}}"#;
+        for body in [cap_vs_billing_1, cap_vs_billing_2] {
+            let classified = ClassifiedGoogleError::parse_envelope(Some(403), body);
+            assert_eq!(classified.reason, Some(GoogleErrorReason::SpendCapBreached));
+            assert_eq!(classified.refusal, Some(ProviderRefusalKind::SpendCapBreached));
+        }
+
+        let quota_vs_key_1 = r#"{"error":{"code":400,"status":"INVALID_ARGUMENT","details":[{"reason":"QUOTA_EXCEEDED"},{"reason":"API_KEY_INVALID"}]}}"#;
+        let quota_vs_key_2 = r#"{"error":{"code":400,"status":"INVALID_ARGUMENT","details":[{"reason":"API_KEY_INVALID"},{"reason":"QUOTA_EXCEEDED"}]}}"#;
+        for body in [quota_vs_key_1, quota_vs_key_2] {
+            let classified = ClassifiedGoogleError::parse_envelope(Some(400), body);
+            assert_eq!(classified.reason, Some(GoogleErrorReason::ApiKeyInvalid));
+            assert_eq!(classified.refusal, Some(ProviderRefusalKind::AuthRejected));
+        }
+
+        // Explicit allowlisted details[].reason still classifies without a denial/precondition status.
+        let explicit_without_context = r#"{"error":{"code":"invalid_request","details":[{"reason":"SPEND_CAP_BREACHED"}],"message":"projects/123"}}"#;
+        let explicit = ClassifiedGoogleError::parse_envelope(None, explicit_without_context);
+        assert_eq!(explicit.rpc_status, None);
+        assert_eq!(explicit.reason, Some(GoogleErrorReason::SpendCapBreached));
+        assert_eq!(explicit.refusal, Some(ProviderRefusalKind::SpendCapBreached));
     }
 }

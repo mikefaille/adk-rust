@@ -464,26 +464,41 @@ enum StudioRestOp {
     RevokeAuthToken,
 }
 
+const MAX_PROVIDER_ERROR_CODE_BYTES: usize = 64;
 const MAX_PROVIDER_ERROR_MESSAGE_BYTES: usize = 256;
 
-fn sanitize_create_error_message(
+fn sanitize_provider_error_text(
     raw: Option<&str>,
+    default: &str,
+    max_bytes: usize,
     credential: Option<&InteractionsCredential>,
 ) -> String {
-    let base = raw.map(str::trim).filter(|m| !m.is_empty()).unwrap_or("request failed");
+    let base = raw.map(str::trim).filter(|m| !m.is_empty()).unwrap_or(default);
     let redacted = match credential {
         Some(cred) => cred.redact_secret(base),
         None => Cow::Borrowed(base),
     };
-    if redacted.len() <= MAX_PROVIDER_ERROR_MESSAGE_BYTES {
+    if redacted.len() <= max_bytes {
         redacted.into_owned()
     } else {
-        let mut end = MAX_PROVIDER_ERROR_MESSAGE_BYTES;
+        let mut end = max_bytes;
         while !redacted.is_char_boundary(end) {
             end -= 1;
         }
         format!("{}...", &redacted[..end])
     }
+}
+
+fn sanitize_create_error_message(
+    raw: Option<&str>,
+    credential: Option<&InteractionsCredential>,
+) -> String {
+    sanitize_provider_error_text(
+        raw,
+        "request failed",
+        MAX_PROVIDER_ERROR_MESSAGE_BYTES,
+        credential,
+    )
 }
 
 impl StudioRestOp {
@@ -563,7 +578,12 @@ impl StudioRestOp {
                     return refusal;
                 }
                 let (err_code, raw_msg) = extract_error_code_and_message(code, response_text);
-                let err_code = err_code.unwrap_or_default();
+                let err_code = sanitize_provider_error_text(
+                    err_code.as_deref(),
+                    "",
+                    MAX_PROVIDER_ERROR_CODE_BYTES,
+                    credential,
+                );
                 let err_msg = sanitize_create_error_message(raw_msg.as_deref(), credential);
                 if code == 400 {
                     RealtimeError::config(format!(
@@ -2601,6 +2621,31 @@ mod tests {
         let rendered_key_400 = err_key_400.to_string();
         assert!(rendered_key_400.contains("API_KEY_INVALID"), "{rendered_key_400}");
         assert!(!rendered_key_400.contains("AIzaSyTestKeySecret"), "{rendered_key_400}");
+
+        // HTTP 400 error.code echoing a credential must also be redacted and length-bounded.
+        let long_code_tail = "z".repeat(200);
+        let echoed_code_400 = format!(
+            r#"{{"error":{{"code":"BAD_CODE_AIzaSyTestKeySecret_{long_code_tail}","message":"bad request"}}}}"#
+        );
+        let err_code_400 = StudioRestOp::Create.classify_http_error_with_credential(
+            reqwest::StatusCode::BAD_REQUEST,
+            &echoed_code_400,
+            Some(&cred),
+        );
+        assert!(matches!(err_code_400, RealtimeError::ConfigError(_)), "{err_code_400:?}");
+        let rendered_code_400 = err_code_400.to_string();
+        assert!(!rendered_code_400.contains("AIzaSyTestKeySecret"), "{rendered_code_400}");
+        assert!(rendered_code_400.contains("<redacted>"), "{rendered_code_400}");
+        let code_segment = rendered_code_400
+            .split_once("(HTTP 400 ")
+            .and_then(|(_, rest)| rest.split_once("):"))
+            .map(|(segment, _)| segment)
+            .expect("HTTP 400 code segment");
+        assert!(
+            code_segment.len() <= MAX_PROVIDER_ERROR_CODE_BYTES + 3,
+            "expected bounded error.code ({}): {code_segment}",
+            code_segment.len()
+        );
     }
 
     #[tokio::test]

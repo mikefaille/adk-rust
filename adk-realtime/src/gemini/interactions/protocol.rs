@@ -1877,4 +1877,54 @@ mod tests {
         assert!(!core.speech_active);
         assert!(core.is_turn_idle());
     }
+
+    #[test]
+    fn active_session_error_frame_redacts_refusals_and_preserves_non_refusal_errors() {
+        let mut core = ProtocolCore::new(true);
+        let cap_raw = r#"{"event_type":"error","error":{"code":403,"status":"PERMISSION_DENIED","details":[{"reason":"SPEND_CAP_BREACHED"}],"message":"Spend cap breached for project: projects/360365119564"}}"#;
+        let cap_frame = ServerFrame::parse(cap_raw).unwrap();
+        core.ingest_frame(Ok(cap_frame), cap_raw.len()).0.unwrap();
+        match core.pop_event() {
+            Some(ServerEvent::Error { error, .. }) => {
+                assert_eq!(error.error_type, "provider_refused");
+                assert_eq!(error.code.as_deref(), Some("spend_cap_breached"));
+                assert!(error.message.contains("PERMISSION_DENIED"), "{error:?}");
+                assert!(error.message.contains("SPEND_CAP_BREACHED"), "{error:?}");
+                assert!(!error.message.contains("360365119564"), "{error:?}");
+            }
+            other => panic!("expected redacted ServerEvent::Error, got {other:?}"),
+        }
+
+        let auth_raw = r#"{"event_type":"error","error":{"code":"UNAUTHENTICATED","message":"bad key AIzaSyLeakSecret987654321"}}"#;
+        let auth_frame = ServerFrame::parse(auth_raw).unwrap();
+        core.ingest_frame(Ok(auth_frame), auth_raw.len()).0.unwrap();
+        match core.pop_event() {
+            Some(ServerEvent::Error { error, .. }) => {
+                assert_eq!(error.error_type, "auth");
+                assert_eq!(error.code.as_deref(), Some("auth_rejected"));
+                assert!(error.message.contains("UNAUTHENTICATED"), "{error:?}");
+                assert!(!error.message.contains("AIzaSyLeakSecret"), "{error:?}");
+            }
+            other => panic!("expected redacted auth ServerEvent::Error, got {other:?}"),
+        }
+
+        let non_refusal_raw = r#"{"event_type":"error","error":{"code":"invalid_request","message":"Spend cap parameter not supported"}}"#;
+        let non_refusal_frame = ServerFrame::parse(non_refusal_raw).unwrap();
+        core.ingest_frame(Ok(non_refusal_frame), non_refusal_raw.len()).0.unwrap();
+        match core.pop_event() {
+            Some(ServerEvent::Error { error, .. }) => {
+                assert_eq!(error.error_type, "invalid_request");
+                assert_eq!(error.code.as_deref(), Some("invalid_request"));
+                assert_eq!(error.message, "Spend cap parameter not supported");
+            }
+            other => panic!("expected raw non-refusal ServerEvent::Error, got {other:?}"),
+        }
+
+        let expired_raw = r#"{"event_type":"error","error":{"code":404,"status":"NOT_FOUND","details":[{"reason":"SPEND_CAP_BREACHED"}],"message":"Interaction not found"}}"#;
+        let expired_frame = ServerFrame::parse(expired_raw).unwrap();
+        assert!(matches!(
+            core.ingest_frame(Ok(expired_frame), expired_raw.len()).0,
+            Err(RealtimeError::InteractionExpired)
+        ));
+    }
 }
