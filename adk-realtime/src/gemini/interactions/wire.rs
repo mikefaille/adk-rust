@@ -465,29 +465,30 @@ impl WireError {
         fn non_blank_str(v: &Value) -> Option<&str> {
             v.as_str().filter(|s| !s.trim().is_empty())
         }
-        fn non_empty_array(v: &Value) -> Option<&[Value]> {
-            v.as_array().map(Vec::as_slice).filter(|arr| !arr.is_empty())
-        }
 
         let inner = value.get("error").and_then(Value::as_object);
 
-        let raw_code = inner
-            .and_then(|obj| obj.get("code"))
-            .filter(is_valid_code)
-            .or_else(|| value.get("code").filter(is_valid_code));
-        let status = inner
-            .and_then(|obj| obj.get("status"))
-            .and_then(non_blank_str)
-            .map(str::trim)
-            .or_else(|| value.get("status").and_then(non_blank_str).map(str::trim));
+        let inner_code = inner.and_then(|obj| obj.get("code")).filter(is_valid_code);
+        let raw_code = inner_code.or_else(|| value.get("code").filter(is_valid_code));
+        let inner_code_str = inner_code.and_then(Value::as_str).map(str::trim);
+        let inner_status =
+            inner.and_then(|obj| obj.get("status")).and_then(non_blank_str).map(str::trim);
+        let outer_status = value.get("status").and_then(non_blank_str).map(str::trim);
+        let status = inner_status.or(outer_status);
         let message = inner
             .and_then(|obj| obj.get("message"))
             .and_then(non_blank_str)
             .or_else(|| value.get("message").and_then(non_blank_str));
-        let details = inner
+        let detail_reason = inner
             .and_then(|obj| obj.get("details"))
-            .and_then(non_empty_array)
-            .or_else(|| value.get("details").and_then(non_empty_array));
+            .and_then(Value::as_array)
+            .and_then(|arr| GoogleErrorReason::select_from_details(arr))
+            .or_else(|| {
+                value
+                    .get("details")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| GoogleErrorReason::select_from_details(arr))
+            });
 
         let code_str = raw_code.and_then(Value::as_str).map(str::trim);
         let code_http_status = raw_code
@@ -502,14 +503,18 @@ impl WireError {
         let numeric_code = raw_code.and_then(|v| {
             v.as_u64().map(|n| n.to_string()).or_else(|| v.as_i64().map(|n| n.to_string()))
         });
-        let detail_reason = details.and_then(GoogleErrorReason::select_from_details);
         let code_reason = code_str.and_then(GoogleErrorReason::parse);
         let resolved_reason = match (detail_reason, code_reason) {
             (Some(detail), Some(code_r)) => Some(detail.higher_precedence(code_r)),
             (detail, code_r) => detail.or(code_r),
         };
-        let parsed_status = status.and_then(GoogleRpcStatus::parse);
-        let rpc_status = parsed_status.or_else(|| code_str.and_then(GoogleRpcStatus::parse));
+        let inner_parsed_status = inner_status.and_then(GoogleRpcStatus::parse);
+        let parsed_status =
+            inner_parsed_status.or_else(|| outer_status.and_then(GoogleRpcStatus::parse));
+        let rpc_status = inner_parsed_status
+            .or_else(|| inner_code_str.and_then(GoogleRpcStatus::parse))
+            .or(parsed_status)
+            .or_else(|| code_str.and_then(GoogleRpcStatus::parse));
         let raw_status = rpc_status.map(GoogleRpcStatus::as_str);
         let raw_reason = resolved_reason.map(GoogleErrorReason::as_str).or(code_str);
         let message_text = message.unwrap_or("provider error").to_owned();
@@ -532,7 +537,8 @@ impl WireError {
     }
 
     pub(super) fn is_expired(&self) -> bool {
-        is_expired_wire_error(&self.code, self.status.as_deref(), &self.message)
+        self.classified.rpc_status == Some(GoogleRpcStatus::NotFound)
+            || is_expired_wire_error(&self.code, self.status.as_deref(), &self.message)
     }
 
     pub(super) fn into_realtime_error(self) -> RealtimeError {
@@ -1807,6 +1813,87 @@ mod tests {
                 ..
             }
         ));
+
+        // Unrecognized non-empty inner details must not shadow valid outer details.
+        let unrecognized_details = json!({
+            "event_type": "error",
+            "error": {
+                "code": 403,
+                "details": [{ "@type": "type.googleapis.com/google.rpc.DebugInfo" }],
+                "message": "denied secret"
+            },
+            "details": [{ "reason": "SPEND_CAP_BREACHED" }]
+        });
+        let unrecognized_details_err = classify_wire_error(&unrecognized_details);
+        assert!(matches!(
+            unrecognized_details_err,
+            RealtimeError::ProviderRefused {
+                code: crate::error::ProviderRefusalCode::SpendCapBreached,
+                ..
+            }
+        ));
+        assert!(!unrecognized_details_err.to_string().contains("secret"));
+
+        // Unrecognized non-blank inner status must not shadow valid outer RPC status.
+        let custom_inner_status_no_code = json!({
+            "event_type": "error",
+            "error": {
+                "status": "CUSTOM",
+                "message": "Spend cap breached for project: projects/12345"
+            },
+            "status": "PERMISSION_DENIED"
+        });
+        let custom_no_code_wire = WireError::from_frame_value(&custom_inner_status_no_code);
+        assert_eq!(custom_no_code_wire.code, "PERMISSION_DENIED");
+        let custom_no_code_err = custom_no_code_wire.into_realtime_error();
+        assert!(matches!(
+            custom_no_code_err,
+            RealtimeError::ProviderRefused {
+                code: crate::error::ProviderRefusalCode::SpendCapBreached,
+                ..
+            }
+        ));
+        assert!(!custom_no_code_err.to_string().contains("12345"));
+
+        let custom_inner_status_403 = json!({
+            "event_type": "error",
+            "error": { "code": 403, "status": "CUSTOM", "message": "denied secret" },
+            "status": "PERMISSION_DENIED"
+        });
+        let custom_403_wire = WireError::from_frame_value(&custom_inner_status_403);
+        assert_eq!(custom_403_wire.code, "PERMISSION_DENIED");
+        let custom_403_err = custom_403_wire.into_realtime_error();
+        assert!(matches!(custom_403_err, RealtimeError::AuthError(_)));
+        assert!(custom_403_err.to_string().contains("status=PERMISSION_DENIED"));
+        assert!(!custom_403_err.to_string().contains("secret"));
+
+        let custom_inner_status_not_found = json!({
+            "event_type": "error",
+            "error": { "code": "invalid_request", "status": "CUSTOM", "message": "gone" },
+            "status": "NOT_FOUND"
+        });
+        assert!(matches!(
+            classify_wire_error(&custom_inner_status_not_found),
+            RealtimeError::InteractionExpired
+        ));
+
+        // Inner allowlisted code must outrank outer status when inner status is unrecognized.
+        let inner_code_beats_outer_status = json!({
+            "event_type": "error",
+            "error": {
+                "code": "PERMISSION_DENIED",
+                "status": "CUSTOM",
+                "message": "denied secret"
+            },
+            "status": "INVALID_ARGUMENT"
+        });
+        let inner_beats_wire = WireError::from_frame_value(&inner_code_beats_outer_status);
+        assert_eq!(inner_beats_wire.code, "PERMISSION_DENIED");
+        let inner_beats_err = inner_beats_wire.into_realtime_error();
+        assert!(matches!(inner_beats_err, RealtimeError::AuthError(_)));
+        assert!(inner_beats_err.to_string().contains("status=PERMISSION_DENIED"));
+        assert!(!inner_beats_err.to_string().contains("INVALID_ARGUMENT"));
+        assert!(!inner_beats_err.to_string().contains("secret"));
 
         // Untrimmed / lowercase canonical RPC status names are emitted canonically.
         for frame in [
