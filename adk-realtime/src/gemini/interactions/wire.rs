@@ -459,29 +459,41 @@ impl WireError {
     }
 
     fn from_frame_value(value: &Value) -> Self {
+        fn is_valid_code(v: &&Value) -> bool {
+            v.as_str().is_some_and(|s| !s.trim().is_empty()) || v.is_u64() || v.is_i64()
+        }
+        fn non_blank_str(v: &Value) -> Option<&str> {
+            v.as_str().filter(|s| !s.trim().is_empty())
+        }
+        fn non_empty_array(v: &Value) -> Option<&[Value]> {
+            v.as_array().map(Vec::as_slice).filter(|arr| !arr.is_empty())
+        }
+
         let inner = value.get("error").and_then(Value::as_object);
+
         let raw_code = inner
             .and_then(|obj| obj.get("code"))
-            .filter(|v| !v.is_null())
-            .or_else(|| value.get("code").filter(|v| !v.is_null()));
+            .filter(is_valid_code)
+            .or_else(|| value.get("code").filter(is_valid_code));
         let status = inner
             .and_then(|obj| obj.get("status"))
-            .and_then(Value::as_str)
-            .or_else(|| value.get("status").and_then(Value::as_str));
+            .and_then(non_blank_str)
+            .map(str::trim)
+            .or_else(|| value.get("status").and_then(non_blank_str).map(str::trim));
         let message = inner
             .and_then(|obj| obj.get("message"))
-            .and_then(Value::as_str)
-            .or_else(|| value.get("message").and_then(Value::as_str));
+            .and_then(non_blank_str)
+            .or_else(|| value.get("message").and_then(non_blank_str));
         let details = inner
             .and_then(|obj| obj.get("details"))
-            .and_then(Value::as_array)
-            .or_else(|| value.get("details").and_then(Value::as_array));
+            .and_then(non_empty_array)
+            .or_else(|| value.get("details").and_then(non_empty_array));
 
-        let code_str = raw_code.and_then(Value::as_str);
+        let code_str = raw_code.and_then(Value::as_str).map(str::trim);
         let code_http_status = raw_code
             .and_then(|v| {
                 v.as_u64().and_then(|n| u16::try_from(n).ok()).or_else(|| {
-                    v.as_str()
+                    code_str
                         .filter(|s| s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit()))
                         .and_then(|s| s.parse::<u16>().ok())
                 })
@@ -490,14 +502,15 @@ impl WireError {
         let numeric_code = raw_code.and_then(|v| {
             v.as_u64().map(|n| n.to_string()).or_else(|| v.as_i64().map(|n| n.to_string()))
         });
-        let detail_reason =
-            details.map(Vec::as_slice).and_then(GoogleErrorReason::select_from_details);
+        let detail_reason = details.and_then(GoogleErrorReason::select_from_details);
         let code_reason = code_str.and_then(GoogleErrorReason::parse);
         let resolved_reason = match (detail_reason, code_reason) {
             (Some(detail), Some(code_r)) => Some(detail.higher_precedence(code_r)),
             (detail, code_r) => detail.or(code_r),
         };
-        let raw_status = status.or(code_str);
+        let parsed_status = status.and_then(GoogleRpcStatus::parse);
+        let rpc_status = parsed_status.or_else(|| code_str.and_then(GoogleRpcStatus::parse));
+        let raw_status = rpc_status.map(GoogleRpcStatus::as_str);
         let raw_reason = resolved_reason.map(GoogleErrorReason::as_str).or(code_str);
         let message_text = message.unwrap_or("provider error").to_owned();
         let classified = ClassifiedGoogleError::classify_parts(
@@ -506,16 +519,13 @@ impl WireError {
             raw_reason,
             Some(&message_text),
         );
-        let code = match (code_str, numeric_code, status) {
-            (_, _, Some(st))
-                if code_http_status.is_some() && GoogleRpcStatus::parse(st).is_some() =>
-            {
-                st.to_owned()
+        let code = match (code_str, numeric_code, parsed_status) {
+            (_, _, Some(st)) if code_http_status.is_some() => st.as_str().to_owned(),
+            (Some(s), _, _) => {
+                GoogleRpcStatus::parse(s).map_or_else(|| s.to_owned(), |st| st.as_str().to_owned())
             }
-            (Some(s), _, _) => s.to_owned(),
-            (None, _, Some(st)) if GoogleRpcStatus::parse(st).is_some() => st.to_owned(),
+            (None, _, Some(st)) => st.as_str().to_owned(),
             (None, Some(n), _) => n,
-            (None, None, Some(st)) => st.to_owned(),
             (None, None, None) => "unknown".to_owned(),
         };
         Self { code, message: message_text, status: status.map(str::to_owned), classified }
@@ -1700,5 +1710,130 @@ mod tests {
         let str_403_wire = WireError::from_frame_value(&str_403);
         assert_eq!(str_403_wire.code, "PERMISSION_DENIED");
         assert!(matches!(str_403_wire.into_realtime_error(), RealtimeError::AuthError(_)));
+    }
+
+    #[test]
+    fn wire_error_rejects_unallowlisted_status_and_invalid_inner_shadows() {
+        // Unallowlisted status-only frame must not promote status into WireError.code.
+        let unallowlisted_status = json!({
+            "event_type": "error",
+            "error": { "status": "CUSTOM_SECRET_LEAK", "message": "oops" }
+        });
+        let wire = WireError::from_frame_value(&unallowlisted_status);
+        assert_eq!(wire.code, "unknown");
+        let err = wire.into_realtime_error();
+        assert!(matches!(err, RealtimeError::ServerError { ref code, .. } if code == "unknown"));
+
+        // Invalid code paired with unallowlisted status also falls back to "unknown".
+        let bool_unallowlisted = json!({
+            "event_type": "error",
+            "error": { "code": true, "status": "CUSTOM_SECRET_LEAK", "message": "oops" }
+        });
+        assert_eq!(WireError::from_frame_value(&bool_unallowlisted).code, "unknown");
+
+        // Unrecognized status must not mask an allowlisted code.
+        let masked_code = json!({
+            "event_type": "error",
+            "error": {
+                "status": "CUSTOM",
+                "code": "PERMISSION_DENIED",
+                "message": "denied secret123"
+            }
+        });
+        let masked_wire = WireError::from_frame_value(&masked_code);
+        assert_eq!(masked_wire.code, "PERMISSION_DENIED");
+        let masked_err = masked_wire.into_realtime_error();
+        assert!(matches!(masked_err, RealtimeError::AuthError(_)), "{masked_err:?}");
+        assert!(masked_err.to_string().contains("status=PERMISSION_DENIED"), "{masked_err}");
+        assert!(!masked_err.to_string().contains("CUSTOM"), "{masked_err}");
+        assert!(!masked_err.to_string().contains("secret123"), "{masked_err}");
+
+        // Malformed, non-integer, or blank inner codes must fall back to outer code: 403.
+        for bad_code in [json!(true), json!(403.0), json!({}), json!([]), json!(""), json!("   ")] {
+            let frame = json!({
+                "event_type": "error",
+                "error": { "code": bad_code, "message": "denied secret999" },
+                "code": 403
+            });
+            let wire = WireError::from_frame_value(&frame);
+            assert_eq!(wire.code, "403", "inner code={bad_code:?} shadowed outer 403");
+            let err = wire.into_realtime_error();
+            assert!(
+                matches!(err, RealtimeError::AuthError(_)),
+                "expected AuthError for inner code={bad_code:?}, got {err:?}"
+            );
+            assert!(err.to_string().contains("http_status=403"), "{err}");
+            assert!(!err.to_string().contains("secret999"), "{err}");
+        }
+
+        // Blank inner status/message and empty inner details fall back to valid outer fields.
+        let blank_status = json!({
+            "event_type": "error",
+            "error": { "code": 403, "status": "   ", "message": "denied secret" },
+            "status": "PERMISSION_DENIED"
+        });
+        let blank_status_wire = WireError::from_frame_value(&blank_status);
+        assert_eq!(blank_status_wire.code, "PERMISSION_DENIED");
+        let blank_status_err = blank_status_wire.into_realtime_error();
+        assert!(matches!(blank_status_err, RealtimeError::AuthError(_)));
+        assert!(blank_status_err.to_string().contains("status=PERMISSION_DENIED"));
+        assert!(!blank_status_err.to_string().contains("secret"));
+
+        let blank_message = json!({
+            "event_type": "error",
+            "error": { "code": 403, "message": "   " },
+            "message": "Spend cap breached for project: projects/12345"
+        });
+        let blank_msg_err = classify_wire_error(&blank_message);
+        assert!(matches!(
+            blank_msg_err,
+            RealtimeError::ProviderRefused {
+                code: crate::error::ProviderRefusalCode::SpendCapBreached,
+                ..
+            }
+        ));
+        assert!(!blank_msg_err.to_string().contains("12345"));
+
+        let empty_details = json!({
+            "event_type": "error",
+            "error": { "code": 403, "details": [], "message": "denied" },
+            "details": [{ "reason": "SPEND_CAP_BREACHED" }]
+        });
+        let empty_details_err = classify_wire_error(&empty_details);
+        assert!(matches!(
+            empty_details_err,
+            RealtimeError::ProviderRefused {
+                code: crate::error::ProviderRefusalCode::SpendCapBreached,
+                ..
+            }
+        ));
+
+        // Untrimmed / lowercase canonical RPC status names are emitted canonically.
+        for frame in [
+            json!({
+                "event_type": "error",
+                "error": { "code": 403, "status": " PERMISSION_DENIED ", "message": "denied" }
+            }),
+            json!({
+                "event_type": "error",
+                "error": { "status": " PERMISSION_DENIED ", "message": "denied" }
+            }),
+            json!({
+                "event_type": "error",
+                "error": { "status": " permission_denied ", "message": "denied" }
+            }),
+            json!({
+                "event_type": "error",
+                "error": { "code": " PERMISSION_DENIED ", "message": "denied" }
+            }),
+            json!({
+                "event_type": "error",
+                "error": { "code": " 403 ", "status": " PERMISSION_DENIED ", "message": "denied" }
+            }),
+        ] {
+            let wire = WireError::from_frame_value(&frame);
+            assert_eq!(wire.code, "PERMISSION_DENIED", "frame={frame}");
+            assert!(matches!(wire.into_realtime_error(), RealtimeError::AuthError(_)));
+        }
     }
 }

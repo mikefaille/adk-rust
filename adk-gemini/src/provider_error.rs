@@ -215,6 +215,20 @@ fn allows_billing_refusal_context(
     )
 }
 
+fn parse_http_status_code(value: &Value) -> Option<u16> {
+    value
+        .as_u64()
+        .and_then(|n| u16::try_from(n).ok())
+        .or_else(|| {
+            value
+                .as_str()
+                .map(str::trim)
+                .filter(|s| s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|s| s.parse::<u16>().ok())
+        })
+        .filter(|&n| (100..=599).contains(&n))
+}
+
 impl ClassifiedGoogleError {
     /// Parses a JSON error body (single object or 1-element Google array envelope).
     pub fn parse_envelope(http_status: Option<u16>, body: &str) -> Self {
@@ -224,17 +238,21 @@ impl ClassifiedGoogleError {
         let Some(err) = unwrap_google_error_object(&value) else {
             return Self::classify_parts(http_status, None, None, None);
         };
+        let effective_http_status =
+            http_status.or_else(|| err.get("code").and_then(parse_http_status_code));
         let raw_status = err
             .get("status")
             .and_then(Value::as_str)
-            .or_else(|| err.get("code").and_then(Value::as_str));
+            .and_then(GoogleRpcStatus::parse)
+            .or_else(|| err.get("code").and_then(Value::as_str).and_then(GoogleRpcStatus::parse))
+            .map(GoogleRpcStatus::as_str);
         let detail_reason = err
             .get("details")
             .and_then(Value::as_array)
             .and_then(|details| GoogleErrorReason::select_from_details(details));
         let raw_message = err.get("message").and_then(Value::as_str);
         Self::classify_parts(
-            http_status,
+            effective_http_status,
             raw_status,
             detail_reason.map(GoogleErrorReason::as_str),
             raw_message,
@@ -483,5 +501,41 @@ mod tests {
             GoogleErrorReason::SpendCapBreached.higher_precedence(GoogleErrorReason::QuotaExceeded),
             GoogleErrorReason::SpendCapBreached
         );
+    }
+
+    #[test]
+    fn unrecognized_status_does_not_mask_allowlisted_code_and_infers_envelope_http_status() {
+        let masked = r#"{"error":{"status":"CUSTOM","code":"PERMISSION_DENIED","message":"denied secret123"}}"#;
+        let classified = ClassifiedGoogleError::parse_envelope(None, masked);
+        assert_eq!(classified.http_status, None);
+        assert_eq!(classified.rpc_status, Some(GoogleRpcStatus::PermissionDenied));
+        assert_eq!(classified.refusal, Some(ProviderRefusalKind::AuthRejected));
+        assert_eq!(classified.sanitized_label(), "status=PERMISSION_DENIED");
+
+        let int_403 =
+            r#"{"error":{"code":403,"message":"Spend cap breached for project: projects/123"}}"#;
+        let c_int = ClassifiedGoogleError::parse_envelope(None, int_403);
+        assert_eq!(c_int.http_status, Some(403));
+        assert_eq!(c_int.reason, Some(GoogleErrorReason::SpendCapBreached));
+        assert_eq!(c_int.refusal, Some(ProviderRefusalKind::SpendCapBreached));
+
+        let str_403 = r#"{"error":{"code":" 403 ","message":"denied"}}"#;
+        let c_str = ClassifiedGoogleError::parse_envelope(None, str_403);
+        assert_eq!(c_str.http_status, Some(403));
+        assert_eq!(c_str.refusal, Some(ProviderRefusalKind::AuthRejected));
+
+        for bad_code in [r#""+403""#, r#""0403""#, "403.0", "true"] {
+            let body = format!(r#"{{"error":{{"code":{bad_code},"message":"custom"}}}}"#);
+            let c = ClassifiedGoogleError::parse_envelope(None, &body);
+            assert_eq!(c.http_status, None, "unexpected http_status for code={bad_code}");
+            assert_eq!(c.refusal, None, "unexpected refusal for code={bad_code}");
+        }
+
+        // Caller-supplied HTTP status takes precedence over envelope err.code.
+        let override_body = r#"{"error":{"code":403,"status":"INVALID_ARGUMENT","message":"bad"}}"#;
+        let c_400 = ClassifiedGoogleError::parse_envelope(Some(400), override_body);
+        assert_eq!(c_400.http_status, Some(400));
+        assert_eq!(c_400.rpc_status, Some(GoogleRpcStatus::InvalidArgument));
+        assert_eq!(c_400.refusal, None);
     }
 }
