@@ -261,6 +261,7 @@ pub fn error_category(err: &RealtimeError) -> &'static str {
         RealtimeError::ToolError(_) => "tool",
         RealtimeError::OutputBlocked { .. } => "output-blocked",
         RealtimeError::SpendRefused(_) => "spend-refused",
+        RealtimeError::ProviderRefused { .. } => "provider-refused",
         RealtimeError::ServerError { .. } => "server",
         RealtimeError::Timeout(_) => "timeout",
         RealtimeError::SerializationError(_) => "serialization",

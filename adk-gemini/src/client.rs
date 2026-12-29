@@ -587,12 +587,40 @@ impl Error {
             _ => None,
         }
     }
+    /// Classifies provider HTTP or in-band error envelopes using the closed
+    /// [`crate::provider_error::ClassifiedGoogleError`] allowlist without
+    /// exposing raw response text.
+    pub fn classified_google_error(&self) -> Option<crate::provider_error::ClassifiedGoogleError> {
+        match self {
+            Self::BadResponse { code, description, .. } => {
+                Some(crate::provider_error::ClassifiedGoogleError::parse_envelope(
+                    Some(*code),
+                    description.as_deref().unwrap_or_default(),
+                ))
+            }
+            Self::ErrorInResponse { code, status, message, .. } => {
+                Some(crate::provider_error::ClassifiedGoogleError::classify_parts(
+                    *code,
+                    status.as_deref(),
+                    None,
+                    message.as_deref(),
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns the closed upstream refusal class when this error represents a
+    /// spend cap, disabled billing, or rejected credential/permission.
+    pub fn provider_refusal(&self) -> Option<crate::provider_error::ProviderRefusalKind> {
+        self.classified_google_error().and_then(|c| c.refusal)
+    }
 }
 
-/// Logs a failed call by its kind and status.
+/// Logs a failed call by its kind, HTTP status, and closed RPC classification.
 ///
 /// A response body or error message can echo the request — prompts, tool arguments, file
-/// contents — so neither is logged; the caller receives them in the returned error.
+/// contents — so raw bodies are never logged; the caller receives them in the returned error.
 fn log_failure(error: &Error) {
     let kind = match error {
         Error::InvalidApiKey { .. } => "invalid_api_key",
@@ -638,7 +666,21 @@ fn log_failure(error: &Error) {
         Error::ErrorInResponse { code, .. } => *code,
         _ => None,
     };
-    tracing::error!(error.kind = kind, http.status = status, "gemini request failed");
+    let classified = error.classified_google_error();
+    let rpc_status =
+        classified.and_then(|c| c.rpc_status).map(crate::provider_error::GoogleRpcStatus::as_str);
+    let error_reason =
+        classified.and_then(|c| c.reason).map(crate::provider_error::GoogleErrorReason::as_str);
+    let provider_refusal =
+        classified.and_then(|c| c.refusal).map(crate::provider_error::ProviderRefusalKind::as_str);
+    tracing::error!(
+        error.kind = kind,
+        http.status = status,
+        rpc.status = rpc_status,
+        error.reason = error_reason,
+        provider.refusal = provider_refusal,
+        "gemini request failed"
+    );
 }
 
 // ══════════════════════════════════════════════════════════════════════
@@ -2049,5 +2091,65 @@ mod error_display_tests {
         let msg = err.to_string();
         assert!(msg.contains("failed to obtain stream SSE part"), "message was: {msg}");
         assert!(msg.contains("utf-8"), "source missing from message: {msg}");
+    }
+
+    #[test]
+    fn classified_google_error_exposes_closed_refusal_without_untrusted_text() {
+        use crate::provider_error::{GoogleErrorReason, GoogleRpcStatus, ProviderRefusalKind};
+
+        let spend_cap = Error::BadResponse {
+            code: 403,
+            description: Some(
+                r#"[{"error":{"code":403,"message":"Spend cap breached for project: projects/360365119564 Correlation id: -179666217749682416","status":"PERMISSION_DENIED"}}]"#
+                    .to_owned(),
+            ),
+            retry_after: None,
+        };
+        let classified = spend_cap.classified_google_error().unwrap();
+        assert_eq!(classified.rpc_status, Some(GoogleRpcStatus::PermissionDenied));
+        assert_eq!(classified.reason, Some(GoogleErrorReason::SpendCapBreached));
+        assert_eq!(spend_cap.provider_refusal(), Some(ProviderRefusalKind::SpendCapBreached));
+
+        let key_blocked = Error::BadResponse {
+            code: 403,
+            description: Some(
+                r#"{"error":{"status":"PERMISSION_DENIED","details":[{"reason":"API_KEY_SERVICE_BLOCKED"}],"message":"key AIzaSyMixedCaseSecret1234567890"}}"#
+                    .to_owned(),
+            ),
+            retry_after: None,
+        };
+        let blocked = key_blocked.classified_google_error().unwrap();
+        assert_eq!(blocked.rpc_status, Some(GoogleRpcStatus::PermissionDenied));
+        assert_eq!(blocked.reason, Some(GoogleErrorReason::ApiKeyServiceBlocked));
+        assert_eq!(key_blocked.provider_refusal(), Some(ProviderRefusalKind::AuthRejected));
+
+        let unknown_tokens = Error::BadResponse {
+            code: 403,
+            description: Some(
+                r#"{"error":{"status":"NOT_ALLOWLISTED","details":[{"reason":"360365119564"}]}}"#
+                    .to_owned(),
+            ),
+            retry_after: None,
+        };
+        let unknown = unknown_tokens.classified_google_error().unwrap();
+        assert_eq!(unknown.rpc_status, None);
+        assert_eq!(unknown.reason, None);
+        assert_eq!(unknown_tokens.provider_refusal(), Some(ProviderRefusalKind::AuthRejected));
+
+        let plain_body = Error::BadResponse {
+            code: 500,
+            description: Some("Spend cap echoed prompt secret".to_owned()),
+            retry_after: None,
+        };
+        assert_eq!(plain_body.provider_refusal(), None);
+        assert_eq!(plain_body.classified_google_error().unwrap().rpc_status, None);
+
+        let in_resp = Error::ErrorInResponse {
+            code: Some(403),
+            status: Some("PERMISSION_DENIED".to_owned()),
+            message: Some("Spending cap exceeded on project 123".to_owned()),
+            description: String::new(),
+        };
+        assert_eq!(in_resp.provider_refusal(), Some(ProviderRefusalKind::SpendCapBreached));
     }
 }

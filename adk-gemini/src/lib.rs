@@ -63,6 +63,8 @@ pub mod model_info;
 mod models;
 /// Token cost estimation for Gemini models.
 pub mod pricing;
+/// Closed classification for Google HTTP and WebSocket error envelopes.
+pub mod provider_error;
 /// Provider-specific schema normalization for Gemini function-calling API.
 pub mod schema_adapter;
 

@@ -8,6 +8,7 @@ use std::borrow::Cow;
 use std::time::Duration;
 
 use adk_core::{SchemaAdapter, SchemaCache};
+use adk_gemini::provider_error::{ClassifiedGoogleError, ProviderRefusalKind};
 use adk_gemini::schema_adapter::GeminiSchemaAdapter;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -424,6 +425,34 @@ pub(super) struct WireError {
     pub message: String,
 }
 
+pub(super) fn refusal_to_realtime_error(
+    classified: ClassifiedGoogleError,
+    context: &str,
+) -> Option<RealtimeError> {
+    let label = classified.sanitized_label();
+    match classified.refusal? {
+        refusal
+        @ (ProviderRefusalKind::SpendCapBreached | ProviderRefusalKind::BillingDisabled) => {
+            let code = match refusal {
+                ProviderRefusalKind::SpendCapBreached => {
+                    crate::error::ProviderRefusalCode::SpendCapBreached
+                }
+                ProviderRefusalKind::BillingDisabled => {
+                    crate::error::ProviderRefusalCode::BillingDisabled
+                }
+                ProviderRefusalKind::AuthRejected => unreachable!(),
+            };
+            Some(RealtimeError::ProviderRefused {
+                code,
+                message: format!("Live Interactions {context} ({label})"),
+            })
+        }
+        ProviderRefusalKind::AuthRejected => Some(RealtimeError::AuthError(format!(
+            "Live Interactions auth rejected ({context}; {label})"
+        ))),
+    }
+}
+
 impl WireError {
     pub(super) fn is_expired(&self) -> bool {
         is_expired_wire_error(&self.code, &self.message)
@@ -433,14 +462,10 @@ impl WireError {
         if self.is_expired() {
             return RealtimeError::InteractionExpired;
         }
-        if matches!(
-            self.code.as_str(),
-            "unauthenticated" | "permission_denied" | "UNAUTHENTICATED" | "PERMISSION_DENIED"
-        ) {
-            return RealtimeError::AuthError(format!(
-                "Live Interactions error ({}): {}",
-                self.code, self.message
-            ));
+        let classified =
+            ClassifiedGoogleError::classify_code_and_message(&self.code, &self.message);
+        if let Some(err) = refusal_to_realtime_error(classified, "error") {
+            return err;
         }
         RealtimeError::server(self.code, self.message)
     }
@@ -1365,5 +1390,45 @@ mod tests {
         assert_eq!(body["store"], json!(false));
         assert!(body.get("input").is_none());
         assert!(body.get("input_mode").is_none());
+    }
+
+    #[test]
+    fn wire_error_classifies_spend_cap_and_redacts_auth_messages() {
+        let cap = WireError {
+            code: "PERMISSION_DENIED".to_string(),
+            message: "Spend cap breached for project: projects/360365119564".to_string(),
+        }
+        .into_realtime_error();
+        assert!(matches!(
+            cap,
+            RealtimeError::ProviderRefused {
+                code: crate::error::ProviderRefusalCode::SpendCapBreached,
+                ..
+            }
+        ));
+        assert!(!cap.to_string().contains("360365119564"), "{cap}");
+
+        let billing = WireError {
+            code: "PERMISSION_DENIED".to_string(),
+            message: "Billing disabled for project 999".to_string(),
+        }
+        .into_realtime_error();
+        assert!(matches!(
+            billing,
+            RealtimeError::ProviderRefused {
+                code: crate::error::ProviderRefusalCode::BillingDisabled,
+                ..
+            }
+        ));
+        assert!(!billing.to_string().contains("999"), "{billing}");
+
+        let auth = WireError {
+            code: "unauthenticated".to_string(),
+            message: "invalid key AIzaSyLeakSecret987654321".to_string(),
+        }
+        .into_realtime_error();
+        assert!(matches!(auth, RealtimeError::AuthError(_)), "{auth:?}");
+        assert!(auth.to_string().contains("UNAUTHENTICATED"), "{auth}");
+        assert!(!auth.to_string().contains("AIzaSyLeakSecret"), "{auth}");
     }
 }

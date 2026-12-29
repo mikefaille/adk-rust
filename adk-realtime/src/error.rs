@@ -19,6 +19,42 @@ use thiserror::Error;
 /// Result type for realtime operations.
 pub type Result<T> = std::result::Result<T, RealtimeError>;
 
+/// Closed upstream refusal class for [`RealtimeError::ProviderRefused`].
+///
+/// Separate from [`RealtimeError::SpendRefused`], which represents the local
+/// in-process spend ledger refusing to reserve a response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderRefusalCode {
+    /// Upstream spend cap blocked the project or service.
+    SpendCapBreached,
+    /// Upstream billing is disabled for the project.
+    BillingDisabled,
+    /// Upstream rejected credentials or permissions.
+    AuthRejected,
+}
+
+impl ProviderRefusalCode {
+    /// Returns the stable `snake_case` refusal code.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SpendCapBreached => "spend_cap_breached",
+            Self::BillingDisabled => "billing_disabled",
+            Self::AuthRejected => "auth_rejected",
+        }
+    }
+
+    /// True when the refusal deterministically affects every call on the project key.
+    pub const fn is_account_wide(self) -> bool {
+        matches!(self, Self::SpendCapBreached | Self::BillingDisabled | Self::AuthRejected)
+    }
+}
+
+impl std::fmt::Display for ProviderRefusalCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Errors that can occur during realtime operations.
 #[derive(Error, Debug, Clone)]
 pub enum RealtimeError {
@@ -81,6 +117,16 @@ pub enum RealtimeError {
     /// The run's spend ledger refused to reserve the next response, so the session ended.
     #[error("spend ledger refused the response: {0}")]
     SpendRefused(String),
+
+    /// Upstream provider refused the request due to account-wide billing,
+    /// spend cap, or credential/permission state.
+    #[error("provider refused request ({code}): {message}")]
+    ProviderRefused {
+        /// Closed refusal class safe for readiness endpoints and logs.
+        code: ProviderRefusalCode,
+        /// Sanitized summary carrying no raw provider body, keys, or project IDs.
+        message: String,
+    },
 
     /// Server returned an error.
     #[error("Server error: {code} - {message}")]
@@ -187,6 +233,7 @@ impl RealtimeError {
             Self::ToolError(_) => "tool",
             Self::OutputBlocked { .. } => "output_blocked",
             Self::SpendRefused(_) => "spend_refused",
+            Self::ProviderRefused { .. } => "provider_refused",
             Self::ServerError { .. } => "server",
             Self::Timeout(_) => "timeout",
             Self::SerializationError(_) => "serialization",
@@ -513,6 +560,13 @@ mod tests {
                 "output_blocked",
             ),
             (RealtimeError::SpendRefused(secret.into()), "spend_refused"),
+            (
+                RealtimeError::ProviderRefused {
+                    code: ProviderRefusalCode::SpendCapBreached,
+                    message: secret.into(),
+                },
+                "provider_refused",
+            ),
             (RealtimeError::ServerError { code: secret.into(), message: secret.into() }, "server"),
             (RealtimeError::Timeout(secret.into()), "timeout"),
             (RealtimeError::from(serde_err), "serialization"),
