@@ -132,6 +132,11 @@ impl GoogleErrorReason {
         }
     }
 
+    /// Returns whichever reason has higher deterministic refusal precedence.
+    pub const fn higher_precedence(self, other: Self) -> Self {
+        if self.precedence() <= other.precedence() { self } else { other }
+    }
+
     /// Selects the highest-precedence allowlisted `reason` across all `details` entries.
     pub fn select_from_details(details: &[Value]) -> Option<Self> {
         details
@@ -469,5 +474,14 @@ mod tests {
         assert_eq!(explicit.rpc_status, None);
         assert_eq!(explicit.reason, Some(GoogleErrorReason::SpendCapBreached));
         assert_eq!(explicit.refusal, Some(ProviderRefusalKind::SpendCapBreached));
+
+        assert_eq!(
+            GoogleErrorReason::QuotaExceeded.higher_precedence(GoogleErrorReason::SpendCapBreached),
+            GoogleErrorReason::SpendCapBreached
+        );
+        assert_eq!(
+            GoogleErrorReason::SpendCapBreached.higher_precedence(GoogleErrorReason::QuotaExceeded),
+            GoogleErrorReason::SpendCapBreached
+        );
     }
 }
