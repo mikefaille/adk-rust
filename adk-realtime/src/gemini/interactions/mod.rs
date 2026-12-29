@@ -555,6 +555,13 @@ impl StudioRestOp {
                 format!("Live Interactions {op_label} failed (HTTP {status})"),
             ),
             (Self::Create, code) => {
+                let classified = ClassifiedGoogleError::parse_envelope(Some(code), response_text);
+                if code == 400
+                    && let Some(refusal) =
+                        refusal_to_realtime_error(classified, &format!("HTTP {status}"))
+                {
+                    return refusal;
+                }
                 let (err_code, raw_msg) = extract_error_code_and_message(code, response_text);
                 let err_code = err_code.unwrap_or_default();
                 let err_msg = sanitize_create_error_message(raw_msg.as_deref(), credential);
@@ -2582,6 +2589,18 @@ mod tests {
         assert!(!rendered_400.contains("AIzaSyTestKeySecret"), "{rendered_400}");
         assert!(rendered_400.contains("<redacted>"), "{rendered_400}");
         assert!(rendered_400.len() < 360, "expected bounded error message: {}", rendered_400.len());
+
+        // HTTP 400 with API_KEY_INVALID must route to closed AuthError, not ConfigError.
+        let api_key_invalid_400 = r#"{"error":{"code":400,"status":"INVALID_ARGUMENT","details":[{"reason":"API_KEY_INVALID"}],"message":"API key not valid: AIzaSyTestKeySecret"}}"#;
+        let err_key_400 = StudioRestOp::Create.classify_http_error_with_credential(
+            reqwest::StatusCode::BAD_REQUEST,
+            api_key_invalid_400,
+            Some(&cred),
+        );
+        assert!(matches!(err_key_400, RealtimeError::AuthError(_)), "{err_key_400:?}");
+        let rendered_key_400 = err_key_400.to_string();
+        assert!(rendered_key_400.contains("API_KEY_INVALID"), "{rendered_key_400}");
+        assert!(!rendered_key_400.contains("AIzaSyTestKeySecret"), "{rendered_key_400}");
     }
 
     #[tokio::test]

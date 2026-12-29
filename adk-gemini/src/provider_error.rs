@@ -136,11 +136,6 @@ impl ProviderRefusalKind {
             Self::AuthRejected => "auth_rejected",
         }
     }
-
-    /// True when the refusal deterministically affects every call on the project key.
-    pub const fn is_account_wide(self) -> bool {
-        matches!(self, Self::SpendCapBreached | Self::BillingDisabled | Self::AuthRejected)
-    }
 }
 
 /// Sanitized classification extracted from a Google HTTP or WebSocket error.
@@ -182,8 +177,11 @@ fn allows_billing_refusal_context(
     http_status: Option<u16>,
     rpc_status: Option<GoogleRpcStatus>,
 ) -> bool {
-    matches!(http_status, None | Some(403))
-        || matches!(rpc_status, Some(GoogleRpcStatus::PermissionDenied))
+    matches!(
+        (http_status, rpc_status),
+        (_, Some(GoogleRpcStatus::PermissionDenied))
+            | (Some(403) | None, None | Some(GoogleRpcStatus::FailedPrecondition))
+    )
 }
 
 impl ClassifiedGoogleError {
@@ -200,10 +198,17 @@ impl ClassifiedGoogleError {
             .and_then(Value::as_str)
             .or_else(|| err.get("code").and_then(Value::as_str));
         let detail_reason = err.get("details").and_then(Value::as_array).and_then(|details| {
-            details.iter().find_map(|item| item.get("reason").and_then(Value::as_str))
+            details.iter().find_map(|item| {
+                item.get("reason").and_then(Value::as_str).and_then(GoogleErrorReason::parse)
+            })
         });
         let raw_message = err.get("message").and_then(Value::as_str);
-        Self::classify_parts(http_status, raw_status, detail_reason, raw_message)
+        Self::classify_parts(
+            http_status,
+            raw_status,
+            detail_reason.map(GoogleErrorReason::as_str),
+            raw_message,
+        )
     }
 
     /// Classifies a WebSocket or structured error frame from its `code` and `message`.
@@ -362,5 +367,31 @@ mod tests {
         );
         assert_eq!(ws_auth.refusal, Some(ProviderRefusalKind::AuthRejected));
         assert_eq!(ws_auth.sanitized_label(), "status=UNAUTHENTICATED");
+
+        let ws_invalid = ClassifiedGoogleError::classify_code_and_message(
+            "INVALID_ARGUMENT",
+            "Spend cap parameter not supported",
+        );
+        assert_eq!(ws_invalid.reason, None);
+        assert_eq!(ws_invalid.refusal, None);
+        assert_eq!(ws_invalid.sanitized_label(), "status=INVALID_ARGUMENT");
+    }
+
+    #[test]
+    fn scans_all_detail_entries_and_classifies_http_400_api_key_invalid() {
+        let multi_details = r#"{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"reason":"UNKNOWN_METADATA_REASON"},{"reason":"SPEND_CAP_BREACHED"}]}}"#;
+        let cap = ClassifiedGoogleError::parse_envelope(Some(403), multi_details);
+        assert_eq!(cap.reason, Some(GoogleErrorReason::SpendCapBreached));
+        assert_eq!(cap.refusal, Some(ProviderRefusalKind::SpendCapBreached));
+
+        let bad_key_400 = r#"{"error":{"code":400,"status":"INVALID_ARGUMENT","details":[{"reason":"API_KEY_INVALID"}],"message":"API key not valid: AIzaSyLeak123456"}}"#;
+        let invalid_key = ClassifiedGoogleError::parse_envelope(Some(400), bad_key_400);
+        assert_eq!(invalid_key.rpc_status, Some(GoogleRpcStatus::InvalidArgument));
+        assert_eq!(invalid_key.reason, Some(GoogleErrorReason::ApiKeyInvalid));
+        assert_eq!(invalid_key.refusal, Some(ProviderRefusalKind::AuthRejected));
+        assert_eq!(
+            invalid_key.sanitized_label(),
+            "status=INVALID_ARGUMENT, reason=API_KEY_INVALID"
+        );
     }
 }

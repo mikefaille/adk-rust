@@ -19,18 +19,17 @@ use thiserror::Error;
 /// Result type for realtime operations.
 pub type Result<T> = std::result::Result<T, RealtimeError>;
 
-/// Closed upstream refusal class for [`RealtimeError::ProviderRefused`].
+/// Closed upstream billing/spend-cap refusal class for [`RealtimeError::ProviderRefused`].
 ///
 /// Separate from [`RealtimeError::SpendRefused`], which represents the local
-/// in-process spend ledger refusing to reserve a response.
+/// in-process spend ledger refusing to reserve a response. Credential and
+/// permission rejections remain on [`RealtimeError::AuthError`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderRefusalCode {
     /// Upstream spend cap blocked the project or service.
     SpendCapBreached,
     /// Upstream billing is disabled for the project.
     BillingDisabled,
-    /// Upstream rejected credentials or permissions.
-    AuthRejected,
 }
 
 impl ProviderRefusalCode {
@@ -39,13 +38,7 @@ impl ProviderRefusalCode {
         match self {
             Self::SpendCapBreached => "spend_cap_breached",
             Self::BillingDisabled => "billing_disabled",
-            Self::AuthRejected => "auth_rejected",
         }
-    }
-
-    /// True when the refusal deterministically affects every call on the project key.
-    pub const fn is_account_wide(self) -> bool {
-        matches!(self, Self::SpendCapBreached | Self::BillingDisabled | Self::AuthRejected)
     }
 }
 
@@ -118,8 +111,8 @@ pub enum RealtimeError {
     #[error("spend ledger refused the response: {0}")]
     SpendRefused(String),
 
-    /// Upstream provider refused the request due to account-wide billing,
-    /// spend cap, or credential/permission state.
+    /// Upstream provider refused the request due to account-wide billing or
+    /// spend-cap state.
     #[error("provider refused request ({code}): {message}")]
     ProviderRefused {
         /// Closed refusal class safe for readiness endpoints and logs.

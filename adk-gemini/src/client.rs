@@ -598,13 +598,27 @@ impl Error {
                     description.as_deref().unwrap_or_default(),
                 ))
             }
-            Self::ErrorInResponse { code, status, message, .. } => {
-                Some(crate::provider_error::ClassifiedGoogleError::classify_parts(
-                    *code,
-                    status.as_deref(),
-                    None,
-                    message.as_deref(),
-                ))
+            Self::ErrorInResponse { code, status, message, description } => {
+                let parsed = if description.is_empty() {
+                    None
+                } else {
+                    let from_env = crate::provider_error::ClassifiedGoogleError::parse_envelope(
+                        *code,
+                        description,
+                    );
+                    (from_env.rpc_status.is_some()
+                        || from_env.reason.is_some()
+                        || from_env.refusal.is_some())
+                    .then_some(from_env)
+                };
+                Some(parsed.unwrap_or_else(|| {
+                    crate::provider_error::ClassifiedGoogleError::classify_parts(
+                        *code,
+                        status.as_deref(),
+                        None,
+                        message.as_deref(),
+                    )
+                }))
             }
             _ => None,
         }
@@ -2151,5 +2165,14 @@ mod error_display_tests {
             description: String::new(),
         };
         assert_eq!(in_resp.provider_refusal(), Some(ProviderRefusalKind::SpendCapBreached));
+
+        let in_resp_details = Error::ErrorInResponse {
+            code: Some(403),
+            status: Some("PERMISSION_DENIED".to_owned()),
+            message: Some("request denied".to_owned()),
+            description: r#"{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"reason":"OTHER"},{"reason":"SPEND_CAP_BREACHED"}]}}"#
+                .to_owned(),
+        };
+        assert_eq!(in_resp_details.provider_refusal(), Some(ProviderRefusalKind::SpendCapBreached));
     }
 }

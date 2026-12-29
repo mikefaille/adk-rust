@@ -431,22 +431,14 @@ pub(super) fn refusal_to_realtime_error(
 ) -> Option<RealtimeError> {
     let label = classified.sanitized_label();
     match classified.refusal? {
-        refusal
-        @ (ProviderRefusalKind::SpendCapBreached | ProviderRefusalKind::BillingDisabled) => {
-            let code = match refusal {
-                ProviderRefusalKind::SpendCapBreached => {
-                    crate::error::ProviderRefusalCode::SpendCapBreached
-                }
-                ProviderRefusalKind::BillingDisabled => {
-                    crate::error::ProviderRefusalCode::BillingDisabled
-                }
-                ProviderRefusalKind::AuthRejected => unreachable!(),
-            };
-            Some(RealtimeError::ProviderRefused {
-                code,
-                message: format!("Live Interactions {context} ({label})"),
-            })
-        }
+        ProviderRefusalKind::SpendCapBreached => Some(RealtimeError::ProviderRefused {
+            code: crate::error::ProviderRefusalCode::SpendCapBreached,
+            message: format!("Live Interactions {context} ({label})"),
+        }),
+        ProviderRefusalKind::BillingDisabled => Some(RealtimeError::ProviderRefused {
+            code: crate::error::ProviderRefusalCode::BillingDisabled,
+            message: format!("Live Interactions {context} ({label})"),
+        }),
         ProviderRefusalKind::AuthRejected => Some(RealtimeError::AuthError(format!(
             "Live Interactions auth rejected ({context}; {label})"
         ))),
@@ -1430,5 +1422,12 @@ mod tests {
         assert!(matches!(auth, RealtimeError::AuthError(_)), "{auth:?}");
         assert!(auth.to_string().contains("UNAUTHENTICATED"), "{auth}");
         assert!(!auth.to_string().contains("AIzaSyLeakSecret"), "{auth}");
+
+        let invalid = WireError {
+            code: "INVALID_ARGUMENT".to_string(),
+            message: "Spend cap parameter not supported".to_string(),
+        }
+        .into_realtime_error();
+        assert!(matches!(invalid, RealtimeError::ServerError { .. }), "{invalid:?}");
     }
 }
