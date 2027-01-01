@@ -235,6 +235,18 @@ Run `cargo fmt --all` automatically after finishing Rust code changes; do not as
 
 Clippy runs with `-D warnings` — every warning is a compile error. Fix warnings before pushing. Don't suppress with `#[allow(...)]` unless there's a documented reason.
 
+### Model Routing & Strike-Graded Escalation
+
+Route coding agents and subagents by **cost of being wrong** (load the global `model-routing` skill for full multi-agent briefs and `epistemic-investigation` before adopting benchmark claims):
+
+- **Tiers (3-Vendor Parity):**
+  - **`T0–T2` (Locators & isolated 1–2 file slices):** `Gemini Helium (Low / Medium / High / XHigh)` / `Gemini Neon (Medium)` | `Claude Haiku 5.5` / `Sonnet 5.6` | `GPT-6.1 Terra` / `GPT-6.2 Sol` *(avoid `Neon Low`'s -11 pt cliff; stop unsupervised `Helium` at `>=3` coupled files)*.
+  - **`T3–T4a` (Daily multi-crate Rust & pre-merge reviews):** `Orchestrator (Neon)` / `Gemini Neon (High)` | `Claude Opus 5.6 / 5.5 (High)` | `GPT-6.3 Astra (High)` *(<272K ctx)* — never run routine `T1–T3` Executors on `Extra`/`XHigh`/`Max` or `Carbon`.
+  - **`T4b` (500k–1M raw unindexed logs/specs):** `Gemini Carbon (High)` *(or `Orchestrator (Carbon)` if edits follow; never use `Carbon` as Executor)*.
+  - **`T5a–T5b` (Async stream/WebSocket races & stuck loops):** `Gemini Neon Extra` (`"Gemini Neon (XHigh)"`) / `Claude Opus (Max)` / `GPT-6.3 Astra (XHigh)` for read-only pre-mortems (`adk-realtime` stream/WebSocket interleavings) and **Strike-3** escalations; `/boost` SVL on `Gemini Neon (High)` (or `Carbon High` / `Claude Fable 5.2`) at **Strike 4**.
+- **Multi-Agent Pinning & Build Serialization:** Run `/boost` on `Gemini Neon (High)` (`boost_coordinator` omits `Model`). In `/swarm` and `/teamwork`, explicitly pin scouts/monitors to `Gemini Helium (Low)`, 1–2 file slice authors to `Gemini Helium (High)` or `Gemini Neon (Medium)`, and leads/verifiers to `Gemini Neon (High / XHigh)`. Parallelize read-only scouts; serialize workspace `cargo` / `devenv shell ws-*` builds; keep `/teamwork` and `.agents/<role>/HANDOFF.md` scratch uncommitted.
+- **Strike-Graded Escalation Law (`Strike 2 -> T4a`, `Strike 3 -> T5a`, `Strike 4 -> T5b`):** Stop blind retries on repeated build/test/clippy failures or unexpected cross-crate `ripwire --impact` blast radius (`T0–T2` at **Strike 2** -> `T4a`; `T3–T4` at **Strike 3** -> `T5a`; `T5a` at **Strike 4** -> `T5b`), and escalate (`swarm{action:"model", ...}`, `status="NEEDS_ESCALATION"`, or `[ESCALATE_REQUIRED]`).
+
 ## Workspace structure
 
 Crate names are prefixed with `adk-`. The Rust module name uses underscores (`adk_core`, `adk_agent`, etc.).
